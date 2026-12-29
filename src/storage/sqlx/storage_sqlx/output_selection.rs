@@ -17,7 +17,7 @@ impl StorageSqlx {
     /// `P2PKH`, `provided_by = 'storage'`, purpose `change` or `receive`,
     /// with a derivation prefix and suffix, its parent `completed`,
     /// `unproven`, or `sending` unless `exclude_sending` (the reference's
-    /// filters, #295). A received coin (`purpose = 'receive'`) is taken as
+    /// filters, #295). A received coin (one of a transaction not the wallet's own) is taken as
     /// the create door takes one for an action that names no rule
     /// (`received_rule.rs`), after every other coin, and the transaction
     /// given one below its proof carries the rule's label.

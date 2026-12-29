@@ -2,7 +2,10 @@
 //! pick and its count, the must-spend list, a coin named in `inputs`, and the
 //! public allocator and its count.
 //!
-//! A received coin is one whose transaction the wallet did not make. Once
+//! A received coin is one whose transaction the wallet did not make
+//! (`transactions.is_outgoing = 0`), whatever purpose its row holds: a sync
+//! stores the purpose its source sent. A payment merged into the wallet's own
+//! action is that action's. Once
 //! that transaction is `completed` it is any coin. Before, the answer is the
 //! store's setting ([`ReceivedTake`]), the payment's word, whether the action
 //! names the rule (the label `underReceivedRule`), and how the payment
@@ -32,20 +35,18 @@ use crate::Result;
 /// The label as it is stored, by which an action names the rule.
 pub(super) const RECEIVED_RULE: &str = "underreceivedrule";
 
-/// The SQL condition "the coin `o` of the transaction `t` is a received coin
-/// below its proof", as the pick knows one: by the output's `purpose`. A
-/// payment merged into the wallet's own action is that action's to answer for.
-pub(super) const RECEIVED_BELOW_PROOF: &str =
-    "(t.status <> 'completed' AND t.is_outgoing = 0 AND COALESCE(o.purpose, '') = 'receive')";
+/// The SQL condition "a coin of the transaction `t` is a received coin below
+/// its proof".
+pub(super) const RECEIVED_BELOW_PROOF: &str = "(t.status <> 'completed' AND t.is_outgoing = 0)";
 
 /// The txids of what is built on a received coin whose transaction is not
 /// `completed`, to any depth and no further than a `completed` one.
 const STANDS_ON_A_RECEIVED_COIN: &str = "\
     WITH RECURSIVE stands(txid) AS ( \
         SELECT i.txid FROM transactions r \
-        JOIN outputs c ON c.transaction_id = r.transaction_id AND c.purpose = 'receive' \
+        JOIN outputs c ON c.transaction_id = r.transaction_id \
         JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
-        WHERE r.status IN ('unproven', 'sending') \
+        WHERE r.is_outgoing = 0 AND r.status IN ('unproven', 'sending') \
         UNION \
         SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
         WHERE NOT EXISTS (SELECT 1 FROM transactions d \
@@ -96,7 +97,7 @@ impl ReceivedRule {
             return format!("AND (NOT {RECEIVED_BELOW_PROOF} OR {})", self.may_spend());
         }
         format!(
-            "AND (t.status = 'completed' OR (COALESCE(o.purpose, '') <> 'receive' \
+            "AND (t.status = 'completed' OR (t.is_outgoing <> 0 \
              AND lower(t.txid) NOT IN ({STANDS_ON_A_RECEIVED_COIN})))"
         )
     }

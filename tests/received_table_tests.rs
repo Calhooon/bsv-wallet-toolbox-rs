@@ -8,28 +8,26 @@
 
 #[path = "common/received_word.rs"]
 mod common;
+#[path = "common/received_roads.rs"]
+mod roads;
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
-use bsv_rs::wallet::{
-    BasketInsertion, CreateActionArgs, CreateActionInput, CreateActionOutput,
-    InternalizeActionArgs, InternalizeOutput, ListOutputsArgs, Outpoint, WalletInterface,
-};
+use bsv_rs::wallet::{CreateActionOutput, InternalizeActionArgs, ListOutputsArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::TakenBy;
-use bsv_wallet_toolbox_rs::{BroadcastOutcome, MonitorStorage, ReceivedTake, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::{
+    BroadcastOutcome, MonitorStorage, ReceivedTake, WalletStorageProvider, WalletStorageWriter,
+};
 use common::{
     args, beef_paying_parts, derived_key, other_lock, p2pkh_bytes, paying_out, payment,
     spend_beef_apart, Payment, Post, World, ORIGIN, RULE, WORTH,
 };
+use roads::{insertion, Did, Road, KEPT, OUT, ROADS};
 
 const NODE: Post = Post::Takes(TakenBy::Node);
 const BYTES: Post = Post::Takes(TakenBy::Broadcaster);
-/// What an action pays beside the fee.
-const OUT: u64 = 1_000;
-/// The basket a coin is kept in to be named among an action's inputs.
-const KEPT: &str = "kept";
 /// The block of the payment's proof.
 const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 102;
 
@@ -42,54 +40,6 @@ enum Word {
     /// A block held it by a checked proof, and left the chain.
     BlockGone,
     Proof,
-}
-
-/// How the action reaches for the coin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Road {
-    Pick,
-    MustSpend,
-    /// The coin is kept in a basket of its own and named in `inputs`.
-    Inputs,
-}
-
-/// What an action did.
-#[derive(Debug, PartialEq, Eq, Clone)]
-enum Did {
-    /// Spent the coin; whether it carries the rule's label then.
-    Spent { labelled: bool },
-    /// The coins offered do not cover it.
-    NotOffered,
-    /// No node holds the payment.
-    PaymentHeld,
-    /// The action does not name the rule.
-    NotNamed,
-}
-
-fn insertion() -> InternalizeOutput {
-    InternalizeOutput {
-        output_index: 0,
-        protocol: "basket insertion".to_string(),
-        payment_remittance: None,
-        insertion_remittance: Some(BasketInsertion {
-            basket: KEPT.to_string(),
-            custom_instructions: None,
-            tags: None,
-        }),
-    }
-}
-
-/// An action of `satoshis` that names `txid`.0 among its inputs.
-fn naming(txid: &str, satoshis: u64, labels: &[&str]) -> CreateActionArgs {
-    let mut args = paying_out(satoshis, labels);
-    args.inputs = Some(vec![CreateActionInput {
-        outpoint: Outpoint::from_string(&format!("{txid}.0")).unwrap(),
-        input_description: "the kept coin".to_string(),
-        unlocking_script: None,
-        unlocking_script_length: Some(107),
-        sequence_number: None,
-    }]);
-    args
 }
 
 /// Another payment of [`WORTH`] to `root`, of coins no other spends.
@@ -178,73 +128,6 @@ impl World {
         listed.outputs.iter().map(|o| o.satoshis).sum()
     }
 
-    async fn coin_id(&self, txid: &str) -> i64 {
-        sqlx::query_scalar("SELECT output_id FROM outputs WHERE txid = ? AND vout = 0")
-            .bind(txid)
-            .fetch_one(self.store().pool())
-            .await
-            .unwrap()
-    }
-
-    /// The last action made: the coins it spends by their transactions, and
-    /// whether it carries the rule's label.
-    async fn last_action(&self) -> (Vec<String>, bool) {
-        let id: i64 = sqlx::query_scalar("SELECT MAX(transaction_id) FROM transactions")
-            .fetch_one(self.store().pool())
-            .await
-            .unwrap();
-        let mut spends: Vec<String> =
-            sqlx::query_scalar("SELECT txid FROM outputs WHERE spent_by = ?")
-                .bind(id)
-                .fetch_all(self.store().pool())
-                .await
-                .unwrap();
-        spends.sort();
-        let labelled = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM tx_labels_map m \
-             JOIN tx_labels l ON l.tx_label_id = m.tx_label_id \
-             WHERE m.transaction_id = ? AND l.label = 'underreceivedrule')",
-        )
-        .bind(id)
-        .fetch_one(self.store().pool())
-        .await
-        .unwrap();
-        (spends, labelled)
-    }
-
-    async fn does(&self, road: Road, labels: &[&str]) -> Did {
-        let txid = &self.paid.txid;
-        let made = match road {
-            Road::Pick => {
-                let args = paying_out(OUT, labels);
-                self.wallet.create_action(args, Some(ORIGIN)).await
-            }
-            Road::MustSpend => {
-                let coin = [self.coin_id(txid).await];
-                let args = paying_out(OUT, labels);
-                self.wallet
-                    .create_action_offering(args, Some(ORIGIN), &coin, &coin)
-                    .await
-            }
-            Road::Inputs => {
-                let args = naming(txid, OUT, labels);
-                self.wallet.create_action(args, Some(ORIGIN)).await
-            }
-        };
-        match made.map_err(|e| e.to_string()) {
-            Ok(_) => {
-                let (spends, labelled) = self.last_action().await;
-                // The named coin and the change of the same action may both be.
-                assert!(!spends.is_empty() && spends.iter().all(|s| s == txid));
-                Did::Spent { labelled }
-            }
-            Err(e) if e.starts_with("Insufficient funds") => Did::NotOffered,
-            Err(e) if e.starts_with("Payment held") => Did::PaymentHeld,
-            Err(e) if e.ends_with("the action does not name underReceivedRule") => Did::NotNamed,
-            Err(e) => panic!("{e}"),
-        }
-    }
-
     /// `args` presented, and taken on a node's word.
     async fn receives(&self, args: InternalizeActionArgs, txid: &str) {
         let _ = self.wallet.internalize_action(args, Some(ORIGIN)).await;
@@ -252,6 +135,20 @@ impl World {
             .store()
             .mark_transaction_seen_on_network_by(txid, "arc");
         seen.await.unwrap();
+    }
+
+    /// An action under `labels`, sent and taken; its txid.
+    async fn sends(&self, labels: &[&str]) -> String {
+        let mut args = paying_out(OUT, labels);
+        args.options.as_mut().unwrap().no_send = Some(false);
+        let made = self.wallet.create_action(args, Some(ORIGIN)).await.unwrap();
+        let txid = made.txid.unwrap().to_string();
+        let taken = BroadcastOutcome::Success;
+        self.store()
+            .update_transaction_status_after_broadcast(&txid, &taken)
+            .await
+            .unwrap();
+        txid
     }
 
     /// An action of `satoshis` that names no rule, sent and taken: what
@@ -280,25 +177,27 @@ fn cell(least: ReceivedTake, word: Word, road: Road, named: bool) -> (u64, Did) 
         ReceivedTake::Node => Word::Node,
         ReceivedTake::NodeCounted | ReceivedTake::CheckedProof => Word::Proof,
     };
-    let did = if word < Word::Node {
-        match road {
-            Road::Pick => Did::NotOffered,
-            Road::MustSpend | Road::Inputs => Did::PaymentHeld,
+    let refused = |why| {
+        if road.picks() {
+            Did::NotOffered
+        } else {
+            why
         }
+    };
+    let did = if word < Word::Node {
+        refused(Did::PaymentHeld)
     } else if road == Road::Pick && !counted {
         // The pick takes only what is counted: a payment a host holds for its
         // proof is spent by an action that names its coin.
         Did::NotOffered
-    } else if named {
+    } else if named && (road != Road::Allocator || word == Word::Proof) {
         Did::Spent { labelled: true }
     } else if word >= any_action_spends_it_from {
         Did::Spent {
             labelled: word < Word::Proof,
         }
-    } else if road == Road::Pick {
-        Did::NotOffered
     } else {
-        Did::NotNamed
+        refused(Did::NotNamed)
     };
     (if counted { WORTH } else { 0 }, did)
 }
@@ -314,7 +213,7 @@ async fn table_of(least: ReceivedTake) {
     ];
     let mut cells = 0;
     for word in words {
-        for road in [Road::Pick, Road::MustSpend, Road::Inputs] {
+        for road in ROADS {
             for labels in [&[][..], &[RULE]] {
                 let w = World::standing_on(least, word, road == Road::Inputs).await;
                 let counted = w.counted(road == Road::Inputs).await;
@@ -329,7 +228,7 @@ async fn table_of(least: ReceivedTake) {
             }
         }
     }
-    assert_eq!(cells, 30);
+    assert_eq!(cells, 50);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -566,35 +465,62 @@ async fn a_coin_of_the_wallets_own_action_is_asked_for_no_label() {
     }
 }
 
-/// The public allocator names no rule, so it is given a received coin where
-/// such an action is, and the transaction it is given to carries the label.
+/// A sync stores a coin with the purpose its source sent. A coin of a payment
+/// to the wallet is a received coin by its transaction, whatever that is: held
+/// below a node's word on every road, spent under the record from one on at
+/// the default, and for an action that names no rule at its proof alone where
+/// the host asks that.
 #[tokio::test]
-async fn the_public_allocator_reads_the_same_rule() {
-    for (least, given) in [
-        (ReceivedTake::Node, true),
-        (ReceivedTake::NodeCounted, false),
-    ] {
-        let w = World::standing_on(least, Word::Node, false).await;
-        let (user, basket): (i64, i64) =
-            sqlx::query_as("SELECT user_id, basket_id FROM outputs WHERE change = 1")
-                .fetch_one(w.store().pool())
+async fn a_synced_coin_is_a_received_one_whatever_its_purpose() {
+    for purpose in ["receive", "change"] {
+        for road in ROADS {
+            let kept = road == Road::Inputs;
+            let from = World::standing_on(ReceivedTake::Node, Word::Node, kept).await;
+            sqlx::query("UPDATE outputs SET purpose = ?")
+                .bind(purpose)
+                .execute(from.store().writer())
                 .await
                 .unwrap();
-        let spender: i64 = sqlx::query_scalar(
-            "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
-             version, lock_time, description, created_at, updated_at) \
-             VALUES (?, 'unsigned', 'a-spender', 1, 0, 1, 0, 'a spender', \
-             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING transaction_id",
-        )
-        .bind(user)
-        .fetch_one(w.store().writer())
-        .await
-        .unwrap();
-        let count = w.store().count_change_inputs(user, basket, true).await;
-        assert_eq!(count.unwrap(), i64::from(given), "{least:?}");
-        let store = w.store();
-        let coin = store.allocate_change_input(user, basket, 1_000, true, spender);
-        assert_eq!(coin.await.unwrap().is_some(), given, "{least:?}");
-        assert_eq!(w.last_action().await.1, given, "{least:?}");
+            let refused = |why| if road.picks() { Did::NotOffered } else { why };
+            for least in [ReceivedTake::Node, ReceivedTake::NodeCounted] {
+                let w = World::synced(&from, &[Post::Silent], &["unknown"]).await;
+                w.store().set_received_take(least).await.unwrap();
+                let name = format!("{purpose} {road:?} {least:?}");
+                for labels in [&[][..], &[RULE]] {
+                    let did = w.does(road, labels).await;
+                    assert_eq!(did, refused(Did::PaymentHeld), "{name} {labels:?}");
+                }
+                w.push().await;
+                let did = w.does(road, &[]).await;
+                let should = match least {
+                    ReceivedTake::Node => Did::Spent { labelled: true },
+                    _ => refused(Did::NotNamed),
+                };
+                assert_eq!(did, should, "{name}");
+            }
+        }
     }
+}
+
+/// What is built on such a coin is held to the label too, where the host
+/// spends a received coin on its proof.
+#[tokio::test]
+async fn what_is_built_on_a_synced_coin_waits_whatever_its_purpose() {
+    let from = World::standing_on(ReceivedTake::Node, Word::Node, false).await;
+    from.run("UPDATE outputs SET purpose = 'change'").await;
+    let mut w = World::synced(&from, &[Post::Silent], &["unknown"]).await;
+    let least = ReceivedTake::NodeCounted;
+    w.store().set_received_take(least).await.unwrap();
+    w.push().await;
+    w.paid.txid = w.sends(&[RULE]).await;
+    for road in [Road::Pick, Road::MustSpend, Road::Allocator] {
+        let refused = if road.picks() {
+            Did::NotOffered
+        } else {
+            Did::NotNamed
+        };
+        assert_eq!(w.does(road, &[]).await, refused, "{road:?}");
+    }
+    let spent = Did::Spent { labelled: true };
+    assert_eq!(w.does(Road::Pick, &[RULE]).await, spent);
 }

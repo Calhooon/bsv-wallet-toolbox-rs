@@ -309,7 +309,7 @@ async fn ten_coins(status: &str) -> (StorageSqlx, i64) {
     for coin in 0..10 {
         seed_another(&storage, user_id, 100_000 + coin).await;
     }
-    ::sqlx::query("UPDATE transactions SET status = ?")
+    ::sqlx::query("UPDATE transactions SET status = ?, is_outgoing = 1")
         .bind(status)
         .execute(storage.writer())
         .await

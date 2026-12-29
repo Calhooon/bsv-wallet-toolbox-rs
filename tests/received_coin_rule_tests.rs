@@ -498,7 +498,7 @@ async fn with_both_held_the_own_change_is_taken_and_the_received_coin_passed_ove
 }
 
 #[tokio::test]
-async fn own_change_restored_by_internalizing_it_again_is_a_received_coin() {
+async fn own_change_restored_by_internalizing_it_again_is_the_actions_own() {
     let root = PrivateKey::random();
     let (tx, txid, _, sender) = received(&root, true, 6);
     let wallet = funded(&root, tx.clone(), &txid, &sender).await;
@@ -543,14 +543,9 @@ async fn own_change_restored_by_internalizing_it_again_is_a_received_coin() {
     let (status, purpose, _, _) = coin_at(&wallet, &action_txid, vout).await;
     println!("restored own change: status {status}, purpose {purpose}");
     assert_eq!((status.as_str(), purpose.as_str()), ("unproven", "receive"));
-    let without = spend(&wallet, action(1_000, &[], false)).await.map(|_| ());
-    println!("restored own change, no label: {without:?}");
-    assert!(without
-        .as_ref()
-        .is_err_and(|e| e.starts_with("Insufficient funds: need ")));
-    let with = spend(&wallet, action(1_000, &[RULE], false)).await.unwrap();
+    let spent = spend(&wallet, action(1_000, &[], false)).await.unwrap();
     assert_eq!(
-        spends(&with, &action_txid, vout, satoshis, &lock),
+        spends(&spent, &action_txid, vout, satoshis, &lock),
         Some(true)
     );
 }

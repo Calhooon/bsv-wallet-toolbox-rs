@@ -102,8 +102,7 @@ impl NamedCoin {
             SELECT o.output_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
-                   COALESCE(o.purpose, '') = 'receive' AS received,
-                   t.is_outgoing,
+                   t.is_outgoing = 0 AS received,
                    (1 = 1 {received}) AS offered,
                    COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed
             FROM outputs o
@@ -149,10 +148,9 @@ impl NamedCoin {
         }
         let status: String = get(&row, "tx_status")?;
         // R1 (d): the list names a coin; it does not bypass the received rule.
+        // A payment merged into the wallet's own action is that action's.
         let received: bool = get(&row, "received")?;
-        // A payment to the wallet, not one merged into its own action.
-        let paid = received && !get::<bool>(&row, "is_outgoing")?;
-        let below_proof = paid && (status == "unproven" || status == "sending");
+        let below_proof = received && (status == "unproven" || status == "sending");
         if below_proof {
             // Below a node's word no action reaches it, whatever it names.
             refuse_unreachable(conn, &txid).await?;
@@ -171,7 +169,7 @@ impl NamedCoin {
         }
         // A received payment a node holds is spent by the action that names
         // it while the host still waits for its proof (`sending`).
-        if status != "completed" && status != "unproven" && !(paid && status == "sending") {
+        if status != "completed" && status != "unproven" && !(received && status == "sending") {
             return Err(refusal(
                 index,
                 outpoint,

@@ -761,10 +761,12 @@ mod received_rule_tests {
             .await
             .unwrap();
         seed_change_output_with_status(&storage, user.user_id, 10_000, "unproven", "a169").await;
-        sqlx::query("UPDATE outputs SET purpose = 'receive'")
-            .execute(storage.writer())
-            .await
-            .unwrap();
+        for sql in [
+            "UPDATE outputs SET purpose = 'receive'",
+            "UPDATE transactions SET is_outgoing = 0",
+        ] {
+            sqlx::query(sql).execute(storage.writer()).await.unwrap();
+        }
         (storage, user.user_id, basket.basket_id)
     }
 
@@ -817,8 +819,9 @@ mod received_rule_tests {
             ("nosend", "receive", true, "seen", 0),
             ("failed", "receive", true, "seen", 0),
         ] {
-            sqlx::query("UPDATE transactions SET status = ?")
+            sqlx::query("UPDATE transactions SET status = ?, is_outgoing = ?")
                 .bind(status)
+                .bind(purpose == "change")
                 .execute(storage.writer())
                 .await
                 .unwrap();
