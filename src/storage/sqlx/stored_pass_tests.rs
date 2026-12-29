@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::ended_line::Ended;
-use super::proof_attempt_backstop_tests::{attempts_of, nobody_holds, seed_broadcast};
+use super::proof_attempt_backstop_tests::{attempts_of, nobody_holds, seed_broadcast, word_of};
 use super::reorg_tests::{insert_proven, single_leaf_bump, storage};
 use super::stored_index_tests::warnings::Warnings;
 use super::stored_index_tests::{free, two_coins, unspent, write};
@@ -96,6 +96,87 @@ async fn a_recovery_opens_every_closed_output_but_the_one_that_cannot_be_read() 
         let kept = "monitor_events WHERE event = 'outputWithheld'";
         assert_eq!(count(&s, kept).await, 1, "{change}");
     }
+}
+
+/// Whether a closed output may be offered already, or whose it is, is not
+/// known of a row that cannot say so: its record is kept, and the pass after
+/// the row is put right opens the coin.
+#[tokio::test]
+async fn a_closed_output_whose_row_cannot_be_read_keeps_its_record_and_opens_once_mended() {
+    let (heard, _guard) = Warnings::heard();
+    for (unread, mended) in [
+        ("spendable = 0.5", "spendable = 0"),
+        ("spendable = 'x'", "spendable = 0"),
+        ("spendable = X'01'", "spendable = 0"),
+        ("spent_by = 'x'", "spent_by = NULL"),
+        ("transaction_id = 0.5", "transaction_id = 1"),
+    ] {
+        for both in [false, true] {
+            let s = two_coins("6", false).await;
+            let mut conn = s.writer().acquire().await.unwrap();
+            let now = chrono::Utc::now();
+            stored_spenders::record_withheld_of(&mut conn, &"a1".repeat(32), now)
+                .await
+                .unwrap();
+            drop(conn);
+            unspent(&s);
+            write(&s, "PRAGMA foreign_keys = OFF").await;
+            let of = if both { "1, 2" } else { "1" };
+            write(
+                &s,
+                &format!("UPDATE outputs SET {unread} WHERE output_id IN ({of})"),
+            )
+            .await;
+            let (open, left) = if both { (vec![], 2) } else { (vec![2], 1) };
+            s.un_fail().await.unwrap();
+            assert_eq!(free(&s).await, open, "{unread}");
+            let kept = "monitor_events WHERE event = 'outputWithheld'";
+            assert_eq!(count(&s, kept).await, left, "{unread}: the records kept");
+            let said = heard.with("cannot be read");
+            assert_eq!(said.len(), 1, "{unread}: one warning a pass: {said:?}");
+            for id in 1..=left {
+                let row = format!("the row of output {id} cannot be read");
+                assert!(said[0].contains(&row), "{unread}: {said:?}");
+            }
+            write(
+                &s,
+                &format!("UPDATE outputs SET {mended} WHERE output_id IN ({of})"),
+            )
+            .await;
+            s.un_fail().await.unwrap();
+            assert_eq!(free(&s).await, [1, 2], "{unread}: mended");
+            assert_eq!(count(&s, kept).await, 0, "{unread}: mended");
+        }
+    }
+}
+
+/// The proof pass writes a proof kept as JSON anew, at the height its row
+/// holds or, where that is 0, its block's: a row that holds no number there is
+/// left as it is.
+#[tokio::test]
+async fn a_proof_kept_as_json_beside_no_height_is_left_as_it_is() {
+    let (heard, _guard) = Warnings::heard();
+    let s = storage().await;
+    let owed = seed_broadcast(&s, "c1", 0).await.txid;
+    word_of(&s, &owed, "mined");
+    for txid in ["c3".repeat(32), "c5".repeat(32)] {
+        let path = serde_json::json!({"index": 0, "txOrId": txid, "target": "d4".repeat(32), "nodes": ["e6".repeat(32)]});
+        let path = path.to_string();
+        insert_proven(&s, &txid, 0, "", &[1], path.as_bytes()).await;
+    }
+    write(
+        &s,
+        "UPDATE proven_txs SET height = 0.5 WHERE proven_tx_id = 1",
+    )
+    .await;
+    s.synchronize_transaction_statuses().await.unwrap();
+    named(&heard, "provenTx 1", "a proof kept as JSON");
+    let as_it_was = "proven_txs WHERE proven_tx_id = 1 AND height = 0.5 AND block_hash = '' \
+                     AND substr(hex(merkle_path), 1, 2) = '7B'";
+    assert_eq!(count(&s, as_it_was).await, 1);
+    let anew = "proven_txs WHERE proven_tx_id = 2 AND height > 0 AND block_hash <> '' \
+                AND substr(hex(merkle_path), 1, 2) <> '7B'";
+    assert_eq!(count(&s, anew).await, 1);
 }
 
 /// The passes over requests: the one that sends, the one that asks for proofs

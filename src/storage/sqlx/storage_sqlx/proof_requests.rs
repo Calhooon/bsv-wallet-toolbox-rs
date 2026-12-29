@@ -5,7 +5,7 @@ use super::{
     StorageSqlx, TxSynchronizedStatus, WalletStorageReader,
 };
 use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
-use crate::storage::sqlx::stored_rows::{get, one_more_attempt, readable, whole};
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt, readable};
 
 /// The note the proof pass leaves on a request it asks no proof for.
 pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
@@ -648,7 +648,7 @@ impl StorageSqlx {
 
         let mut repaired_count = 0u32;
         let repair_txs = readable(&repair_txs, |row| {
-            let height = whole(row, "height")?.and_then(|height| u32::try_from(height).ok());
+            let height = u32::try_from(get::<i64>(row, "height")?).ok();
             let path: Vec<u8> = get(row, "merkle_path")?;
             Ok((
                 get::<i64>(row, "proven_tx_id")?,

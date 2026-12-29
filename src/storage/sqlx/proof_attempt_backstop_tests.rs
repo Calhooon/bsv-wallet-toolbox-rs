@@ -140,8 +140,14 @@ fn no_proof() -> MockResponse<GetMerklePathResult> {
 
 /// Every source says it has never heard of `txid`; the coins are unspent.
 pub(super) fn nobody_holds(s: &StorageSqlx, txid: &str) {
+    word_of(s, txid, "unknown");
+}
+
+/// Every source says `word` of `txid` and has no proof of it; the coins are
+/// unspent.
+pub(super) fn word_of(s: &StorageSqlx, txid: &str, word: &str) {
     let mock = MockWalletServicesBuilder::default()
-        .get_status_for_txids_response(status(TxStatusDetail::new(txid, "unknown", None)))
+        .get_status_for_txids_response(status(TxStatusDetail::new(txid, word, Some(3))))
         .get_merkle_path_response(no_proof())
         .is_utxo_response(MockResponse::Success(true))
         .build();
