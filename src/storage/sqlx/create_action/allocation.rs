@@ -1,6 +1,7 @@
 use super::beef::{
     assemble_input_beef, change_coin_gap, judge_caller_beef, AssemblyTrackers, CoinGap,
 };
+use super::beef_verification::Coin;
 use super::change::plan_change;
 use super::inputs::validate_and_extend_inputs;
 use super::outputs::validate_and_extend_outputs;
@@ -8,13 +9,10 @@ use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts::{self, IS_COIN};
-use crate::storage::sqlx::contested_change::{
-    leaving_out, withheld_change_on, WithheldOnce, ANY_RECORD,
-};
+use crate::storage::sqlx::contested_change::{leaving_out, WithheldOnce, ANY_RECORD};
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::{self, fits, get};
-use bsv_rs::transaction::beef_stream::Hash32;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -56,7 +54,14 @@ pub(super) async fn count_change_inputs(
     user_id: i64,
     basket_id: i64,
 ) -> Result<usize> {
-    count_change_inputs_under_rule(conn, user_id, basket_id, ReceivedRule::default()).await
+    count_change_inputs_under_rule(
+        conn,
+        user_id,
+        basket_id,
+        ReceivedRule::default(),
+        &mut WithheldOnce::default(),
+    )
+    .await
 }
 
 /// Counts change inputs eligible under this action's received rule: only
@@ -67,10 +72,11 @@ pub(super) async fn count_change_inputs_under_rule(
     user_id: i64,
     basket_id: i64,
     rule: ReceivedRule,
+    withheld: &mut WithheldOnce,
 ) -> Result<usize> {
     // The records of withheld change are asked in the count itself: a wallet
     // with none pays no query of its own for them.
-    let mut not_withheld = String::new();
+    let mut not_withheld = withheld.known().map(leaving_out).unwrap_or_default();
     let received = rule.offered_clause();
     loop {
         let sql = format!(
@@ -96,7 +102,7 @@ pub(super) async fn count_change_inputs_under_rule(
             .fetch_one(&mut *conn)
             .await?;
         if not_withheld.is_empty() && get::<bool>(&row, "may_withhold")? {
-            not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
+            not_withheld = leaving_out(withheld.read(conn, user_id).await?);
             if !not_withheld.is_empty() {
                 continue;
             }
@@ -532,11 +538,11 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 impl Door<'_> {
-    /// The transactions whose coins the call names in its `inputs`.
-    fn named_in_inputs(&self) -> HashSet<Hash32> {
+    /// The coins the call names in its `inputs`.
+    fn named_in_inputs(&self) -> HashSet<Coin> {
         let inputs = self.args.inputs.iter().flatten();
         inputs
-            .map(|input| *input.outpoint.txid.as_wire_bytes())
+            .map(|input| (*input.outpoint.txid.as_wire_bytes(), input.outpoint.vout))
             .collect()
     }
 
@@ -574,6 +580,7 @@ impl Door<'_> {
         // A second pre-check picks afresh: the first one's coins go back.
         reserved.release_all();
         let mut conn = self.storage.pool().acquire().await?;
+        let mut withheld = WithheldOnce::default();
         let extended_outputs = validate_and_extend_outputs(self.args)?;
         let rule = self.received_rule(&mut conn).await?;
         let extended_inputs = validate_and_extend_inputs(
@@ -590,6 +597,7 @@ impl Door<'_> {
             self.user_id,
             self.change_basket.basket_id,
             rule,
+            &mut withheld,
         )
         .await?;
         let caller = chain_tracker.map(|inner| RecordingTracker {
@@ -629,6 +637,7 @@ impl Door<'_> {
                 &mut self.dry_run(rule, &mut *reserved, &skip),
                 &self.storage.rng,
                 scripts,
+                &mut withheld,
             )
             .await;
             // Uncovered: planned once more without the other calls'
@@ -652,6 +661,7 @@ impl Door<'_> {
                     &mut self.dry_run(rule, &mut own_only, &skip),
                     &self.storage.rng,
                     scripts,
+                    &mut withheld,
                 )
                 .await
                 .is_ok();
@@ -788,9 +798,15 @@ mod received_rule_tests {
         let (storage, user_id, basket_id) = received_change().await;
         let mut conn = storage.pool().acquire().await.unwrap();
         let rule = strict(false);
-        let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
-            .await
-            .unwrap();
+        let count = count_change_inputs_under_rule(
+            &mut conn,
+            user_id,
+            basket_id,
+            rule,
+            &mut WithheldOnce::default(),
+        )
+        .await
+        .unwrap();
         let mut reserved = PickReservation::new(Default::default());
         let picked = allocate_change_input_by(
             &mut conn,
@@ -850,9 +866,15 @@ mod received_rule_tests {
                 .unwrap();
             let mut conn = storage.pool().acquire().await.unwrap();
             let rule = strict(allow_received);
-            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
-                .await
-                .unwrap();
+            let count = count_change_inputs_under_rule(
+                &mut conn,
+                user_id,
+                basket_id,
+                rule,
+                &mut WithheldOnce::default(),
+            )
+            .await
+            .unwrap();
             let mut reserved = PickReservation::new(Default::default());
             let picked = allocate_change_input_by(
                 &mut conn,

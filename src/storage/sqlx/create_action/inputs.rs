@@ -2,7 +2,6 @@ use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
 use crate::storage::sqlx::amounts;
-use crate::storage::sqlx::contested_change::{withheld_by_maker_on, WITHHELD};
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
 use crate::storage::sqlx::received_rule::ReceivedRule;
@@ -47,8 +46,6 @@ pub(super) async fn validate_and_extend_inputs(
     use bsv_rs::transaction::Beef;
 
     let mut extended = Vec::new();
-    // Read once, for the first input the store holds a row of.
-    let mut withheld = None;
     // Parse input_beef if provided (needed for external inputs)
     let input_beef = if let Some(ref beef_bytes) = args.input_beef {
         Beef::from_binary(beef_bytes).ok()
@@ -140,15 +137,6 @@ pub(super) async fn validate_and_extend_inputs(
                 if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
                     return Err(Error::ValidationError(format!(
                         "inputs[{i}]: output {txid}.{vout} {why}"
-                    )));
-                }
-                let held_back = match &withheld {
-                    Some(read) => read,
-                    None => withheld.insert(withheld_by_maker_on(conn, user_id).await?),
-                };
-                if held_back.contains(&out.transaction_id) {
-                    return Err(Error::ValidationError(format!(
-                        "inputs[{i}]: output {txid}.{vout} {WITHHELD}"
                     )));
                 }
             }
