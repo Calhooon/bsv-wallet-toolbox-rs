@@ -149,7 +149,7 @@ impl HeardWord {
         let service = service(&result.name);
         let tx = result.answers.of(txid);
         if let Some(heard) = tx.and_then(|tx| tx.heard.as_ref()) {
-            return Self::new(txid, kind_of(service.1, heard, false), Some(heard), at);
+            return Self::new(txid, kind_of(service.1, heard, false), heard.into(), at);
         }
         let answer = result.answer_to(txid);
         if let Some(said) = tx.and_then(|tx| tx.said.as_ref()) {
@@ -159,7 +159,7 @@ impl HeardWord {
                 PostAnswer::Has | PostAnswer::Took => kind_of(service.1, said, false),
                 PostAnswer::Refused => kind_of(service.1, said, true),
             };
-            return Self::new(txid, kind, Some(said), at);
+            return Self::new(txid, kind, said.into(), at);
         }
         // Nothing said beside the answer: a host's own service, or a post
         // whose answer gives no word of this transaction.
@@ -178,12 +178,12 @@ impl HeardWord {
                 HeardKind::NoAnswer
             }
         };
-        let said = entry.map(|entry| Said {
-            text: entry.data.clone(),
-            competing_txs: entry.competing_txs.clone().unwrap_or_default(),
-            ..Said::default()
+        let written = entry.map_or(Written::default(), |entry| Written {
+            text: entry.data.as_deref(),
+            competing_txs: entry.competing_txs.as_deref().unwrap_or_default(),
+            ..Written::default()
         });
-        Self::new(txid, kind, said.as_ref(), at)
+        Self::new(txid, kind, written, at)
     }
 
     /// Is it a refusal? An orphan the service keeps is none.
@@ -218,36 +218,29 @@ impl HeardWord {
         at: DateTime<Utc>,
     ) -> Self {
         let service = service(instance);
-        let (kind, said) = match answer {
-            ByIdAnswer::DoesNotHaveIt => (HeardKind::NotHere, None),
-            ByIdAnswer::CannotSay => (HeardKind::Unclear, None),
-            ByIdAnswer::Says(said) => (kind_of(service.1, said, false), Some(said)),
+        let (kind, written) = match answer {
+            ByIdAnswer::DoesNotHaveIt => (HeardKind::NotHere, Written::default()),
+            ByIdAnswer::CannotSay => (HeardKind::Unclear, Written::default()),
+            ByIdAnswer::Says(said) => (kind_of(service.1, said, false), said.into()),
         };
-        Self::new(txid, kind, said, at)
+        Self::new(txid, kind, written, at)
     }
 
     /// The one place that lets a service's text and its rivals through, of a
     /// word about `txid`.
-    fn new(txid: &str, kind: HeardKind, said: Option<&Said>, at: DateTime<Utc>) -> Self {
-        let said = said.cloned().unwrap_or_default();
-        // A service may name anything: only a transaction's id is a rival, once
-        // and in one letter case, and the payment is none of its own.
-        let mut rivals = Vec::new();
-        if kind == HeardKind::DoubleSpend {
-            let named = said.competing_txs.iter().filter_map(|named| txid_of(named));
-            for rival in named.map(|rival| rival.to_string()) {
-                if !rival.eq_ignore_ascii_case(txid) && !rivals.contains(&rival) {
-                    rivals.push(rival);
-                }
-            }
-            rivals.truncate(RIVALS_MAX);
-        }
+    fn new(txid: &str, kind: HeardKind, said: Written<'_>, at: DateTime<Utc>) -> Self {
+        let rivals = if kind == HeardKind::DoubleSpend {
+            rivals(txid, said.competing_txs)
+        } else {
+            Vec::new()
+        };
         let mut word = Self {
             kind,
             // A word nobody defines is a text of the service's own.
             word: said
                 .word
-                .filter(|word| !matches!(word, StatusWord::Undefined(_))),
+                .filter(|word| !matches!(word, StatusWord::Undefined(_)))
+                .cloned(),
             text: None,
             code: said.code,
             rivals,
@@ -260,9 +253,48 @@ impl HeardWord {
     }
 }
 
+/// What a service wrote beside its answer, borrowed: it can be of any length,
+/// and only what is kept of it is copied.
+#[derive(Clone, Copy, Default)]
+struct Written<'a> {
+    word: Option<&'a StatusWord>,
+    text: Option<&'a str>,
+    code: Option<i32>,
+    competing_txs: &'a [String],
+}
+
+impl<'a> From<&'a Said> for Written<'a> {
+    fn from(said: &'a Said) -> Self {
+        Self {
+            word: said.word.as_ref(),
+            text: said.text.as_deref(),
+            code: said.code,
+            competing_txs: &said.competing_txs,
+        }
+    }
+}
+
+/// The rivals of `txid` among those a service `named`, which may be anything:
+/// only a transaction's id is one, once and in one letter case, and the
+/// payment is none of its own. The list is as long as the service made it: it
+/// is read no further than the last one kept.
+fn rivals<'a>(txid: &str, named: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    for rival in named.into_iter().filter_map(|named| txid_of(named)) {
+        let rival = rival.to_string();
+        if !rival.eq_ignore_ascii_case(txid) && !kept.contains(&rival) {
+            kept.push(rival);
+            if kept.len() == RIVALS_MAX {
+                break;
+            }
+        }
+    }
+    kept
+}
+
 /// `text` on one line, cut at a character's end to the [`TEXT_MAX_BYTES`] it
 /// takes where it is kept: a quote and a backslash are two there.
-fn cut(text: String) -> String {
+fn cut(text: &str) -> String {
     let mut room = TEXT_MAX_BYTES;
     let in_line = |c: char| if c.is_control() { ' ' } else { c };
     text.chars()

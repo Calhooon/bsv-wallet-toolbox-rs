@@ -581,6 +581,35 @@ async fn the_payment_is_no_rival_of_its_own() {
     assert_eq!((word.kind, word.rivals), (DoubleSpend, vec![]));
 }
 
+/// Of the transactions a service names no more are read than it takes to have
+/// the four that are kept, however many it names.
+#[test]
+fn a_long_list_of_rivals_is_read_no_further_than_the_fourth() {
+    let own = one().1;
+    let ids: Vec<String> = (1..=200_000).map(|n| format!("{n:064x}")).collect();
+    let odd = [
+        own.clone(),
+        RIVAL.into(),
+        "no id".into(),
+        RIVAL.to_uppercase(),
+    ];
+    for (named, kept, needed) in [
+        (ids.clone(), ids[..4].to_vec(), 4),
+        // The payment, one that is no id and one named twice take no place.
+        (
+            [&odd[..], &ids[..]].concat(),
+            [&[RIVAL.to_string()], &ids[..3]].concat(),
+            7,
+        ),
+        (ids[..2].to_vec(), ids[..2].to_vec(), 2),
+    ] {
+        let read = std::cell::Cell::new(0);
+        let counted = named.iter().inspect(|_| read.set(read.get() + 1));
+        assert_eq!(rivals(&own, counted), kept);
+        assert_eq!(read.get(), needed, "of {}", named.len());
+    }
+}
+
 /// One item of ARC's answer to several, about the transaction it names: a
 /// refusing word by its code, and an error with no word by its own.
 #[tokio::test]
