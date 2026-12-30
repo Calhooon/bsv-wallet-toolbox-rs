@@ -136,20 +136,25 @@ pub fn recorded(host: &str, says: Says, txid: &str) -> LoopbackAnswer {
 
 /// The real services of `ladder`, each rung answering as `says` tells for
 /// its place (the first rung is 0), about `txid`.
-#[allow(deprecated)] // the classic mode is named by its deprecated option
 pub fn services(
     (mode, posts): (Mode, PostBeefMode),
     says: &dyn Fn(usize) -> Says,
     txid: &str,
 ) -> (Services, Arc<LoopbackTable>) {
-    // A rung's gate is the process's, one a key: each ladder has its own.
-    static KEY: AtomicUsize = AtomicUsize::new(0);
-    let key = format!("key-{}", KEY.fetch_add(1, SeqCst));
     let table = LoopbackTable::new();
     for (place, host) in mode.rungs().iter().enumerate() {
         let answer = recorded(host, says(place), txid);
         table.on("POST", host, post_path(host), answer);
     }
+    (over((mode, posts), &table), table)
+}
+
+/// The real services of a ladder, answered from `table`.
+#[allow(deprecated)] // the classic mode is named by its deprecated option
+pub fn over((mode, posts): (Mode, PostBeefMode), table: &Arc<LoopbackTable>) -> Services {
+    // A rung's gate is the process's, one a key: each ladder has its own.
+    static KEY: AtomicUsize = AtomicUsize::new(0);
+    let key = format!("key-{}", KEY.fetch_add(1, SeqCst));
     let options = ServicesOptions::mainnet()
         .with_woc_api_key(&key)
         .with_bitails_api_key(&key)
@@ -164,7 +169,7 @@ pub fn services(
         .building(|| Services::with_options(Chain::Main, options))
         .unwrap();
     services.post_beef_mode = posts;
-    (services, table)
+    services
 }
 
 /// A wallet's store with one queued payment, not posted yet.

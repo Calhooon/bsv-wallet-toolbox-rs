@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bsv_rs::wallet::InternalizeActionArgs;
+use bsv_wallet_toolbox_rs::services::post_answer::Said;
 use bsv_wallet_toolbox_rs::storage::entities::*;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{
@@ -646,6 +647,10 @@ impl MonitorStorage for Double {
             (txid, provider, double_spend),
             answer,
         )
+    }
+    async fn hear_pushed_word(&self, txid: &str, provider: &str, said: &Said) -> Result<bool> {
+        let answer = MonitorStorage::hear_pushed_word(&self.inner, txid, provider, said).await;
+        self.heard("hear_pushed_word", (txid, provider, said), answer)
     }
     async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
         let answer =

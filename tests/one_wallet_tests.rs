@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use bsv_rs::wallet::{AbortActionArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::monitor::Monitor;
+use bsv_wallet_toolbox_rs::services::post_answer::{Said, StatusWord};
 use bsv_wallet_toolbox_rs::services::PostBeefResult;
 use bsv_wallet_toolbox_rs::storage::entities::*;
 use bsv_wallet_toolbox_rs::storage::*;
@@ -345,6 +346,10 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.process_sync_chunk_mapped(args(), brought(), &mut SyncMap::default()),
     );
     // MonitorStorage.
+    let refused = Said {
+        word: Some(StatusWord::Rejected),
+        ..Said::default()
+    };
     ask!(
         answered,
         s = at,
@@ -372,6 +377,7 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.mark_transaction_seen_on_network_by(&f.waits, "a"),
         s.mark_transaction_rejected(&f.waits, false),
         s.mark_transaction_rejected_by(&f.waits, "a", true),
+        s.hear_pushed_word(&f.waits, "a", &refused),
         s.queue_competitor_proof_asks(&f.waits, std::slice::from_ref(&f.mined)),
         s.ingest_push_proof(&f.waits, &path_of(&f.waits), HEIGHT, "ab"),
     );

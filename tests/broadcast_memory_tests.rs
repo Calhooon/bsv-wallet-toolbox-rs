@@ -280,7 +280,8 @@ mod arcade_reduced {
         let mut server = mockito::Server::new_async().await;
         let single = server
             .mock("POST", "/tx")
-            .with_status(465)
+            // Arcade writes its verdicts as a 400 with the code in the body.
+            .with_status(400)
             .with_header("content-type", "application/json")
             .with_body(r#"{"status":465,"title":"Fee too low","detail":"The fees are too low"}"#)
             .expect(1)
@@ -297,7 +298,7 @@ mod arcade_reduced {
         single.assert_async().await;
         batch.assert_async().await;
         assert_eq!(result.status, "error");
-        assert_eq!(result.txid_results[0].status, "465");
+        assert_eq!(result.txid_results[0].status, "400");
         assert!(delivery.reduced);
         assert!(
             !delivery.fallback_full,
