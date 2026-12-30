@@ -18,10 +18,12 @@
 //! 5. every transaction whole ([`ReceivedBeef::whole_roots`]: an entry the
 //!    BEEF names by its id without its bytes is refused);
 //! 6. every root against the tracker ([`check_roots`]);
-//! 7. every input of every transaction the BEEF does not prove (the
-//!    subject and each unproven ancestor) run against the output it spends
-//!    ([`check_input_scripts`], `input_scripts.rs`): a transaction the BEEF
-//!    proves is not run; an input that does not pass is refused,
+//! 7. one coin spent once ([`check_input_scripts`], `coin_spends.rs`): an
+//!    unproven transaction that spends a coin another transaction of the
+//!    BEEF spends is refused at that input. Then every input of every
+//!    transaction the BEEF does not prove (the subject and each unproven
+//!    ancestor) run against the output it spends (`input_scripts.rs`): a
+//!    transaction the BEEF proves is not run. Either refusal is
 //!    `spend refused at offset <n>, input <i> of <txid>: <why>`.
 //!
 //! The reference's wallet and storage each verify a received BEEF
@@ -35,6 +37,7 @@ use bsv_rs::transaction::{Beef, BeefStream, ChainTracker};
 
 use crate::error::{Error, Result};
 
+mod coin_spends;
 mod input_scripts;
 
 tokio::task_local! {
@@ -193,8 +196,8 @@ pub(crate) async fn check_roots(
     Ok(())
 }
 
-/// Step 7: every input of every transaction of `bytes` the BEEF does not
-/// prove (the subject and each unproven ancestor) run against the output
+/// Step 7: each coin of `bytes` spent once, then every input of every
+/// transaction of `bytes` the BEEF does not prove (the subject and each unproven ancestor) run against the output
 /// it spends, under the word for that input on the network `network` with
 /// `tracker`'s mining tip (the tip asked before the scripts run, both
 /// before any row is written). A transaction the BEEF proves is not run.
