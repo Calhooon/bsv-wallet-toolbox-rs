@@ -9,7 +9,7 @@ pub(crate) use isolated::{
     AnswerRead, Client, ClientBuilder, RequestBuilder, RequestError, Response,
 };
 // A host's tests reach the table through `benchmark_support` (#683).
-#[cfg(feature = "bench-support")]
+#[cfg(any(feature = "bench-support", all(test, feature = "sqlite")))]
 pub use loopback_table::{LoopbackAnswer, LoopbackTable};
 // URL parsing for argument guards outside providers (issuance certifierUrl).
 pub(crate) use reqwest::Url;

@@ -364,3 +364,7 @@ fn ground_of_a_node(said: &Said) -> HeardKind {
 #[cfg(test)]
 #[path = "sent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sent_verdict_tests.rs"]
+mod verdict_tests;

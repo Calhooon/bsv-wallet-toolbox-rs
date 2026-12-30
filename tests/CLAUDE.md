@@ -33,7 +33,7 @@ Most integration tests require the `sqlite` feature (default). The `valid_create
 | `beef_edge_cases.rs` | 309 | 5 | none | BEEF format edge cases and serialization roundtrips |
 | `double_spend_tests.rs` | 309 | 5 | none | Double-spend detection data structures and status enums |
 | `error_path_tests.rs` | 250 | 5 | none | Error variant construction, Display, conversions |
-| `arcade_status_vector_tests.rs` | 455 | 5 | none/`sqlite` | Arcade's status words through every toolbox surface (`tests/vectors/arcade_status_verdicts.json`: 59 recorded bodies and the latch sequence) |
+| `arcade_status_vector_tests.rs` | 443 | 5 | none/`sqlite` | Arcade's status words through every toolbox surface (`tests/vectors/arcade_status_verdicts.json`: 59 recorded bodies and the latch sequence) |
 | `received_take_tests.rs` | 227 | 8 | `sqlite` | What a received payment is taken on: held on a broadcaster's receipt, taken by each later word of a node, and the typed read of each standing; how often each pass asks about a held one no source knows |
 | `received_take_option_tests.rs` | 137 | 4 | `sqlite` (one more with `remote`) | `WalletOptions::received_take`: each value at the receive door, over a store, a manager and a remote store |
 | `received_take_kept_tests.rs` | 236 | 4 | `sqlite` | The store's value of `received_take` is the truth (#1101): a second process builds a wallet with no value named over the file of an open one, and the value, the payment's row and what a plain spend through each is offered stay, at each of the three; a value named is written and a change said once; a store never given one reads `Node`. The second process is this binary, `the_second_process` |
