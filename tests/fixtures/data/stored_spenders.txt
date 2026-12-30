@@ -596,18 +596,18 @@ linked|proven in one bundle, rows true need 6500	over ["2.0", "4.0"] change [146
 linked|proven in one bundle, rows true need 10500	over ["2.0", "4.0", "6.0", "7.0"] change [1434] carries {0, 1, 2, 4, 6, 7} wrote 64c0506217009d49
 linked|proven in one bundle, rows true need 14000	short: need 14062, have 12000; wrote nothing
 linked|proven in one bundle, rows true need 18000	short: need 18062, have 12000; wrote nothing
-any|0 of 5 need 28154	short: need 28171, have 11264; wrote nothing
+any|0 of 5 need 28154	short: need 28186, have 22764; wrote nothing
 any|1 of 4 need 22893	short: need 22925, have 19248; wrote nothing
 any|2 of 3 need 5934	over ["1.0"] change [3513] carries {0, 1} wrote 682c367221d7aa8d
 any|3 of 5 need 17187	short: need 17204, have 11500; wrote nothing
 any|4 of 2 need 1762	short: need 1765, have 0; wrote nothing
 any|5 of 3 need 3464	over ["1.0"] change [2412] carries {1} wrote f84649c6005da9aa
-any|6 of 3 need 7989	short: need 7992, have 0; wrote nothing
+any|6 of 3 need 7989	over ["0.0"] change [3554] carries {0} wrote 437687f4a21c327d
 any|7 of 5 need 39318	short: need 39350, have 11926; wrote nothing
 any|8 of 6 need 19045	over ["5.0", "2.0", "3.0"] change [11406] carries {2, 3, 5} wrote 295d81c88e01d3dc
 any|9 of 3 need 1055	over ["0.0"] change [3014] carries {0} wrote d125d1e0e0dc224f
 any|10 of 3 need 9867	short: need 9884, have 7954; wrote nothing
-any|11 of 6 need 32751	short: need 32768, have 9586; wrote nothing
+any|11 of 6 need 32751	short: need 32783, have 21097; wrote nothing
 any|12 of 5 need 11207	over ["1.0"] change [496] carries {1} wrote c2e39b6e98596088
 any|13 of 4 need 30961	short: need 30993, have 18999; wrote nothing
 any|14 of 5 need 18986	short: need 19003, have 6821; wrote nothing
@@ -647,11 +647,11 @@ any|47 of 6 need 31802	short: need 31819, have 9806; wrote nothing
 any|48 of 3 need 4860	over ["1.0"] change [2180] carries {1} wrote 7dda275e3c89f697
 any|49 of 3 need 18649	short: need 18652, have 0; wrote nothing
 any|50 of 6 need 12476	short: need 12508, have 10447; wrote nothing
-any|51 of 3 need 7710	short: need 7727, have 2447; wrote nothing
+any|51 of 3 need 7710	over ["0.0", "1.0"] change [1703] carries {0, 1} wrote 82bb296019c21878
 any|52 of 6 need 30588	over ["4.0", "5.0", "1.0", "2.0"] change [2962] carries {0, 1, 2, 4, 5} wrote 00ce21449faabb57
 any|53 of 5 need 10943	over ["2.0", "4.0"] change [9561] carries {0, 2, 4} wrote 2044dd1ccbab5e80
 any|54 of 3 need 16506	over ["1.0", "2.0"] change [6601] carries {0, 1, 2} wrote 0973dd8de732ff9b
-any|55 of 3 need 11898	short: need 11901, have 0; wrote nothing
+any|55 of 3 need 11898	short: need 11915, have 3227; wrote nothing
 any|56 of 2 need 7108	over ["0.0", "1.0"] change [3561] carries {0, 1} wrote a4cd3d042c58b44d
 any|57 of 5 need 18376	short: need 18408, have 10046; wrote nothing
 any|58 of 6 need 10666	short: need 10698, have 9641; wrote nothing
@@ -659,14 +659,14 @@ any|59 of 6 need 15542	short: need 15574, have 11662; wrote nothing
 any|60 of 4 need 5082	short: need 5099, have 1182; wrote nothing
 any|61 of 6 need 17604	short: need 17621, have 1570; wrote nothing
 any|62 of 4 need 8724	over ["1.0", "2.0"] change [3181] carries {1, 2} wrote efd7e9288592d974
-any|63 of 6 need 23849	short: need 23866, have 3671; wrote nothing
+any|63 of 6 need 23849	over ["2.0", "0.0", "3.0", "5.0"] change [1403] carries {0, 2, 3, 5} wrote b2a67392ed01798b
 any|64 of 4 need 20263	short: need 20310, have 18401; wrote nothing
 any|65 of 4 need 33496	short: need 33513, have 8898; wrote nothing
 any|66 of 2 need 5323	over ["0.0"] change [3759] carries {0} wrote 83956103efe38b28
 any|67 of 4 need 12187	over ["0.0", "3.0"] change [2767] carries {0, 2, 3} wrote 884ddd697b64d953
 any|68 of 2 need 10246	short: need 10249, have 0; wrote nothing
 any|69 of 3 need 7061	over ["1.0"] change [4014] carries {1} wrote 83a3b628951b0e21
-any|70 of 6 need 34975	short: need 34978, have 0; wrote nothing
+any|70 of 6 need 34975	short: need 34992, have 10879; wrote nothing
 any|71 of 6 need 2991	over ["0.0"] change [6122] carries {0} wrote c72d74ad203dcff8
 any|72 of 6 need 14830	short: need 14847, have 7449; wrote nothing
 any|73 of 5 need 27852	short: need 27884, have 12495; wrote nothing
@@ -692,7 +692,7 @@ any|92 of 5 need 26378	short: need 26410, have 14495; wrote nothing
 any|93 of 6 need 7229	over ["3.0"] change [3002] carries {3} wrote 58b01cc1ed468778
 any|94 of 2 need 7758	over ["0.0"] change [3527] carries {0} wrote b457d75fc00116a2
 any|95 of 5 need 16688	short: need 16705, have 6506; wrote nothing
-any|96 of 6 need 22932	short: need 22949, have 5304; wrote nothing
+any|96 of 6 need 22932	short: need 22979, have 15006; wrote nothing
 any|97 of 5 need 6290	over ["0.0", "4.0"] change [677] carries {0, 4} wrote 29c6968b14850841
 any|98 of 6 need 9531	short: need 9563, have 6902; wrote nothing
 any|99 of 3 need 4611	short: need 4614, have 0; wrote nothing
@@ -704,11 +704,11 @@ any|104 of 6 need 5072	over ["5.0"] change [5632] carries {5} wrote 8269236ae6ae
 any|105 of 4 need 3509	short: need 3526, have 2795; wrote nothing
 any|106 of 3 need 8526	over ["1.0", "0.0"] change [2861] carries {0, 1} wrote 1d10083aa1e84ebe
 any|107 of 6 need 21759	short: need 21806, have 15268; wrote nothing
-any|108 of 5 need 18048	short: need 18065, have 2015; wrote nothing
+any|108 of 5 need 18048	short: need 18080, have 11832; wrote nothing
 any|109 of 6 need 34907	short: need 34954, have 19910; wrote nothing
 any|110 of 6 need 31484	short: need 31531, have 12765; wrote nothing
 any|111 of 3 need 15531	over ["2.0", "1.0"] change [2254] carries {0, 1, 2} wrote e7e5a5bed4450572
-any|112 of 2 need 7717	short: need 7720, have 0; wrote nothing
+any|112 of 2 need 7717	over ["0.0"] change [2372] carries {0} wrote fd41df32d0898400
 any|113 of 4 need 2951	over ["2.0", "3.0"] change [2559] carries {2, 3} wrote 13eb0409319144b0
 any|114 of 6 need 22489	short: need 22521, have 20888; wrote nothing
 any|115 of 4 need 20199	short: need 20231, have 10716; wrote nothing
@@ -732,7 +732,7 @@ any|132 of 6 need 16421	short: need 16438, have 7688; wrote nothing
 any|133 of 4 need 8775	over ["0.0"] change [279] carries {0} wrote a2a2eda81abf9883
 any|134 of 5 need 8166	over ["2.0"] change [2132] carries {2} wrote 5b868896ac744fa7
 any|135 of 2 need 4526	over ["0.0"] change [1659] carries {0} wrote 1ef78d8027ec700c
-any|136 of 2 need 2443	short: need 2446, have 0; wrote nothing
+any|136 of 2 need 2443	short: need 2460, have 1842; wrote nothing
 any|137 of 6 need 9515	over ["2.0", "1.0"] change [1031] carries {1, 2} wrote 19dc5cfe6858c3d6
 any|138 of 4 need 6943	over ["0.0", "2.0"] change [8460] carries {0, 2} wrote 4b3257c286cf1f0b
 any|139 of 5 need 16578	short: need 16610, have 5170; wrote nothing
@@ -744,7 +744,7 @@ any|144 of 2 need 1114	over ["1.0"] change [2060] carries {1} wrote 0e3c3ce09e58
 any|145 of 2 need 9732	over ["1.0"] change [1788] carries {0, 1} wrote 4ce4f5e1c5519949
 any|146 of 3 need 25404	short: need 25436, have 18417; wrote nothing
 any|147 of 3 need 5267	over ["2.0"] change [1847] carries {2} wrote 7920c79f91b974c5
-any|148 of 4 need 8197	over ["3.0"] change [3026] carries {3} wrote 9280fdc07459ab6e
+any|148 of 4 need 8197	short: need 8214, have 7079; wrote nothing
 any|149 of 5 need 25862	short: need 25909, have 21108; wrote nothing
 any|150 of 2 need 984	over ["1.0"] change [200] carries {1} wrote bb6f4f58e9846a8d
 any|151 of 5 need 20892	short: need 20924, have 10151; wrote nothing
@@ -765,9 +765,9 @@ any|165 of 5 need 21020	short: need 21052, have 13125; wrote nothing
 any|166 of 6 need 11727	over ["5.0", "0.0"] change [4332] carries {0, 5} wrote f8b4e192fc209531
 any|167 of 4 need 9153	short: need 9185, have 7976; wrote nothing
 any|168 of 5 need 17338	short: need 17370, have 11727; wrote nothing
-any|169 of 6 need 20731	short: need 20763, have 11448; wrote nothing
+any|169 of 6 need 20731	over ["0.0", "4.0", "5.0"] change [4187] carries {0, 4, 5} wrote bd48bc097426fe13
 any|170 of 3 need 1271	short: need 1288, have 1112; wrote nothing
-any|171 of 5 need 14762	short: need 14765, have 0; wrote nothing
+any|171 of 5 need 14762	short: need 14779, have 8194; wrote nothing
 any|172 of 6 need 5540	over ["5.0"] change [4516] carries {5} wrote b2e1622664aea685
 any|173 of 5 need 8549	short: need 8566, have 7954; wrote nothing
 any|174 of 4 need 7216	over ["2.0"] change [4615] carries {2} wrote 3a3efaf1567e0c29
@@ -790,7 +790,7 @@ any|190 of 2 need 8084	over ["1.0"] change [1980] carries {0, 1} wrote 079334b73
 any|191 of 5 need 11596	over ["1.0", "0.0"] change [184] carries {0, 1} wrote 96bf297d0c06f669
 any|192 of 3 need 1	short: need 4, have 0; wrote nothing
 any|193 of 2 need 5381	short: need 5384, have 0; wrote nothing
-any|194 of 6 need 10613	short: need 10630, have 4047; wrote nothing
+any|194 of 6 need 10613	short: need 10645, have 5469; wrote nothing
 any|195 of 3 need 6648	over ["1.0", "0.0"] change [4303] carries {0, 1} wrote e7d671af36f21281
 any|196 of 4 need 15800	over ["0.0", "1.0"] change [61] carries {0, 1} wrote b84bd04fabb82868
 any|197 of 6 need 15455	short: need 15472, have 1448; wrote nothing
@@ -798,7 +798,7 @@ any|198 of 6 need 11919	short: need 11951, have 11426; wrote nothing
 any|199 of 3 need 5120	over ["1.0", "0.0"] change [5387] carries {0, 1} wrote 92d77d9d1a23e0a0
 any|200 of 3 need 10959	short: need 10976, have 10593; wrote nothing
 any|201 of 6 need 19613	short: need 19660, have 18349; wrote nothing
-any|202 of 6 need 27353	short: need 27356, have 0; wrote nothing
+any|202 of 6 need 27353	short: need 27385, have 11513; wrote nothing
 any|203 of 6 need 17062	over ["4.0", "0.0", "3.0"] change [7883] carries {0, 3, 4} wrote 73de7bcefa5ce2a9
 any|204 of 4 need 10343	short: need 10360, have 6796; wrote nothing
 any|205 of 4 need 7763	over ["2.0"] change [1085] carries {2} wrote 12610c16cb0ba49f
@@ -823,25 +823,25 @@ any|223 of 4 need 10471	short: need 10488, have 2720; wrote nothing
 any|224 of 4 need 7571	short: need 7588, have 7343; wrote nothing
 any|225 of 3 need 10358	over ["0.0"] change [465] carries {0} wrote cf29a2813527c3f1
 any|226 of 2 need 5916	over ["1.0", "0.0"] change [3543] carries {0, 1} wrote b2889bfad0eeb168
-any|227 of 5 need 14107	short: need 14110, have 0; wrote nothing
+any|227 of 5 need 14107	short: need 14124, have 3708; wrote nothing
 any|228 of 6 need 15040	over ["2.0", "5.0", "0.0"] change [1802] carries {0, 2, 5} wrote 3a9dae7632701248
 any|229 of 5 need 23537	short: need 23569, have 14519; wrote nothing
 any|230 of 4 need 14414	short: need 14446, have 9446; wrote nothing
 any|231 of 4 need 8299	over ["2.0"] change [3203] carries {2} wrote b8e7302fec96de95
 any|232 of 6 need 7614	short: need 7631, have 3371; wrote nothing
 any|233 of 3 need 7088	over ["1.0", "2.0"] change [6452] carries {1, 2} wrote 7ab78f19d5bbd122
-any|234 of 4 need 2985	short: need 2988, have 0; wrote nothing
+any|234 of 4 need 2985	short: need 3002, have 1719; wrote nothing
 any|235 of 5 need 13799	short: need 13831, have 12776; wrote nothing
 any|236 of 4 need 5530	short: need 5547, have 2609; wrote nothing
 any|237 of 6 need 10903	over ["3.0", "5.0"] change [12003] carries {3, 5} wrote 8f4f228b942b0975
-any|238 of 6 need 18791	short: need 18794, have 0; wrote nothing
+any|238 of 6 need 18791	short: need 18808, have 7211; wrote nothing
 any|239 of 3 need 12716	short: need 12748, have 6279; wrote nothing
 any|240 of 3 need 9305	over ["0.0", "1.0"] change [332] carries {0, 1} wrote 2f88ed709ff5df66
 any|241 of 2 need 1	short: need 4, have 0; wrote nothing
-any|242 of 5 need 21728	short: need 21760, have 11147; wrote nothing
+any|242 of 5 need 21728	short: need 21775, have 20165; wrote nothing
 any|243 of 2 need 11927	short: need 11944, have 6293; wrote nothing
 any|244 of 5 need 9553	over ["3.0"] change [232] carries {3} wrote 98e30d15545f05c5
-any|245 of 5 need 14223	short: need 14240, have 11119; wrote nothing
+any|245 of 5 need 14223	over ["0.0", "1.0"] change [4353] carries {0, 1} wrote db6064310191cdfe
 any|246 of 5 need 2759	short: need 2762, have 0; wrote nothing
 any|247 of 2 need 6333	over ["1.0"] change [1174] carries {1} wrote 5826a3ed5a1eab7a
 any|248 of 3 need 5494	over ["1.0"] change [3149] carries {1} wrote 99e9aa3504223da3
@@ -874,7 +874,7 @@ any|274 of 3 need 2376	over ["2.0"] change [1377] carries {2} wrote 1797eeb7254c
 any|275 of 6 need 24467	short: need 24499, have 2759; wrote nothing
 any|276 of 5 need 15379	short: need 15396, have 4139; wrote nothing
 any|277 of 4 need 14457	over ["1.0", "0.0"] change [1181] carries {0, 1} wrote 2136f163266ef642
-any|278 of 6 need 23522	short: need 23554, have 10505; wrote nothing
+any|278 of 6 need 23522	short: need 23569, have 14643; wrote nothing
 any|279 of 2 need 4813	over ["1.0"] change [2099] carries {1} wrote 8696eee2899987f9
 any|280 of 2 need 5766	over ["0.0"] change [3511] carries {0} wrote 7761e5f662c50a09
 any|281 of 2 need 1452	over ["1.0"] change [243] carries {1} wrote fa6a287ac2b80421
@@ -882,14 +882,14 @@ any|282 of 4 need 14697	short: need 14729, have 12606; wrote nothing
 any|283 of 5 need 5698	over ["3.0"] change [1324] carries {3} wrote 1c9dd559ea78b6d2
 any|284 of 6 need 29663	short: need 29680, have 4395; wrote nothing
 any|285 of 5 need 12706	over ["0.0", "4.0"] change [3302] carries {0, 4} wrote 3423f08ee0253758
-any|286 of 6 need 31322	short: need 31339, have 2607; wrote nothing
-any|287 of 4 need 12226	short: need 12229, have 0; wrote nothing
+any|286 of 6 need 31322	short: need 31354, have 13141; wrote nothing
+any|287 of 4 need 12226	over ["0.0", "3.0"] change [7838] carries {0, 3} wrote 70d3249542432cd5
 any|288 of 2 need 1060	over ["1.0"] change [961] carries {0, 1} wrote c1699a82a5d6b404
 any|289 of 5 need 11616	over ["2.0"] change [136] carries {2} wrote a1e8c19b13e682e5
 any|290 of 3 need 14156	over ["2.0", "0.0"] change [6728] carries {0, 2} wrote d13d64cb3463c443
 any|291 of 5 need 6057	short: need 6060, have 0; wrote nothing
 any|292 of 6 need 32939	short: need 33016, have 27227; wrote nothing
-any|293 of 3 need 9935	short: need 9938, have 0; wrote nothing
+any|293 of 3 need 9935	short: need 9952, have 4753; wrote nothing
 any|294 of 5 need 7710	short: need 7742, have 3817; wrote nothing
 any|295 of 3 need 12227	over ["0.0", "1.0"] change [8421] carries {0, 1} wrote 96b24405e64951b0
 any|296 of 6 need 13485	over ["1.0", "4.0"] change [6072] carries {1, 3, 4} wrote 6a563921524ae222
@@ -917,10 +917,10 @@ any|317 of 6 need 25857	short: need 25889, have 16648; wrote nothing
 any|318 of 4 need 6843	over ["1.0"] change [79] carries {1} wrote 8d9de291031cdad3
 any|319 of 6 need 7150	over ["0.0"] change [3778] carries {0} wrote 9571dd3acea1c3d1
 any|320 of 4 need 27056	short: need 27073, have 11618; wrote nothing
-any|321 of 5 need 33388	short: need 33391, have 0; wrote nothing
+any|321 of 5 need 33388	short: need 33405, have 8436; wrote nothing
 any|322 of 6 need 17560	over ["2.0", "1.0", "0.0"] change [644] carries {0, 1, 2} wrote ced8276dc96c2409
 any|323 of 4 need 7836	over ["3.0", "1.0"] change [1854] carries {1, 3} wrote 8979b6fcb5d282d9
-any|324 of 5 need 22754	short: need 22786, have 16661; wrote nothing
+any|324 of 5 need 22754	over ["2.0", "3.0", "0.0"] change [490] carries {0, 1, 2, 3} wrote a9ca34e6995d69b5
 any|325 of 2 need 1514	over ["0.0"] change [667] carries {0} wrote 88dc43b09b1369b1
 any|326 of 5 need 4990	over ["4.0"] change [6490] carries {4} wrote e05fde791f0bd5d3
 any|327 of 6 need 12079	short: need 12096, have 5758; wrote nothing
@@ -938,7 +938,7 @@ any|338 of 5 need 6054	over ["0.0", "2.0"] change [5714] carries {0, 2} wrote 36
 any|339 of 5 need 16751	short: need 16783, have 14563; wrote nothing
 any other|0 of 5 need 19515	short: need 19532, have 9713; wrote nothing
 any other|1 of 4 need 16232	short: need 16264, have 5418; wrote nothing
-any other|2 of 2 need 6274	short: need 6277, have 0; wrote nothing
+any other|2 of 2 need 6274	short: need 6291, have 1738; wrote nothing
 any other|3 of 6 need 26409	short: need 26441, have 13028; wrote nothing
 any other|4 of 5 need 13971	short: need 13988, have 5225; wrote nothing
 any other|5 of 5 need 13984	over ["3.0", "4.0"] change [6066] carries {3, 4} wrote a7e05609ec26ea16
@@ -955,7 +955,7 @@ any other|15 of 6 need 22638	short: need 22670, have 11018; wrote nothing
 any other|16 of 3 need 14150	short: need 14167, have 9218; wrote nothing
 any other|17 of 6 need 17261	over ["0.0", "5.0", "1.0"] change [3041] carries {0, 1, 5} wrote 78afc39d5e5069ac
 any other|18 of 5 need 17526	over ["0.0", "4.0", "1.0"] change [364] carries {0, 1, 4} wrote a7989f082b381200
-any other|19 of 4 need 25581	short: need 25598, have 2847; wrote nothing
+any other|19 of 4 need 25581	short: need 25613, have 6293; wrote nothing
 any other|20 of 6 need 6633	short: need 6636, have 0; wrote nothing
 any other|21 of 2 need 1	short: need 4, have 0; wrote nothing
 any other|22 of 3 need 16992	over ["2.0", "1.0"] change [48] carries {0, 1, 2} wrote a6d639572981d5da
@@ -972,14 +972,14 @@ any other|32 of 4 need 15925	short: need 15942, have 9960; wrote nothing
 any other|33 of 5 need 31439	short: need 31486, have 28490; wrote nothing
 any other|34 of 6 need 21239	short: need 21271, have 5489; wrote nothing
 any other|35 of 5 need 12124	short: need 12141, have 10977; wrote nothing
-any other|36 of 5 need 11833	short: need 11865, have 9904; wrote nothing
+any other|36 of 5 need 11833	over ["4.0", "0.0", "2.0"] change [4270] carries {0, 2, 4} wrote a6e4c21ea7c0f405
 any other|37 of 4 need 11371	over ["0.0", "2.0", "1.0"] change [3034] carries {0, 1, 2} wrote 2023d150953609e7
 any other|38 of 3 need 5814	short: need 5831, have 3927; wrote nothing
 any other|39 of 4 need 13175	over ["2.0", "1.0"] change [1990] carries {0, 1, 2} wrote 4cf7a5a4e144925c
 any other|40 of 5 need 16197	short: need 16229, have 12185; wrote nothing
 any other|41 of 3 need 9681	over ["2.0"] change [1054] carries {2} wrote 1a7e749593a2d28d
 any other|42 of 2 need 7377	over ["1.0", "0.0"] change [1466] carries {0, 1} wrote 0f158fdf847344b5
-any other|43 of 4 need 11433	short: need 11450, have 8995; wrote nothing
+any other|43 of 4 need 11433	short: need 11465, have 10875; wrote nothing
 any other|44 of 3 need 6034	short: need 6051, have 3835; wrote nothing
 any other|45 of 6 need 13202	over ["2.0", "3.0"] change [5644] carries {2, 3} wrote bad3493710d6a2a0
 any other|46 of 4 need 21904	short: need 21936, have 18855; wrote nothing
@@ -990,7 +990,7 @@ any other|50 of 4 need 9311	short: need 9314, have 0; wrote nothing
 any other|51 of 5 need 16587	short: need 16604, have 3750; wrote nothing
 any other|52 of 3 need 5561	over ["2.0"] change [316] carries {2} wrote 124cfca500addc76
 any other|53 of 3 need 7119	over ["1.0"] change [928] carries {1} wrote 3089060b5c0e1ed9
-any other|54 of 5 need 15950	short: need 15953, have 0; wrote nothing
+any other|54 of 5 need 15950	over ["0.0", "3.0"] change [1187] carries {0, 3} wrote b8d8e96b7edd07d9
 any other|55 of 6 need 16473	over ["1.0", "3.0"] change [890] carries {1, 3} wrote 291d113bbb956a1c
 any other|56 of 6 need 42960	short: need 42992, have 18823; wrote nothing
 any other|57 of 2 need 3835	short: need 3852, have 3018; wrote nothing
@@ -1002,13 +1002,13 @@ any other|62 of 5 need 1274	over ["2.0"] change [1252] carries {2} wrote 464e931
 any other|63 of 5 need 5135	over ["2.0"] change [1800] carries {2} wrote 39cee02ca0f9a2c5
 any other|64 of 2 need 1461	over ["1.0"] change [4178] carries {0, 1} wrote 46c66de6b34efe6b
 any other|65 of 4 need 21144	short: need 21176, have 15789; wrote nothing
-any other|66 of 5 need 15190	short: need 15193, have 0; wrote nothing
+any other|66 of 5 need 15190	short: need 15207, have 9263; wrote nothing
 any other|67 of 3 need 7143	over ["2.0"] change [3001] carries {1, 2} wrote 37eb29ad7bc94f8b
 any other|68 of 5 need 21751	short: need 21768, have 11214; wrote nothing
 any other|69 of 5 need 22710	short: need 22727, have 10554; wrote nothing
 any other|70 of 2 need 1254	over ["0.0"] change [2652] carries {0} wrote c64c8c0d2b8fb557
 any other|71 of 4 need 11232	over ["1.0", "0.0"] change [1632] carries {0, 1} wrote 6345b9e68ff6f32b
-any other|72 of 6 need 8375	short: need 8392, have 1104; wrote nothing
+any other|72 of 6 need 8375	over ["1.0", "5.0"] change [3830] carries {1, 5} wrote e802e4117b9b8c91
 any other|73 of 6 need 21186	short: need 21218, have 20264; wrote nothing
 any other|74 of 4 need 7280	short: need 7297, have 6781; wrote nothing
 any other|75 of 4 need 9317	over ["3.0"] change [1628] carries {3} wrote 55d232ee8ebbd49a
@@ -1020,19 +1020,19 @@ any other|80 of 6 need 9826	over ["5.0", "0.0"] change [12033] carries {0, 5} wr
 any other|81 of 5 need 8451	over ["2.0"] change [78] carries {2} wrote b10c3a34169e2b40
 any other|82 of 3 need 7399	over ["2.0"] change [1516] carries {2} wrote fefbf3345aeac05e
 any other|83 of 3 need 3126	over ["1.0"] change [654] carries {1} wrote 4bbcd49211bd9d74
-any other|84 of 6 need 7763	over ["0.0", "1.0"] change [6305] carries {0, 1} wrote c2db43583b60e264
+any other|84 of 6 need 7763	over ["0.0", "4.0"] change [3045] carries {0, 4} wrote cc26b51e83fb63ae
 any other|85 of 4 need 18149	short: need 18166, have 9874; wrote nothing
 any other|86 of 4 need 15632	over ["3.0", "0.0"] change [4319] carries {0, 3} wrote 7b89304080de0726
 any other|87 of 3 need 25298	short: need 25315, have 8102; wrote nothing
 any other|88 of 3 need 4544	over ["1.0"] change [216] carries {1} wrote 99060c4bbe7e8e20
 any other|89 of 6 need 7243	over ["4.0"] change [3574] carries {4} wrote 5aeb59ff49f66392
 any other|90 of 6 need 9516	over ["0.0", "1.0"] change [4521] carries {0, 1} wrote ab11370006de29a6
-any other|91 of 6 need 13643	short: need 13660, have 9266; wrote nothing
+any other|91 of 6 need 13643	short: need 13660, have 8733; wrote nothing
 any other|92 of 4 need 8160	over ["2.0"] change [744] carries {0, 2} wrote 86c924695744e368
 any other|93 of 6 need 21543	short: need 21560, have 11366; wrote nothing
 any other|94 of 3 need 14351	over ["2.0", "1.0"] change [1156] carries {1, 2} wrote cab0796095adfd7e
 any other|95 of 3 need 6888	short: need 6905, have 1999; wrote nothing
-any other|96 of 6 need 12400	over ["0.0", "2.0"] change [4105] carries {0, 2} wrote 1bc58cb582198343
+any other|96 of 6 need 12400	over ["0.0", "1.0"] change [4639] carries {0, 1} wrote 145a658c80de6de9
 any other|97 of 5 need 20148	short: need 20165, have 11176; wrote nothing
 any other|98 of 5 need 9702	short: need 9734, have 7795; wrote nothing
 any other|99 of 5 need 30371	short: need 30388, have 10246; wrote nothing
@@ -1054,15 +1054,15 @@ any other|114 of 4 need 9864	short: need 9881, have 1514; wrote nothing
 any other|115 of 4 need 18491	short: need 18508, have 9639; wrote nothing
 any other|116 of 4 need 28101	short: need 28148, have 18522; wrote nothing
 any other|117 of 2 need 18610	short: need 18627, have 11689; wrote nothing
-any other|118 of 5 need 11130	short: need 11162, have 6292; wrote nothing
-any other|119 of 5 need 19568	short: need 19615, have 10696; wrote nothing
+any other|118 of 5 need 11130	over ["0.0", "1.0"] change [1566] carries {0, 1} wrote e70401790290f9a7
+any other|119 of 5 need 19568	short: need 19615, have 8831; wrote nothing
 any other|120 of 5 need 4819	over ["4.0"] change [5472] carries {4} wrote 10a005c02a865edb
 any other|121 of 3 need 22068	short: need 22085, have 7673; wrote nothing
 any other|122 of 2 need 4940	over ["0.0"] change [2847] carries {0} wrote 67b5ea275d50f5fd
 any other|123 of 3 need 11816	over ["2.0", "1.0", "0.0"] change [796] carries {0, 1, 2} wrote b45cdc2d3eb530ec
 any other|124 of 5 need 14647	short: need 14664, have 10458; wrote nothing
-any other|125 of 6 need 18796	short: need 18813, have 7811; wrote nothing
-any other|126 of 4 need 6127	short: need 6130, have 0; wrote nothing
+any other|125 of 6 need 18796	short: need 18828, have 17812; wrote nothing
+any other|126 of 4 need 6127	short: need 6144, have 3955; wrote nothing
 any other|127 of 6 need 9124	short: need 9127, have 0; wrote nothing
 any other|128 of 6 need 33550	short: need 33597, have 23454; wrote nothing
 any other|129 of 3 need 17852	short: need 17884, have 17013; wrote nothing
@@ -1077,7 +1077,7 @@ any other|137 of 3 need 19326	over ["0.0", "2.0", "1.0"] change [3346] carries {
 any other|138 of 6 need 14741	short: need 14773, have 10888; wrote nothing
 any other|139 of 5 need 38020	short: need 38067, have 28573; wrote nothing
 any other|140 of 3 need 3769	over ["0.0"] change [24] carries {0} wrote b8bb48a390a8ab94
-any other|141 of 5 need 14376	short: need 14379, have 0; wrote nothing
+any other|141 of 5 need 14376	over ["0.0", "2.0"] change [6609] carries {0, 2} wrote 114bf4b43b0c788f
 any other|142 of 3 need 1	short: need 4, have 0; wrote nothing
 any other|143 of 6 need 13329	over ["2.0", "4.0", "3.0"] change [1797] carries {2, 3, 4} wrote a90c3489537c1d4b
 any other|144 of 2 need 7902	over ["0.0", "1.0"] change [758] carries {0, 1} wrote 7b66ffcd39143e78
@@ -1100,7 +1100,7 @@ any other|160 of 2 need 7000	short: need 7017, have 5265; wrote nothing
 any other|161 of 5 need 26567	short: need 26599, have 14184; wrote nothing
 any other|162 of 6 need 5662	over ["5.0", "0.0"] change [9397] carries {0, 5} wrote 3a6bf8134b1e08c5
 any other|163 of 5 need 15266	short: need 15298, have 12075; wrote nothing
-any other|164 of 2 need 7866	short: need 7869, have 0; wrote nothing
+any other|164 of 2 need 7866	over ["0.0"] change [255] carries {0} wrote 386d4ffbc60b3d3d
 any other|165 of 4 need 7150	short: need 7182, have 4614; wrote nothing
 any other|166 of 4 need 10001	short: need 10033, have 8943; wrote nothing
 any other|167 of 4 need 13337	over ["1.0", "0.0"] change [3521] carries {0, 1} wrote 544381982e2ae462
@@ -1115,7 +1115,7 @@ any other|175 of 2 need 7180	over ["1.0"] change [1685] carries {1} wrote c6afd0
 any other|176 of 3 need 18951	over ["1.0", "0.0"] change [1329] carries {0, 1} wrote c946a2346d74b346
 any other|177 of 3 need 6552	over ["1.0", "2.0"] change [7056] carries {1, 2} wrote d5b5ff107da6aca6
 any other|178 of 3 need 4693	over ["0.0"] change [7028] carries {0} wrote 975be16efcb9f85a
-any other|179 of 2 need 14129	short: need 14132, have 0; wrote nothing
+any other|179 of 2 need 14129	short: need 14146, have 8859; wrote nothing
 any other|180 of 4 need 16727	short: need 16759, have 12145; wrote nothing
 any other|181 of 6 need 34362	short: need 34394, have 21902; wrote nothing
 any other|182 of 3 need 8266	short: need 8283, have 4708; wrote nothing
@@ -1129,7 +1129,7 @@ any other|189 of 2 need 9497	over ["0.0", "1.0"] change [5094] carries {0, 1} wr
 any other|190 of 4 need 20629	short: need 20646, have 4277; wrote nothing
 any other|191 of 6 need 20233	short: need 20250, have 4593; wrote nothing
 any other|192 of 2 need 9862	short: need 9879, have 1766; wrote nothing
-any other|193 of 6 need 11952	short: need 11955, have 0; wrote nothing
+any other|193 of 6 need 11952	over ["2.0", "3.0"] change [3582] carries {0, 2, 3} wrote a2904617f7edd926
 any other|194 of 5 need 18395	short: need 18427, have 6917; wrote nothing
 any other|195 of 2 need 4243	short: need 4246, have 0; wrote nothing
 any other|196 of 2 need 9695	over ["1.0", "0.0"] change [6390] carries {0, 1} wrote 4670b9d8f231dc43
@@ -1140,11 +1140,11 @@ any other|200 of 5 need 13434	over ["1.0", "2.0"] change [4883] carries {1, 2} w
 any other|201 of 3 need 8901	over ["1.0", "0.0"] change [7278] carries {0, 1} wrote cd45391a9cfeff37
 any other|202 of 5 need 4142	over ["2.0"] change [1881] carries {2} wrote d84a479963c684a8
 any other|203 of 4 need 3018	over ["2.0"] change [87] carries {2} wrote e35bf08c4097971a
-any other|204 of 3 need 18463	short: need 18466, have 0; wrote nothing
+any other|204 of 3 need 18463	over ["0.0", "2.0"] change [2381] carries {0, 2} wrote fc47173c814eab4f
 any other|205 of 5 need 4013	short: need 4030, have 3651; wrote nothing
 any other|206 of 4 need 684	over ["1.0"] change [1457] carries {1} wrote 0cdf9912d0edf415
 any other|207 of 2 need 3018	over ["1.0"] change [906] carries {1} wrote 95ca2deba06bc84c
-any other|208 of 4 need 11889	short: need 11892, have 0; wrote nothing
+any other|208 of 4 need 11889	short: need 11906, have 9151; wrote nothing
 any other|209 of 6 need 18362	short: need 18394, have 8030; wrote nothing
 any other|210 of 6 need 22153	short: need 22170, have 11006; wrote nothing
 any other|211 of 2 need 6711	over ["0.0"] change [528] carries {0} wrote 76a9392c6fa18f53
@@ -1152,7 +1152,7 @@ any other|212 of 2 need 10274	over ["0.0"] change [584] carries {0} wrote 94fd17
 any other|213 of 5 need 3984	short: need 4001, have 2289; wrote nothing
 any other|214 of 6 need 17656	over ["5.0", "0.0"] change [1661] carries {0, 5} wrote c766be4373737622
 any other|215 of 4 need 4802	short: need 4819, have 4469; wrote nothing
-any other|216 of 3 need 16089	short: need 16092, have 0; wrote nothing
+any other|216 of 3 need 16089	short: need 16106, have 11432; wrote nothing
 any other|217 of 5 need 13771	over ["1.0", "0.0"] change [2029] carries {0, 1} wrote b5b924eeb63b1682
 any other|218 of 4 need 20363	short: need 20395, have 18600; wrote nothing
 any other|219 of 6 need 12276	short: need 12293, have 3062; wrote nothing
@@ -1178,7 +1178,7 @@ any other|238 of 5 need 10804	over ["1.0", "3.0"] change [8069] carries {1, 3} w
 any other|239 of 6 need 11566	short: need 11583, have 7644; wrote nothing
 any other|240 of 6 need 17235	short: need 17252, have 9989; wrote nothing
 any other|241 of 3 need 12861	over ["0.0", "1.0"] change [1522] carries {0, 1} wrote 4fd067caebef989e
-any other|242 of 4 need 15182	short: need 15199, have 7386; wrote nothing
+any other|242 of 4 need 15182	over ["3.0", "0.0"] change [3381] carries {0, 3} wrote 18795a0d6e3b5ae3
 any other|243 of 6 need 6917	over ["0.0"] change [685] carries {0} wrote 2275769ed2c3976a
 any other|244 of 4 need 4290	over ["3.0"] change [1938] carries {0, 1, 3} wrote 8e59729fe24f0792
 any other|245 of 2 need 987	over ["0.0"] change [1761] carries {0} wrote 8d28a61723f6d8f3
@@ -1190,7 +1190,7 @@ any other|250 of 4 need 6468	over ["0.0"] change [1291] carries {0} wrote 0c2eff
 any other|251 of 3 need 9845	short: need 9862, have 2664; wrote nothing
 any other|252 of 4 need 12212	short: need 12229, have 9131; wrote nothing
 any other|253 of 2 need 8821	over ["0.0"] change [2283] carries {0} wrote 41fd75a02996bfb6
-any other|254 of 6 need 28343	short: need 28390, have 21357; wrote nothing
+any other|254 of 6 need 28343	short: need 28375, have 22648; wrote nothing
 any other|255 of 5 need 28922	short: need 28954, have 4418; wrote nothing
 any other|256 of 4 need 14902	over ["2.0", "0.0", "1.0"] change [310] carries {0, 1, 2} wrote 0f60d0a848c6f99e
 any other|257 of 2 need 9199	short: need 9216, have 8855; wrote nothing
@@ -1198,13 +1198,13 @@ any other|258 of 5 need 12711	over ["4.0", "1.0"] change [3102] carries {0, 1, 4
 any other|259 of 6 need 11501	short: need 11533, have 11453; wrote nothing
 any other|260 of 4 need 15357	over ["3.0", "0.0"] change [7981] carries {0, 3} wrote d1bd0782beeccfe6
 any other|261 of 5 need 8976	over ["4.0"] change [1291] carries {4} wrote a92847565f240b83
-any other|262 of 3 need 11067	short: need 11070, have 0; wrote nothing
+any other|262 of 3 need 11067	short: need 11084, have 8009; wrote nothing
 any other|263 of 6 need 13111	over ["5.0", "0.0"] change [7151] carries {0, 5} wrote 95435d2870d5f62d
 any other|264 of 3 need 8920	short: need 8937, have 2218; wrote nothing
 any other|265 of 2 need 5159	over ["1.0"] change [5548] carries {1} wrote 707db8e22fd1ff8a
 any other|266 of 2 need 2822	over ["1.0"] change [2640] carries {1} wrote c8a1be735148ab35
 any other|267 of 4 need 16521	short: need 16553, have 9002; wrote nothing
-any other|268 of 5 need 22398	short: need 22415, have 5886; wrote nothing
+any other|268 of 5 need 22398	short: need 22445, have 20004; wrote nothing
 any other|269 of 2 need 1794	short: need 1797, have 0; wrote nothing
 any other|270 of 3 need 7433	over ["1.0"] change [893] carries {0, 1} wrote 7fd4f9d48a4c2f31
 any other|271 of 3 need 3038	over ["0.0"] change [4262] carries {0} wrote f9af974247b1d51c
@@ -1216,7 +1216,7 @@ any other|276 of 3 need 10985	short: need 11002, have 5640; wrote nothing
 any other|277 of 5 need 8195	over ["0.0", "4.0"] change [1847] carries {0, 4} wrote 220d81abea389dc4
 any other|278 of 5 need 19140	short: need 19157, have 8293; wrote nothing
 any other|279 of 5 need 16763	short: need 16795, have 15433; wrote nothing
-any other|280 of 4 need 22125	short: need 22128, have 0; wrote nothing
+any other|280 of 4 need 22125	short: need 22142, have 6058; wrote nothing
 any other|281 of 2 need 8021	over ["0.0", "1.0"] change [1076] carries {0, 1} wrote de8a83a505340190
 any other|282 of 6 need 21992	over ["4.0", "1.0", "0.0"] change [3129] carries {0, 1, 4} wrote 461c51f6f9456108
 any other|283 of 4 need 10886	over ["3.0", "2.0"] change [528] carries {0, 2, 3} wrote d224b02eb363bdf1
@@ -1228,7 +1228,7 @@ any other|288 of 6 need 19033	over ["3.0", "1.0", "4.0"] change [3069] carries {
 any other|289 of 6 need 39732	short: need 39779, have 28336; wrote nothing
 any other|290 of 2 need 6365	over ["0.0", "1.0"] change [296] carries {0, 1} wrote b4dbddaaabaffb9d
 any other|291 of 4 need 9044	over ["0.0"] change [2079] carries {0} wrote f857c67be556d6b3
-any other|292 of 5 need 21395	short: need 21412, have 4490; wrote nothing
+any other|292 of 5 need 21395	short: need 21427, have 12712; wrote nothing
 any other|293 of 3 need 20504	short: need 20536, have 14656; wrote nothing
 any other|294 of 3 need 11297	over ["1.0", "0.0"] change [2000] carries {0, 1} wrote 50f80e098997bcae
 any other|295 of 6 need 7671	over ["0.0"] change [361] carries {0} wrote f9406b61cf33f771
@@ -1246,7 +1246,7 @@ any other|306 of 5 need 10669	over ["2.0"] change [559] carries {2} wrote 8a380e
 any other|307 of 3 need 3718	short: need 3721, have 0; wrote nothing
 any other|308 of 4 need 11028	short: need 11045, have 1731; wrote nothing
 any other|309 of 4 need 14695	over ["3.0", "2.0"] change [5394] carries {2, 3} wrote d86f7ea9207fa99d
-any other|310 of 5 need 20765	short: need 20797, have 17780; wrote nothing
+any other|310 of 5 need 20765	short: need 20812, have 19189; wrote nothing
 any other|311 of 5 need 6628	short: need 6645, have 5916; wrote nothing
 any other|312 of 5 need 8745	short: need 8777, have 4854; wrote nothing
 any other|313 of 2 need 3702	short: need 3705, have 0; wrote nothing
@@ -1258,7 +1258,7 @@ any other|318 of 3 need 9291	short: need 9308, have 2964; wrote nothing
 any other|319 of 4 need 22954	short: need 23001, have 18551; wrote nothing
 any other|320 of 6 need 10543	short: need 10560, have 5399; wrote nothing
 any other|321 of 2 need 4664	over ["0.0"] change [6850] carries {0} wrote ae6033258611b755
-any other|322 of 6 need 21169	over ["0.0", "1.0", "3.0"] change [1014] carries {0, 1, 3} wrote 47615208b92f8c81
+any other|322 of 6 need 21169	over ["0.0", "1.0", "2.0"] change [1746] carries {0, 1, 2} wrote 948e5e45c72f5232
 any other|323 of 4 need 18880	short: need 18897, have 5774; wrote nothing
 any other|324 of 5 need 12912	over ["0.0", "2.0", "1.0"] change [1208] carries {0, 1, 2} wrote 937aa63198d3372d
 any other|325 of 2 need 7326	over ["1.0"] change [319] carries {1} wrote 96f1c6209951bea4
@@ -1282,7 +1282,7 @@ a third|2 of 5 need 15455	over ["1.0", "2.0"] change [175] carries {1, 2} wrote 
 a third|3 of 6 need 10688	over ["0.0"] change [738] carries {0} wrote 8f4d150064785646
 a third|4 of 2 need 1	short: need 4, have 0; wrote nothing
 a third|5 of 4 need 6543	over ["2.0", "3.0"] change [7170] carries {2, 3} wrote aa9b1a96bf8b4f56
-a third|6 of 4 need 10878	short: need 10895, have 6952; wrote nothing
+a third|6 of 4 need 10878	over ["0.0", "2.0"] change [5161] carries {0, 2} wrote 8b1e090444c1b1af
 a third|7 of 5 need 30743	short: need 30775, have 18689; wrote nothing
 a third|8 of 3 need 7719	over ["0.0"] change [1289] carries {0} wrote dd152780a35131c7
 a third|9 of 2 need 4349	over ["0.0"] change [7303] carries {0} wrote 68c904ce6de8e89f
@@ -1294,17 +1294,17 @@ a third|14 of 6 need 31692	short: need 31724, have 10747; wrote nothing
 a third|15 of 5 need 7183	short: need 7215, have 5109; wrote nothing
 a third|16 of 4 need 4335	short: need 4352, have 1424; wrote nothing
 a third|17 of 4 need 20416	over ["1.0", "0.0", "3.0"] change [3895] carries {0, 1, 3} wrote b1e52cae31c24783
-a third|18 of 5 need 16228	short: need 16245, have 9462; wrote nothing
+a third|18 of 5 need 16228	over ["1.0", "2.0"] change [3002] carries {0, 1, 2} wrote e4cda38f06089cc1
 a third|19 of 3 need 1557	short: need 1560, have 0; wrote nothing
 a third|20 of 3 need 11645	short: need 11662, have 9706; wrote nothing
 a third|21 of 3 need 7768	over ["0.0"] change [2715] carries {0} wrote 2535c2837e9478ff
 a third|22 of 6 need 7950	short: need 7982, have 7038; wrote nothing
 a third|23 of 5 need 11231	short: need 11248, have 7566; wrote nothing
 a third|24 of 4 need 11857	short: need 11874, have 1231; wrote nothing
-a third|25 of 4 need 4662	short: need 4665, have 0; wrote nothing
-a third|26 of 6 need 34221	short: need 34268, have 23191; wrote nothing
+a third|25 of 4 need 4662	over ["1.0"] change [7270] carries {0, 1} wrote 59975d44ec2887e6
+a third|26 of 6 need 34221	short: need 34283, have 27042; wrote nothing
 a third|27 of 3 need 5792	over ["2.0", "0.0"] change [7592] carries {0, 2} wrote 3dd278c183aa7a26
-a third|28 of 5 need 29184	short: need 29201, have 10839; wrote nothing
+a third|28 of 5 need 29184	short: need 29216, have 17953; wrote nothing
 a third|29 of 5 need 23012	short: need 23044, have 14047; wrote nothing
 a third|30 of 4 need 1265	short: need 1268, have 0; wrote nothing
 a third|31 of 4 need 10962	short: need 10994, have 10545; wrote nothing
@@ -1321,12 +1321,12 @@ a third|41 of 2 need 2331	over ["1.0"] change [447] carries {1} wrote fe4051e46f
 a third|42 of 3 need 1	short: need 4, have 0; wrote nothing
 a third|43 of 5 need 30660	short: need 30722, have 29054; wrote nothing
 a third|44 of 2 need 1	short: need 4, have 0; wrote nothing
-a third|45 of 6 need 9478	short: need 9495, have 7046; wrote nothing
+a third|45 of 6 need 9478	over ["3.0", "0.0"] change [2782] carries {0, 3} wrote 98df9b73c8498e6a
 a third|46 of 3 need 9913	over ["0.0"] change [1903] carries {0} wrote f946990797271500
 a third|47 of 2 need 1	short: need 4, have 0; wrote nothing
 a third|48 of 3 need 10845	over ["2.0", "1.0", "0.0"] change [2373] carries {0, 1, 2} wrote 1f205722cf995660
 a third|49 of 3 need 11674	short: need 11691, have 8470; wrote nothing
-a third|50 of 5 need 9102	short: need 9105, have 0; wrote nothing
+a third|50 of 5 need 9102	over ["1.0"] change [906] carries {0, 1} wrote 03f32abafb0de244
 a third|51 of 4 need 15460	over ["3.0", "0.0"] change [222] carries {0, 3} wrote 5dede2c537a8d946
 a third|52 of 5 need 16655	short: need 16687, have 14244; wrote nothing
 a third|53 of 6 need 12062	short: need 12079, have 10922; wrote nothing
@@ -1344,7 +1344,7 @@ a third|64 of 5 need 10702	short: need 10719, have 2926; wrote nothing
 a third|65 of 3 need 361	over ["2.0"] change [1048] carries {2} wrote 436e01ec0c311a68
 a third|66 of 4 need 14061	short: need 14078, have 4487; wrote nothing
 a third|67 of 2 need 7945	over ["1.0", "0.0"] change [2514] carries {0, 1} wrote dbcc48c7c03ac053
-a third|68 of 6 need 28099	short: need 28116, have 5588; wrote nothing
+a third|68 of 6 need 28099	short: need 28131, have 17064; wrote nothing
 a third|69 of 3 need 18396	short: need 18428, have 10183; wrote nothing
 a third|70 of 3 need 17018	short: need 17035, have 8605; wrote nothing
 a third|71 of 2 need 8968	short: need 8985, have 1322; wrote nothing
@@ -1363,13 +1363,13 @@ a third|83 of 5 need 5660	over ["2.0"] change [5759] carries {2} wrote efd8c7536
 a third|84 of 5 need 33682	short: need 33714, have 17541; wrote nothing
 a third|85 of 4 need 12030	over ["2.0", "0.0", "1.0"] change [2499] carries {0, 1, 2} wrote 9bcd8584bb85b93c
 a third|86 of 4 need 19288	short: need 19305, have 9966; wrote nothing
-a third|87 of 3 need 12592	short: need 12595, have 0; wrote nothing
+a third|87 of 3 need 12592	short: need 12609, have 10359; wrote nothing
 a third|88 of 2 need 9549	over ["1.0"] change [31] carries {1} wrote 327e2e0dd7a6f1c1
 a third|89 of 4 need 3674	short: need 3691, have 2028; wrote nothing
 a third|90 of 5 need 12592	short: need 12609, have 6059; wrote nothing
-a third|91 of 3 need 16961	short: need 16964, have 0; wrote nothing
+a third|91 of 3 need 16961	over ["0.0", "2.0"] change [40] carries {0, 2} wrote 7072db3c5f807ae5
 a third|92 of 2 need 4423	short: need 4440, have 1099; wrote nothing
-a third|93 of 2 need 7116	short: need 7119, have 0; wrote nothing
+a third|93 of 2 need 7116	over ["0.0"] change [2127] carries {0} wrote 842d36fd7b020031
 a third|94 of 2 need 4605	short: need 4622, have 2628; wrote nothing
 a third|95 of 4 need 6001	over ["2.0", "3.0"] change [6131] carries {2, 3} wrote bac8c64cdfa3a98d
 a third|96 of 2 need 1	short: need 4, have 0; wrote nothing
@@ -1395,7 +1395,7 @@ a third|115 of 3 need 13459	over ["1.0", "0.0"] change [3309] carries {0, 1} wro
 a third|116 of 5 need 8846	short: need 8863, have 4243; wrote nothing
 a third|117 of 4 need 6767	over ["3.0", "0.0"] change [2050] carries {0, 3} wrote 077e6bff7177458b
 a third|118 of 2 need 1	short: need 4, have 0; wrote nothing
-a third|119 of 3 need 9463	short: need 9466, have 0; wrote nothing
+a third|119 of 3 need 9463	short: need 9480, have 4333; wrote nothing
 a third|120 of 6 need 27414	short: need 27461, have 19363; wrote nothing
 a third|121 of 4 need 14721	short: need 14738, have 10479; wrote nothing
 a third|122 of 5 need 6107	over ["4.0", "0.0"] change [10259] carries {0, 4} wrote 6cde9f3fc4f1bce0
@@ -1403,7 +1403,7 @@ a third|123 of 5 need 16559	short: need 16591, have 13273; wrote nothing
 a third|124 of 2 need 4299	short: need 4302, have 0; wrote nothing
 a third|125 of 5 need 16093	short: need 16125, have 4169; wrote nothing
 a third|126 of 5 need 29879	short: need 29896, have 6963; wrote nothing
-a third|127 of 6 need 16758	short: need 16775, have 4161; wrote nothing
+a third|127 of 6 need 16758	short: need 16790, have 12144; wrote nothing
 a third|128 of 6 need 21323	short: need 21340, have 4644; wrote nothing
 a third|129 of 5 need 30440	short: need 30472, have 18547; wrote nothing
 a third|130 of 4 need 8915	over ["2.0", "0.0"] change [3564] carries {0, 2} wrote dfdbd7ecc0b82c6d
@@ -1429,13 +1429,13 @@ a third|149 of 3 need 2419	over ["2.0"] change [2271] carries {2} wrote 03b3b475
 a third|150 of 6 need 20799	over ["3.0", "1.0"] change [508] carries {1, 3} wrote b2edcc08a35243e1
 a third|151 of 3 need 9892	short: need 9909, have 4510; wrote nothing
 a third|152 of 3 need 6511	short: need 6528, have 6463; wrote nothing
-a third|153 of 2 need 11846	short: need 11849, have 0; wrote nothing
+a third|153 of 2 need 11846	short: need 11863, have 10007; wrote nothing
 a third|154 of 5 need 16726	short: need 16743, have 7714; wrote nothing
 a third|155 of 2 need 1	short: need 4, have 0; wrote nothing
 a third|156 of 2 need 3307	over ["0.0"] change [4160] carries {0} wrote 00aa5a697d519d05
 a third|157 of 3 need 10165	over ["1.0"] change [736] carries {0, 1} wrote c6369cc240f8ba6e
 a third|158 of 2 need 11757	over ["0.0", "1.0"] change [2463] carries {0, 1} wrote bf60a8cc6afa2876
-a third|159 of 2 need 8348	short: need 8351, have 0; wrote nothing
+a third|159 of 2 need 8348	over ["0.0"] change [3409] carries {0} wrote 2a4fb60c9ecee50f
 a third|160 of 5 need 18243	short: need 18275, have 16230; wrote nothing
 a third|161 of 2 need 17988	short: need 18005, have 10958; wrote nothing
 a third|162 of 5 need 28821	short: need 28838, have 11054; wrote nothing
@@ -1446,9 +1446,9 @@ a third|166 of 4 need 12434	over ["1.0", "2.0"] change [667] carries {1, 2} wrot
 a third|167 of 4 need 11431	over ["0.0"] change [189] carries {0} wrote 640e2acb3a60f406
 a third|168 of 3 need 1	short: need 4, have 0; wrote nothing
 a third|169 of 3 need 18244	short: need 18276, have 9294; wrote nothing
-a third|170 of 6 need 35870	short: need 35887, have 5728; wrote nothing
+a third|170 of 6 need 35870	short: need 35902, have 16661; wrote nothing
 a third|171 of 4 need 8638	over ["3.0"] change [2011] carries {3} wrote e220a213fbb01b43
-a third|172 of 5 need 12013	short: need 12030, have 9976; wrote nothing
+a third|172 of 5 need 12013	over ["0.0", "1.0"] change [5126] carries {0, 1} wrote a81f553d5772b6db
 a third|173 of 6 need 26996	short: need 27043, have 15685; wrote nothing
 a third|174 of 6 need 13201	over ["2.0", "4.0"] change [2219] carries {2, 4} wrote 90b7ecf6da6bca2e
 a third|175 of 4 need 6434	over ["1.0", "3.0"] change [1987] carries {1, 3} wrote 5f226d8190bd08f4
@@ -1457,7 +1457,7 @@ a third|177 of 5 need 33791	short: need 33823, have 17013; wrote nothing
 a third|178 of 6 need 36402	short: need 36434, have 11051; wrote nothing
 a third|179 of 5 need 9224	short: need 9227, have 0; wrote nothing
 a third|180 of 4 need 21507	short: need 21539, have 16923; wrote nothing
-a third|181 of 4 need 13220	short: need 13223, have 0; wrote nothing
+a third|181 of 4 need 13220	short: need 13237, have 10811; wrote nothing
 a third|182 of 2 need 2556	over ["0.0"] change [1106] carries {0} wrote a08fd08f87758909
 a third|183 of 4 need 11401	short: need 11433, have 10208; wrote nothing
 a third|184 of 4 need 4775	over ["2.0", "1.0"] change [2963] carries {1, 2} wrote 36679815ca67c53a
@@ -1468,7 +1468,7 @@ a third|188 of 2 need 985	over ["1.0"] change [2529] carries {1} wrote 46b304345
 a third|189 of 6 need 5565	over ["1.0"] change [3282] carries {1} wrote 1f0bda08d40c5971
 a third|190 of 3 need 21197	short: need 21214, have 4063; wrote nothing
 a third|191 of 3 need 13552	over ["2.0", "0.0"] change [1779] carries {0, 2} wrote 590705f120432170
-a third|192 of 6 need 8142	short: need 8145, have 0; wrote nothing
+a third|192 of 6 need 8142	short: need 8159, have 6338; wrote nothing
 a third|193 of 6 need 17581	over ["0.0", "3.0", "2.0"] change [292] carries {0, 2, 3} wrote 0fc71c684e16cb2d
 a third|194 of 6 need 14963	over ["0.0", "4.0", "1.0"] change [678] carries {0, 1, 3, 4} wrote 6ada3a9f0de4a3ae
 a third|195 of 6 need 23507	short: need 23539, have 13775; wrote nothing
@@ -1480,7 +1480,7 @@ a third|200 of 5 need 8700	over ["1.0", "4.0"] change [9304] carries {1, 4} wrot
 a third|201 of 4 need 14755	over ["3.0", "0.0"] change [6885] carries {0, 3} wrote 095e9236a3580457
 a third|202 of 5 need 6208	short: need 6225, have 5553; wrote nothing
 a third|203 of 6 need 30342	short: need 30374, have 15475; wrote nothing
-a third|204 of 4 need 9120	short: need 9123, have 0; wrote nothing
+a third|204 of 4 need 9120	short: need 9137, have 4435; wrote nothing
 a third|205 of 4 need 11953	short: need 11970, have 11330; wrote nothing
 a third|206 of 3 need 22711	short: need 22743, have 17300; wrote nothing
 a third|207 of 5 need 13807	over ["3.0", "1.0"] change [198] carries {0, 1, 3} wrote d13e0de512226ef4
@@ -1498,7 +1498,7 @@ a third|218 of 4 need 26076	short: need 26093, have 8512; wrote nothing
 a third|219 of 2 need 10040	short: need 10057, have 8815; wrote nothing
 a third|220 of 5 need 6023	over ["2.0", "0.0"] change [2537] carries {0, 2} wrote 11189502c00fbeb1
 a third|221 of 2 need 742	over ["1.0"] change [1827] carries {1} wrote fac1bea27093b281
-a third|222 of 5 need 6475	over ["0.0", "2.0"] change [913] carries {0, 2} wrote 600be3f613f36272
+a third|222 of 5 need 6475	short: need 6478, have 0; wrote nothing
 a third|223 of 6 need 5779	over ["2.0"] change [1374] carries {2} wrote eff16f7fecaa719f
 a third|224 of 6 need 10042	short: need 10074, have 6642; wrote nothing
 a third|225 of 3 need 13008	short: need 13025, have 3584; wrote nothing
@@ -1528,7 +1528,7 @@ a third|248 of 6 need 12423	over ["3.0", "0.0"] change [5947] carries {0, 3} wro
 a third|249 of 6 need 24275	short: need 24307, have 10271; wrote nothing
 a third|250 of 4 need 10968	over ["3.0", "2.0"] change [8775] carries {2, 3} wrote b81fb646b5ff101b
 a third|251 of 5 need 11001	over ["4.0", "1.0"] change [1427] carries {1, 4} wrote b984d0b070f6ff34
-a third|252 of 6 need 15783	short: need 15815, have 5813; wrote nothing
+a third|252 of 6 need 15783	short: need 15830, have 7103; wrote nothing
 a third|253 of 5 need 12979	over ["3.0", "2.0"] change [7514] carries {2, 3} wrote 1a1c06c126b5be2c
 a third|254 of 5 need 17408	short: need 17440, have 16078; wrote nothing
 a third|255 of 3 need 17621	short: need 17638, have 9794; wrote nothing
@@ -1540,11 +1540,11 @@ a third|260 of 3 need 7910	over ["1.0", "2.0"] change [6078] carries {1, 2} wrot
 a third|261 of 6 need 25680	over ["5.0", "1.0", "0.0"] change [1737] carries {0, 1, 5} wrote 6d5edcd1ab60d6d8
 a third|262 of 6 need 30653	short: need 30670, have 9964; wrote nothing
 a third|263 of 6 need 10793	short: need 10810, have 3615; wrote nothing
-a third|264 of 3 need 9242	short: need 9245, have 0; wrote nothing
+a third|264 of 3 need 9242	over ["1.0"] change [1619] carries {0, 1} wrote 7c56638b89c03907
 a third|265 of 4 need 3373	short: need 3390, have 2701; wrote nothing
 a third|266 of 3 need 2806	over ["2.0"] change [5819] carries {2} wrote b27c9b52e31941db
 a third|267 of 3 need 4783	over ["2.0"] change [2802] carries {2} wrote 666590c5782a2bad
-a third|268 of 5 need 34824	short: need 34841, have 2719; wrote nothing
+a third|268 of 5 need 34824	short: need 34856, have 12871; wrote nothing
 a third|269 of 4 need 11034	over ["0.0", "1.0"] change [3244] carries {0, 1} wrote ce63c4db323cb4c7
 a third|270 of 6 need 18589	short: need 18621, have 12890; wrote nothing
 a third|271 of 5 need 35237	short: need 35284, have 23199; wrote nothing
@@ -1585,7 +1585,7 @@ a third|305 of 4 need 6012	over ["3.0"] change [3725] carries {0, 3} wrote 8224e
 a third|306 of 3 need 807	over ["2.0"] change [543] carries {0, 1, 2} wrote a9438ac3b25395bb
 a third|307 of 5 need 17174	short: need 17206, have 14054; wrote nothing
 a third|308 of 2 need 11872	over ["0.0"] change [25] carries {0} wrote 499e83166012d99f
-a third|309 of 6 need 16784	short: need 16801, have 6694; wrote nothing
+a third|309 of 6 need 16784	short: need 16816, have 10046; wrote nothing
 a third|310 of 6 need 30568	short: need 30615, have 28966; wrote nothing
 a third|311 of 6 need 16352	over ["0.0", "3.0"] change [1540] carries {0, 3} wrote af1dc54e175bd429
 a third|312 of 5 need 24401	short: need 24448, have 23762; wrote nothing
@@ -1604,15 +1604,15 @@ a third|324 of 3 need 6054	short: need 6071, have 5993; wrote nothing
 a third|325 of 5 need 6967	over ["0.0", "1.0"] change [5395] carries {0, 1} wrote 4ca011456f915d7b
 a third|326 of 5 need 20623	short: need 20655, have 19093; wrote nothing
 a third|327 of 2 need 9849	over ["0.0"] change [545] carries {0} wrote fd7ba8ee2aa908cb
-a third|328 of 5 need 13371	short: need 13388, have 6600; wrote nothing
+a third|328 of 5 need 13371	short: need 13403, have 12416; wrote nothing
 a third|329 of 6 need 10826	over ["4.0", "0.0"] change [4162] carries {0, 4} wrote ad090a0fcbcc9107
 a third|330 of 3 need 5183	over ["0.0", "2.0"] change [1559] carries {0, 2} wrote 5f6f0263ffb0ab33
 a third|331 of 6 need 16706	short: need 16753, have 13804; wrote nothing
 a third|332 of 4 need 1792	over ["0.0"] change [418] carries {0} wrote 623712ef02229b67
 a third|333 of 3 need 16811	short: need 16843, have 14880; wrote nothing
 a third|334 of 6 need 7036	over ["3.0"] change [1045] carries {3} wrote 8fdbafa854664f7a
-a third|335 of 4 need 11433	short: need 11436, have 0; wrote nothing
-a third|336 of 4 need 6460	short: need 6463, have 0; wrote nothing
+a third|335 of 4 need 11433	over ["0.0", "1.0"] change [5856] carries {0, 1} wrote e837812390ac2ed5
+a third|336 of 4 need 6460	over ["0.0"] change [1251] carries {0} wrote 868215255ce45cad
 a third|337 of 4 need 25493	short: need 25525, have 20782; wrote nothing
-a third|338 of 3 need 4593	short: need 4596, have 0; wrote nothing
+a third|338 of 3 need 4593	over ["0.0"] change [5752] carries {0} wrote fbf429ef3b1ce5ab
 a third|339 of 5 need 13520	short: need 13523, have 0; wrote nothing
