@@ -16,11 +16,13 @@ const KEPT: Answer = Some(true);
 const DROPPED: Answer = Some(false);
 const DECLINED: Answer = None;
 
-/// A transaction locked by `OP_EQUAL`, one a `lock_time`.
+/// A transaction locked by `OP_EQUAL`, one a `lock_time`. Each spends an
+/// outside coin of its own, so two of them in a BEEF spend no coin twice.
 fn coin(lock_time: u32) -> Transaction {
     let mut tx = transaction(LockingScript::from_hex("87").unwrap());
     tx.set_lock_time(lock_time);
     tx.inputs_mut()[0].sequence = u32::MAX;
+    tx.inputs_mut()[0].source_output_index = lock_time;
     tx
 }
 
@@ -225,6 +227,8 @@ async fn a_pre_genesis_coin_is_answered_before_a_spend_past_the_work_budget() {
         fits += 1;
         assert!(fits < 1024, "one input's spend never fit");
     }
+    let two = answer_under(spending(&late, 2).await, fits).await;
+    assert!(two.is_err(), "two inputs' spend fits");
     let (e, l) = ((&early, Some(0)), (&late, Some(1)));
     let (c, o, t) = ((&costly, None), (&old, None), (&token, None));
     let mut answers = Vec::new();
@@ -235,8 +239,13 @@ async fn a_pre_genesis_coin_is_answered_before_a_spend_past_the_work_budget() {
             [e, c, o, l, t], // the costly spend held for its parent: the old coin first
             [l, o, c, e, t], // the old coin's held for its parent: the costly spend first
         ] {
-            let output = wire(&token, &[(&early, height), (&late, HEIGHT)], &entries);
-            let kept = answer_under(output, fits).await;
+            let bumps = [(&early, height), (&late, HEIGHT)];
+            if height == genesis {
+                // Nothing but the budget stands against the shape.
+                let ample = answer_under(wire(&token, &bumps, &entries), u64::MAX).await;
+                assert_eq!(ample.unwrap(), 1);
+            }
+            let kept = answer_under(wire(&token, &bumps, &entries), fits).await;
             answers.push(kept.ok().map(|kept| kept == 1));
         }
     }
