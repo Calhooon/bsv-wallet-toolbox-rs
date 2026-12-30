@@ -13,18 +13,16 @@ use std::borrow::Cow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::services::post_answer::{ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord};
+use crate::services::post_answer::{
+    rivals, ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord,
+};
 use crate::services::providers::arc::status_codes::tells_of_a_timeout;
 use crate::services::providers::node_word;
 use crate::services::traits::{PostBeefResult, TakenBy};
-use crate::txid_text::txid_of;
 use crate::wallet::internalize_answer::{clean_words, MAX_INSTANCE_NAME_BYTES};
 
 /// The most bytes of a service's text that is kept, cut at a character's end.
 const TEXT_MAX_BYTES: usize = 256;
-
-/// The most rivals that are kept of those a service named.
-const RIVALS_MAX: usize = 4;
 
 /// Every service this crate posts to or asks: the name a person is shown, its
 /// kind, and each name it goes by. A result carries the first of them; the
@@ -140,7 +138,7 @@ pub(crate) struct HeardWord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
     /// The transactions it named as spending the same coins, of a
-    /// [`HeardKind::DoubleSpend`] alone: at most [`RIVALS_MAX`].
+    /// [`HeardKind::DoubleSpend`] alone: at most `RIVALS_MAX`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rivals: Vec<String>,
     /// When it was heard, by this wallet's clock.
@@ -279,24 +277,6 @@ impl<'a> From<&'a Said> for Written<'a> {
             competing_txs: &said.competing_txs,
         }
     }
-}
-
-/// The rivals of `txid` among those a service `named`, which may be anything:
-/// only a transaction's id is one, once and in one letter case, and the
-/// payment is none of its own. The list is as long as the service made it: it
-/// is read no further than the last one kept.
-fn rivals<'a>(txid: &str, named: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    let mut kept = Vec::new();
-    for rival in named.into_iter().filter_map(|named| txid_of(named)) {
-        let rival = rival.to_string();
-        if !rival.eq_ignore_ascii_case(txid) && !kept.contains(&rival) {
-            kept.push(rival);
-            if kept.len() == RIVALS_MAX {
-                break;
-            }
-        }
-    }
-    kept
 }
 
 /// `text` on one line, cut at a character's end to the [`TEXT_MAX_BYTES`] it
