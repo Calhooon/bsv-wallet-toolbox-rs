@@ -574,3 +574,107 @@ async fn beside_a_payment_no_node_holds_the_named_one_is_offered_and_it_is_not()
         }
     }
 }
+
+impl Scene {
+    async fn txid_and_vout(&self, id: i64) -> (String, i64) {
+        sqlx::query_as("SELECT txid, vout FROM outputs WHERE output_id = ?")
+            .bind(id)
+            .fetch_one(self.w.store().pool())
+            .await
+            .unwrap()
+    }
+
+    /// What an action under `labels` does with each coin, by each road, and
+    /// with the whole wallet to pick from.
+    async fn answers(&self, labels: &[&str]) -> Vec<(String, Result<Vec<i64>, Did>)> {
+        let mut answers = Vec::new();
+        for (coin, &id) in COINS.into_iter().zip(&self.ids) {
+            let offer = [id];
+            for (road, must) in [("offered", &[][..]), ("must-spend", &offer)] {
+                let args = paying_out(PAYS, labels);
+                let wallet = &self.w.wallet;
+                let made = wallet.create_action_offering(args, Some(ORIGIN), &offer, must);
+                answers.push((format!("{coin:?} {road}"), self.did(made.await).await));
+            }
+        }
+        for satoshis in [PAYS, 2 * COIN] {
+            let made = paying_out(satoshis, labels);
+            let made = self.w.wallet.create_action(made, Some(ORIGIN)).await;
+            answers.push((format!("picks for {satoshis}"), self.did(made).await));
+        }
+        for (payment, txid) in [('A', &self.a), ('B', &self.b)] {
+            let made = naming(txid, 3, PAYS, labels);
+            let made = self.w.wallet.create_action(made, Some(ORIGIN)).await;
+            let did = self.did(made).await.map(|_| vec![]);
+            answers.push((format!("{:?} in inputs", Coin::Of(payment)), did));
+        }
+        answers
+    }
+}
+
+/// The label names payments the wallet received. One that names an action of
+/// the wallet's own, whose change is built on a payment the label does not
+/// name, a proven payment, or a txid the store does not hold, opens nothing:
+/// on every road the action is answered as one with no label.
+#[tokio::test]
+async fn a_label_that_names_no_waiting_payment_answers_as_no_label_does() {
+    let mut cells = 0;
+    for least in SETTINGS {
+        let s = Scene::at(least, false).await;
+        let change_on_b = s.ids[3];
+        // The action whose change it is, and the one under that.
+        let (own, vout) = s.txid_and_vout(change_on_b).await;
+        let under: String = sqlx::query_scalar("SELECT source_txid FROM tx_inputs WHERE txid = ?")
+            .bind(&own)
+            .fetch_one(s.w.store().pool())
+            .await
+            .unwrap();
+        assert!(![&s.a, &s.b].contains(&&under), "an action of the wallet");
+        let (proven, _) = s.txid_and_vout(s.ids[5]).await;
+
+        let unlabelled = s.answers(&[]).await;
+        for (coin, id) in COINS.into_iter().zip(&s.ids) {
+            let may = wanted(least, false, Word::None, coin);
+            let is = |road: &str| {
+                let name = format!("{coin:?} {road}");
+                let found = unlabelled.iter().find(|(what, _)| *what == name);
+                found.unwrap().1.clone()
+            };
+            let spent = |refusal| if may { Ok(vec![*id]) } else { Err(refusal) };
+            assert_eq!(is("offered"), spent(Did::NotOffered), "{least:?} {coin:?}");
+            assert_eq!(is("must-spend"), spent(Did::NotNamed), "{least:?} {coin:?}");
+        }
+
+        // Its change named in `inputs` is refused as managed change is, whatever
+        // the label.
+        let named_change = |labels: Vec<String>| {
+            let (s, own) = (&s, &own);
+            async move {
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let args = naming(own, vout, PAYS, &labels);
+                let made = s.w.wallet.create_action(args, Some(ORIGIN)).await;
+                made.expect_err("managed change in inputs").to_string()
+            }
+        };
+        let refusal = named_change(vec![]).await;
+        assert!(
+            refusal.contains("inputs[0] parameter must be an unmanaged input"),
+            "{refusal}"
+        );
+
+        for (what, txid) in [
+            ("own action", own.clone()),
+            ("own action under it", under),
+            ("proven payment", proven),
+            ("txid not held", "5a".repeat(32)),
+        ] {
+            let label = format!("{RULE}:{txid}");
+            let answers = s.answers(&[&label]).await;
+            assert_eq!(answers, unlabelled, "{least:?}, the label names the {what}");
+            let is = named_change(vec![label]).await;
+            assert_eq!(is, refusal, "{least:?}, the label names the {what}");
+            cells += answers.len() + 1;
+        }
+    }
+    assert_eq!(cells, 204);
+}
