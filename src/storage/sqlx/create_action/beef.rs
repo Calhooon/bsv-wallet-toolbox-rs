@@ -7,6 +7,7 @@ use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
 use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
+use crate::storage::sqlx::over_failed::failed_in;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -125,6 +126,8 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 /// * `ValidationError` - If BEEF structure is invalid or merkle roots don't match chain
 /// * `ServiceError`, or the tracker's own transport fault - If the tracker could not answer for a root
 /// * `TransactionError` - If a direct input (depth 0) cannot be found in any source
+/// * `FailedAncestor` - If an input stands on a payment `failed` in this wallet
+///   (`over_failed`)
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assemble_input_beef(
     conn: &mut SqliteConnection,
@@ -247,6 +250,14 @@ pub(super) async fn assemble_input_beef(
     // everything a merged BEEF dragged along that no root reaches through an
     // unproven transaction.
     prune_beef_to_roots(&mut beef, &root_txids)?;
+
+    // Nothing is assembled over a payment that failed here. The walk refuses
+    // one it reads by itself; one that came in a stored bundle, or in the
+    // caller's, it does not read, so all that is left is asked once.
+    if let Some(txid) = failed_in(&mut *conn, &beef).await? {
+        let refusal = Error::FailedAncestor { txid };
+        return Err(fault_for_refusal(refusal, &beef, &unread, &root_txids));
+    }
 
     // Validate every assembly before trimming known txids, including bodies
     // without BUMPs and calls with no tracker. Missing ancestry is an error,
