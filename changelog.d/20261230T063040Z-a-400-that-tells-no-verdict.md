@@ -19,6 +19,18 @@
   | ARC, `POST /v1/tx` | 2xx | `REJECTED`, `INVALID` or `MALFORMED`, naming a transaction the post did not name | it says nothing of those it named; the status of each is read, as before |
   | Arcade, `POST /tx` | 2xx | `REJECTED` or `DOUBLE_SPEND_ATTEMPTED`, naming a transaction the post did not name | it says nothing of those it named |
 
+  ARC's `DOUBLE_SPEND_ATTEMPTED` to `POST /v1/tx` that names a transaction the
+  post did not is read as the sixth row is. It was no definitive rejection, but
+  its entry (`double_spend: true`, with the competitors it named) stood in the
+  results, and what reads all of them took it for a word about the payment: the
+  receive door answered `doubleSpend`, the send-waiting pass queued the
+  competitors for a proof ask, and `classify_broadcast_results` gave
+  `DoubleSpend`. `Arc::post_raw_tx` answers for the transaction posted in both
+  cases: a fault, `holding` `NotKnown`, where it handed on the other one's entry
+  (a BEEF posted with no `txids` is as it was: the transaction is not read from
+  it). An EF posted with no `txids` is entered under its transaction's id, where
+  it was under the hash of its bytes.
+
   A lock time that is out of range is no timeout, under any code. So one answer
   moves the other way: ARC's 469 that tells of such a range and of no timeout
   (`lock time out of range`), of `/v1/tx`, of a batch refused whole naming the

@@ -352,14 +352,30 @@ impl Arc {
     // =========================================================================
 
     /// Post a raw transaction (can be raw, EF, or BEEF v1 format).
+    ///
+    /// The result is of the transaction posted, `txids`' last: a refusal or a
+    /// double spend that names one the post did not is a fault of the post
+    /// (`service_error`), and says nothing of the one posted. With no `txids`
+    /// the transaction is read from the bytes; of a BEEF it is not, and the
+    /// answer stands as it was given.
     pub async fn post_raw_tx(
         &self,
         raw_tx_hex: &str,
         txids: Option<&[String]>,
     ) -> Result<PostTxResultForTxid> {
-        self.post_raw_tx_heard(raw_tx_hex, txids)
-            .await
-            .map(|(result, _)| result)
+        let sent = match txids.filter(|ids| !ids.is_empty()) {
+            Some(ids) => ids.to_vec(),
+            None => txid_of_hex(raw_tx_hex).into_iter().collect(),
+        };
+        let (result, _) = self.post_raw_tx_heard(raw_tx_hex, Some(&sent)).await?;
+        Ok(match sent.last() {
+            Some(txid) if refuses_another(&result, &sent) => self.service_error_result(
+                txid.clone(),
+                result.data.unwrap_or_default(),
+                "postRawTxOfAnother",
+            ),
+            _ => result,
+        })
     }
 
     /// [`Self::post_raw_tx`], and what the answer says of that transaction.
@@ -1216,12 +1232,9 @@ impl Arc {
         result.answers = tally.finish(unproven.iter().chain(txids));
 
         // The refusal of a transaction the post did not name is none of those
-        // it did, each of which has its own status read below.
-        let named = |id: &String| id.eq_ignore_ascii_case(&post_result.txid);
-        if !txids.is_empty()
-            && !txids.iter().any(named)
-            && crate::storage::broadcast::is_definitive_rejection(&post_result)
-        {
+        // it did, each of which has its own status read below; nor is a
+        // double spend of one.
+        if !txids.is_empty() && refuses_another(&post_result, txids) {
             result.status = "error".to_string();
         } else {
             result.status = post_result.status.clone();
@@ -1696,6 +1709,13 @@ fn refused_by_http(code: u16, body: &str) -> Posted {
     }
 }
 
+/// Is `result` the refusal, or the double spend, of a transaction that is none
+/// of `sent`?
+fn refuses_another(result: &PostTxResultForTxid, sent: &[String]) -> bool {
+    (result.double_spend || crate::storage::broadcast::is_definitive_rejection(result))
+        && !sent.iter().any(|id| id.eq_ignore_ascii_case(&result.txid))
+}
+
 /// Does the refusal of a whole batch name `txid` as the one it is for?
 fn refusal_names(body: &str, txid: &str) -> bool {
     let document = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
@@ -1912,6 +1932,14 @@ pub(crate) fn plain_beef(beef: &[u8]) -> &[u8] {
     } else {
         beef
     }
+}
+
+/// The id of the transaction that `hex` is, raw or in Extended Format; none
+/// of anything else.
+fn txid_of_hex(hex: &str) -> Option<String> {
+    use bsv_rs::transaction::Transaction;
+    let tx = Transaction::from_hex(hex).or_else(|_| Transaction::from_hex_ef(hex));
+    tx.ok().map(|tx| tx.id())
 }
 
 fn compute_txid_from_hex(hex_str: &str) -> String {

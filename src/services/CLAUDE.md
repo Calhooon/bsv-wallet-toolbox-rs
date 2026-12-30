@@ -538,7 +538,7 @@ Transaction broadcast service (mAPI), classic mode only (#317):
 
   | The answer | Definitive | A fault (`service_error`) |
   |---|---|---|
-  | a 2xx, or a batch's item with a word | a refusing word, whatever is beside it | one that names a transaction the post did not (the status of each it did is read) |
+  | a 2xx, or a batch's item with a word | a refusing word, whatever is beside it | one that names a transaction the post did not, a double spend of such a one too (the status of each it did is read) |
   | HTTP 422, 460 to 469, 471 to 473; an item's `status` the same | every one but those beside | a text that tells of a timeout, with no refusing word (469: with one too) |
   | the same, of a batch refused whole | the one it names by its `txid` | it names none |
   | any other status | none | every one; 400 is a request ARC could not read |

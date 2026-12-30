@@ -617,15 +617,13 @@ async fn a_refusal_of_another_transaction_is_none_of_this_one() {
     let mut wrong = Vec::new();
     for word in ["REJECTED", "INVALID", "MALFORMED", "DOUBLE_SPEND_ATTEMPTED"] {
         for arcade in [true, false] {
-            // A double spend of ARC's is no refusal, and Arcade has no word
-            // `INVALID` or `MALFORMED`.
-            let conflict = word == "DOUBLE_SPEND_ATTEMPTED";
-            if word != "REJECTED" && conflict != arcade {
+            // Arcade has no word `INVALID` or `MALFORMED`.
+            if arcade && ["INVALID", "MALFORMED"].contains(&word) {
                 continue;
             }
             let table = LoopbackTable::new();
             let body = json!({"txid": sent.two.t, "txStatus": word, "status": 461,
-                "extraInfo": "why"});
+                "extraInfo": "why", "competingTxs": ["cc".repeat(32)]});
             let says = LoopbackAnswer::json(200, &body);
             let path = if arcade { "/tx" } else { "/v1/tx" };
             table.on("POST", HOST, path, says);
@@ -645,11 +643,48 @@ async fn a_refusal_of_another_transaction_is_none_of_this_one() {
             let fault = result
                 .txid_results
                 .iter()
-                .all(|r| r.txid == *txid && r.service_error);
+                .all(|r| r.txid == *txid && r.service_error && !r.double_spend);
             if ends || !fault || is_a_refusal(heard.kind) {
                 wrong.push((arcade, word));
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The result of a raw post is of the transaction posted: a refusal, or a
+/// double spend, that names another one or none is a fault of that post, and
+/// nothing is known of the one posted. One that names it is its own, as
+/// before, and so is an HTTP refusal.
+#[tokio::test]
+async fn a_raw_posts_result_is_of_the_transaction_posted() {
+    let (beef, txid, raw) = one();
+    let (extended, _) = crate::services::providers::arcade::beef_to_ef_batch(&beef).unwrap();
+    let forms = [hex::encode(raw), hex::encode(&extended[0])];
+    let other = "bb".repeat(32);
+    let mut wrong = Vec::new();
+    let about = [(200, txid.as_str()), (200, &other), (200, ""), (465, "")];
+    for word in ["REJECTED", "INVALID", "MALFORMED", "DOUBLE_SPEND_ATTEMPTED"] {
+        for (http, named) in about {
+            for (form, ids) in [Some(std::slice::from_ref(&txid)), Some(&[][..]), None]
+                .into_iter()
+                .flat_map(|ids| [(&forms[0], ids), (&forms[1], ids)])
+            {
+                let table = LoopbackTable::new();
+                let body = json!({"txid": named, "txStatus": word, "competingTxs": [other]});
+                table.on("POST", HOST, "/v1/tx", LoopbackAnswer::json(http, &body));
+                let arc = table.building(|| Arc::new(format!("http://{HOST}"), None, None));
+                let entry = arc.unwrap().post_raw_tx(form, ids).await.unwrap();
+                let refuses = is_definitive_rejection(&entry) || entry.double_spend;
+                let own = named == txid || http == 465;
+                let fault = entry.service_error
+                    && entry.holding == Holding::NotKnown
+                    && entry.competing_txs.is_none();
+                if entry.txid != txid || refuses != own || fault == own {
+                    wrong.push(format!("{word} {http} {named} {ids:?}: {entry:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }

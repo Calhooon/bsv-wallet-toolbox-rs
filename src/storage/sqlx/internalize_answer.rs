@@ -380,6 +380,54 @@ mod tests {
         }
     }
 
+    /// ARC's double spend of ANOTHER transaction says nothing of the one that
+    /// was posted: no reader of the results takes it for an answer about it,
+    /// a refusal of it or a rival of it.
+    #[tokio::test]
+    async fn a_double_spend_of_another_transaction_is_no_word_of_this_one() {
+        use crate::services::providers::http_client::{LoopbackAnswer, LoopbackTable};
+        use crate::storage::broadcast::classify_broadcast_results;
+        use crate::storage::BroadcastOutcome::ServiceError;
+        let (beef, txid, _) = crate::services::already_known_tests::one();
+        let (other, rival) = ("bb".repeat(32), "cc".repeat(32));
+        let table = LoopbackTable::new();
+        let word = serde_json::json!({"txid": other, "txStatus": "DOUBLE_SPEND_ATTEMPTED",
+            "competingTxs": [rival]});
+        table.on(
+            "POST",
+            "arc.test",
+            "/v1/tx",
+            LoopbackAnswer::json(200, &word),
+        );
+        let gone = LoopbackAnswer::json(404, &serde_json::json!({}));
+        table.on("GET", "arc.test", &format!("/v1/tx/{txid}"), gone);
+        let arc = table.building(|| crate::services::Arc::new("http://arc.test", None, None));
+        let named = std::slice::from_ref(&txid);
+        let words = [arc.unwrap().post_beef(&beef, named).await.unwrap()];
+        let read = [
+            ("answered", answered(&words, &txid)),
+            ("any_refusal", any_refusal(&words, &txid)),
+            (
+                "held_status",
+                held_status(&words, &txid) != ReviewActionResultStatus::ServiceError,
+            ),
+            ("named_competitors", !named_competitors(&words).is_empty()),
+            (
+                "classify_for_txid",
+                !matches!(
+                    crate::storage::broadcast::classify_for_txid(&words, &txid),
+                    ServiceError { .. }
+                ),
+            ),
+            (
+                "classify_broadcast_results",
+                !matches!(classify_broadcast_results(&words), ServiceError { .. }),
+            ),
+        ];
+        let took_it = read.iter().filter(|(_, read)| *read).map(|(who, _)| *who);
+        assert_eq!(took_it.collect::<Vec<_>>(), [""; 0], "{words:?}");
+    }
+
     #[test]
     fn the_three_arms_of_the_held_status() {
         use ReviewActionResultStatus::*;

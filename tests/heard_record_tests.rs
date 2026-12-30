@@ -384,6 +384,35 @@ async fn services_that_list_no_names_are_named_by_their_answers() {
     assert_eq!(fields(&record), refused());
 }
 
+/// ARC's double spend of ANOTHER transaction, met by the send-waiting pass:
+/// the payment stands as it did, no rival is queued for it and its offer is
+/// not counted.
+#[tokio::test]
+async fn a_double_spend_of_another_transaction_moves_nothing_of_the_payment() {
+    let ladder = (Mode::Classic, PostBeefMode::UntilSuccess);
+    let p = payment(ladder, true, &|_| Says::Silent).await;
+    let before = status_of(&p).await;
+    let (other, rival) = ("bb".repeat(32), "cc".repeat(32));
+    let word = json!({"txid": other, "txStatus": "DOUBLE_SPEND_ATTEMPTED",
+        "competingTxs": [rival]});
+    let table = LoopbackTable::new();
+    table.on("POST", TAAL, "/v1/tx", LoopbackAnswer::json(200, &word));
+    p.store.set_services(Arc::new(over(ladder, &table)));
+    p.last_posted_a_day_ago().await;
+    p.pass().await;
+    assert!(posts(&table) > 0);
+    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(&p.txid)
+        .fetch_one(p.store.pool())
+        .await
+        .unwrap();
+    let history: Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(history["competitorsQueued"], Value::Null);
+    assert_eq!(history["heard"]["TAAL"]["last"]["kind"], "unclear");
+    assert_eq!(status_of(&p).await, before);
+    assert_eq!(p.abort().await, HELD);
+}
+
 /// Of the services of `p` Arcade alone answers from now on, and that alone.
 fn arcade_answers(p: &Payment, method: &str, answer: LoopbackAnswer) -> Arc<LoopbackTable> {
     let table = LoopbackTable::new();
