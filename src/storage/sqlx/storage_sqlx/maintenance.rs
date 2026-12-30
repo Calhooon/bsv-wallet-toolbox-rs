@@ -16,6 +16,7 @@ use crate::storage::sqlx::stored_rows::counted;
 
 #[path = "ended_roots.rs"]
 mod ended_roots;
+pub(super) use ended_roots::Owed;
 #[path = "review_proofs.rs"]
 mod review_proofs;
 
