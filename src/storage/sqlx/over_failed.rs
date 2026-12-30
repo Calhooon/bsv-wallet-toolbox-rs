@@ -37,7 +37,8 @@ use super::create_action::{
     compact_stored_beef, parse_input_txids, prune_beef_to_roots, stored_bump_refuted,
 };
 use super::end_record::{EndCause, Why};
-use super::ended_line::{end_rows_on, ending_of, With};
+use super::ended_line::{end_rows_on, ending_of, Ending, With};
+use super::spends::Line;
 use super::stored_rows::Unreadable;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
@@ -227,7 +228,8 @@ impl StorageSqlx {
     /// and so is one that is built on something `completed` or that something
     /// `completed` is built on. The coins it held are asked after as every
     /// ended action's are (`ended_line`). One whose rows do not read is left,
-    /// named in one warning, and the others have their turn.
+    /// named in one warning, and the others have their turn; a fault of a write
+    /// ends the pass, as in check 4.
     pub(super) async fn end_unsent_over_failed(
         &self,
         services: Option<&dyn WalletServices>,
@@ -237,16 +239,10 @@ impl StorageSqlx {
             .await?;
         let (mut count, mut left) = (0usize, Unreadable::default());
         for id in waiting {
-            let ended = match self.waits_over_failed(id).await {
-                Ok(None) => continue,
-                Ok(Some(failed)) => self.end_unsent(services, id, &failed).await,
-                Err(why) => Err(why),
-            };
-            match ended {
-                Ok(ended) => count = count.saturating_add(ended),
-                // The store itself does not answer: no other would be read.
-                Err(busy @ Error::StoreBusy { .. }) => return Err(busy),
-                Err(why) => left.leave(format!("the action {id} is left: {why}")),
+            let read = self.waits_over_failed(id).await;
+            if let Some(failed) = or_left(&mut left, id, read)? {
+                let ended = self.end_unsent(services, id, &failed, &mut left).await?;
+                count = count.saturating_add(ended);
             }
         }
         if let Some((actions, why)) = left.told() {
@@ -271,21 +267,13 @@ impl StorageSqlx {
         services: Option<&dyn WalletServices>,
         id: i64,
         failed: &str,
+        left: &mut Unreadable,
     ) -> Result<usize> {
         let mut write = self.write_tx().await?;
-        // Read again in this write: it may have moved, or the payment come back.
-        if self.waits_over_failed_on(&mut write, id).await?.is_none() {
+        let read = self.what_ends_with(&mut write, id).await;
+        let Some((mut line, ending)) = or_left(left, id, read)? else {
             return Ok(0);
-        }
-        let mut line = super::spends::built_on(&mut write, &[id]).await?;
-        let walked = line.walk(&[id]).into_iter().map(|(id, _)| id);
-        let these: Vec<i64> = std::iter::once(id).chain(walked).collect();
-        let with = With::WhatNobodyHolds;
-        let ending = ending_of(self, &mut write, &line, &[], &these, with).await?;
-        // Held itself, it stands, and what is built on it with it.
-        if !ending.standing.contains(&id) {
-            return Ok(0);
-        }
+        };
         let why = Why {
             root: Some(failed),
             ..Why::of(EndCause::NotKnown)
@@ -303,6 +291,25 @@ impl StorageSqlx {
             "an action no broadcaster was given is built on a payment that failed in this wallet: it is ended"
         );
         Ok(ended.with_it.len())
+    }
+
+    /// What ends with the action `id`, read again in the write that ends it: it
+    /// may have moved, or the payment come back. Held itself, it stands, and
+    /// what is built on it with it.
+    async fn what_ends_with(
+        &self,
+        conn: &mut SqliteConnection,
+        id: i64,
+    ) -> Result<Option<(Line, Ending)>> {
+        if self.waits_over_failed_on(conn, id).await?.is_none() {
+            return Ok(None);
+        }
+        let line = super::spends::built_on(conn, &[id]).await?;
+        let walked = line.walk(&[id]).into_iter().map(|(id, _)| id);
+        let these: Vec<i64> = std::iter::once(id).chain(walked).collect();
+        let with = With::WhatNobodyHolds;
+        let ending = ending_of(self, conn, &line, &[], &these, with).await?;
+        Ok(ending.standing.contains(&id).then_some((line, ending)))
     }
 
     /// The payment the action `id` stands on that is over, while it waits.
@@ -350,6 +357,19 @@ impl StorageSqlx {
             .fetch_one(&mut *conn)
             .await?;
         Ok(!waits && self.root_is_over_on(conn, txid).await?)
+    }
+}
+
+/// What was read of the action `id`; `None`, noted in `left`, where it does not
+/// read. A store that does not answer would read no other: that is answered.
+fn or_left<T>(left: &mut Unreadable, id: i64, read: Result<Option<T>>) -> Result<Option<T>> {
+    match read {
+        Ok(read) => Ok(read),
+        Err(busy @ Error::StoreBusy { .. }) => Err(busy),
+        Err(why) => {
+            left.leave(format!("the action {id} is left: {why}"));
+            Ok(None)
+        }
     }
 }
 
