@@ -106,7 +106,9 @@ const FIRST_NODE_WORD_PREFIX: &str = "first_node_word:";
 /// while it was offered (`contested_change`): a number, the later kept the
 /// greater. As many as there are such payments at most, and none of one that
 /// shares no coin: it goes with the time above, but not on a proof, which may
-/// be taken back while the other stands.
+/// be taken back while the other stands. It names no user, since a store holds
+/// one wallet (`one_wallet`): a file with two is not opened, and no second one
+/// is written into it.
 const KEPT_PLACE_PREFIX: &str = "kept_place:";
 
 /// The SQL value of the place kept of `txid_expr`, `NULL` where none is.
