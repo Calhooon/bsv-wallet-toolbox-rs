@@ -6,6 +6,7 @@
 //! crate's own clients.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
@@ -13,7 +14,9 @@ use super::*;
 use crate::services::already_known_tests::one;
 use crate::services::provider_entry_tests::{bundle, spending, Bundle};
 use crate::services::providers::arcade::Arcade;
-use crate::services::providers::http_client::{LoopbackAnswer, LoopbackTable};
+use crate::services::providers::http_client::{
+    share_clients_on_this_thread, LoopbackAnswer, LoopbackTable,
+};
 use crate::services::{Arc, Holding, PostTxResultForTxid};
 use crate::storage::broadcast::is_definitive_rejection;
 
@@ -487,16 +490,55 @@ impl Answer {
     }
 }
 
-/// Asks `judge` of every answer: what is wrong with the entry and the kind it
-/// is given, if anything. Fails with the first few.
-async fn over_every_answer(
-    mut judge: impl FnMut(&Answer, &PostTxResultForTxid, HeardKind) -> Option<&'static str>,
-) {
-    let sent = Sent::new();
+/// What is wrong with the entry and the kind an answer is given, if anything.
+type Judge<'a> =
+    &'a (dyn Fn(&Answer, &PostTxResultForTxid, HeardKind) -> Option<&'static str> + Sync);
+
+/// How many threads hear the answers, each its share of them.
+const WALKERS: usize = 3;
+
+/// Asks `judge` of every answer. Fails with the first few it finds wrong.
+fn over_every_answer(judge: Judge) {
+    let (sent, all) = (Sent::new(), every_answer());
+    let walked: Vec<_> = std::thread::scope(|scope| {
+        let walk = |share| {
+            let sent = &sent;
+            scope.spawn(move || {
+                // One client for the whole share: a client is dear to build
+                // on the ubuntu runner, and a provider builds two.
+                let _clients = share_clients_on_this_thread();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                runtime.unwrap().block_on(over(sent, share, judge))
+            })
+        };
+        let walks: Vec<_> = all.chunks(all.len().div_ceil(WALKERS)).map(walk).collect();
+        walks.into_iter().map(|walk| walk.join().unwrap()).collect()
+    });
     let (mut wrong, mut count) = (Vec::new(), BTreeMap::new());
-    for answer in every_answer() {
+    for (found, heard) in walked {
+        wrong.extend(found);
+        for (on, heard) in heard {
+            *count.entry(on).or_insert(0) += heard;
+        }
+    }
+    let first = wrong.iter().take(12).cloned().collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));
+    assert_eq!((count.len(), count.values().sum::<i32>()), (16, 94_162));
+}
+
+/// What `judge` finds wrong among `share`, in its order, and how many answers
+/// were heard on each surface.
+async fn over(
+    sent: &Sent,
+    share: &[Answer],
+    judge: Judge<'_>,
+) -> (Vec<String>, BTreeMap<Surface, i32>) {
+    let (mut wrong, mut count) = (Vec::new(), BTreeMap::new());
+    for answer in share {
         *count.entry(answer.on).or_insert(0) += 1;
-        let (result, named, txid) = sent.hear(&answer).await;
+        let (result, named, txid) = sent.hear(answer).await;
         let kind = |txid: &str| HeardWord::of_post(&result, txid, DateTime::UNIX_EPOCH).kind;
         // A word that Arcade does not define is a fault of what was sent.
         let about = |r: &PostTxResultForTxid| r.txid == txid;
@@ -507,7 +549,7 @@ async fn over_every_answer(
             sent
         };
         let (entry, kind_of_it) = (entry(&result, is), kind(&txid));
-        if let Some(what) = judge(&answer, entry, kind_of_it) {
+        if let Some(what) = judge(answer, entry, kind_of_it) {
             wrong.push(format!("{what}: {answer:?}: {kind_of_it:?} {entry:?}"));
         }
         // It is no refusal of another one that the post named.
@@ -518,16 +560,14 @@ async fn over_every_answer(
             }
         }
     }
-    let first = wrong.iter().take(12).cloned().collect::<Vec<_>>();
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));
-    assert_eq!((count.len(), count.values().sum::<i32>()), (16, 94_162));
+    (wrong, count)
 }
 
 /// NO ANSWER THAT ENDS A PAYMENT IS SHOWN AS UNCLEAR, on any surface, and a
 /// refusing word is a refusal whatever stands beside it.
-#[tokio::test]
-async fn no_answer_that_ends_a_payment_is_unclear() {
-    over_every_answer(|answer, entry, kind| {
+#[test]
+fn no_answer_that_ends_a_payment_is_unclear() {
+    over_every_answer(&|answer, entry, kind| {
         let word = WORDS.contains(&answer.on) && answer.word_refuses();
         if is_definitive_rejection(entry) && kind == HeardKind::Unclear {
             Some("definitive, and unclear")
@@ -536,18 +576,18 @@ async fn no_answer_that_ends_a_payment_is_unclear() {
         } else {
             None
         }
-    })
-    .await;
+    });
 }
 
 /// THE CONVERSE: NO ANSWER THAT STATES A VERDICT IS READ AS A FAULT. What is
 /// one and was a rejection before is the closed list K1 to K4
 /// ([`Answer::moved`]), and what was one and is a rejection now is ARC's 469
 /// that tells of a range and of no timeout; nothing else moved.
-#[tokio::test]
-async fn no_answer_that_states_a_verdict_is_a_fault() {
-    let mut moved = BTreeMap::new();
-    over_every_answer(|answer, entry, _| {
+#[test]
+fn no_answer_that_states_a_verdict_is_a_fault() {
+    let moved = Mutex::new(BTreeMap::new());
+    let count = |why| *moved.lock().unwrap().entry(why).or_insert(0) += 1;
+    over_every_answer(&|answer, entry, _| {
         let ends = is_definitive_rejection(entry);
         if answer.states_a_verdict() && (!ends || entry.service_error) {
             return Some("a verdict, read as a fault");
@@ -562,17 +602,16 @@ async fn no_answer_that_states_a_verdict_is_a_fault() {
             }
         }
         if answer.is_a_verdict_now() {
-            *moved.entry("469").or_insert(0) += 1;
+            count("469");
             return (!ends).then_some("a 469 that tells of no timeout");
         }
         let Some(why) = answer.moved() else {
             return (ends != answer.was_definitive()).then_some("moved, and not on the list");
         };
-        *moved.entry(why).or_insert(0) += 1;
+        count(why);
         let fault = !ends && entry.service_error && entry.status == "error";
         (!fault || entry.holding != Holding::DoesNotHold).then_some(why)
-    })
-    .await;
+    });
     let of = [
         ("469", 729),
         ("K1", 7_999),
@@ -580,7 +619,7 @@ async fn no_answer_that_states_a_verdict_is_a_fault() {
         ("K3", 3_052),
         ("K4", 5_049),
     ];
-    assert_eq!(moved, BTreeMap::from(of));
+    assert_eq!(moved.into_inner().unwrap(), BTreeMap::from(of));
 }
 
 fn is_a_refusal(kind: HeardKind) -> bool {
