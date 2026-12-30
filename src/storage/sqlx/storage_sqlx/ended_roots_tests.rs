@@ -170,14 +170,12 @@ async fn pausing(store: &StorageSqlx) {
 }
 
 /// Whether the next action runs the pass again: it writes what is missing.
-/// Where it runs none, the change nothing withholds now pays for it.
+/// The change is refused by what it stands on, whether or not it does.
 async fn runs_again(store: &StorageSqlx, other: &mut SqliteConnection) -> bool {
     let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
     sqlx::query(delete).execute(&mut *other).await.unwrap();
-    let paid = pays(store).await;
-    let again = !records(store).await.is_empty();
-    assert!(again || paid);
-    again
+    assert!(!pays(store).await);
+    !records(store).await.is_empty()
 }
 
 /// An action that waits for the writer behind the one whose pass runs finds it

@@ -550,6 +550,7 @@ mod sync_received {
                 basket_id,
                 rule,
                 &mut crate::storage::sqlx::contested_change::WithheldOnce::default(),
+                &[],
             )
             .await
             .unwrap();
