@@ -104,6 +104,19 @@ pub(crate) enum HeardKind {
     NoAnswer,
 }
 
+impl HeardKind {
+    /// How much a take says: more of a node's than of a service's receipt,
+    /// and of a block's than of both. 0 is no take.
+    pub(crate) fn takes(self) -> u8 {
+        match self {
+            Self::Taken => 1,
+            Self::SeenByANode => 2,
+            Self::Mined => 3,
+            _ => 0,
+        }
+    }
+}
+
 /// A service's word about a payment, as far as a person may be shown it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,7 +186,31 @@ impl HeardWord {
         Self::new(txid, kind, said.as_ref(), at)
     }
 
+    /// Is it a refusal? An orphan the service keeps is none.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self.kind {
+            HeardKind::DoubleSpend
+            | HeardKind::Invalid
+            | HeardKind::FeeOrPolicy
+            | HeardKind::Refused => true,
+            HeardKind::MissingInputs => self.word != Some(StatusWord::Orphan),
+            HeardKind::Taken
+            | HeardKind::SeenByANode
+            | HeardKind::Mined
+            | HeardKind::NotHere
+            | HeardKind::Unclear
+            | HeardKind::NoAnswer => false,
+        }
+    }
+
     /// What `instance` answered to a question by the payment's id.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "its caller is #1094's next slice, the ask by the id"
+        )
+    )]
     pub(crate) fn of_question(
         instance: &str,
         txid: &str,
@@ -193,20 +230,6 @@ impl HeardWord {
     /// word about `txid`.
     fn new(txid: &str, kind: HeardKind, said: Option<&Said>, at: DateTime<Utc>) -> Self {
         let said = said.cloned().unwrap_or_default();
-        let shows_text = match kind {
-            HeardKind::DoubleSpend
-            | HeardKind::Invalid
-            | HeardKind::FeeOrPolicy
-            | HeardKind::Refused => true,
-            // An orphan the service keeps is no refusal.
-            HeardKind::MissingInputs => said.word != Some(StatusWord::Orphan),
-            HeardKind::Taken
-            | HeardKind::SeenByANode
-            | HeardKind::Mined
-            | HeardKind::NotHere
-            | HeardKind::Unclear
-            | HeardKind::NoAnswer => false,
-        };
         // A service may name anything: only a transaction's id is a rival, once
         // and in one letter case, and the payment is none of its own.
         let mut rivals = Vec::new();
@@ -219,20 +242,21 @@ impl HeardWord {
             }
             rivals.truncate(RIVALS_MAX);
         }
-        Self {
+        let mut word = Self {
             kind,
             // A word nobody defines is a text of the service's own.
             word: said
                 .word
                 .filter(|word| !matches!(word, StatusWord::Undefined(_))),
-            text: said
-                .text
-                .filter(|text| shows_text && !text.is_empty())
-                .map(cut),
+            text: None,
             code: said.code,
             rivals,
             at,
+        };
+        if word.is_refusal() {
+            word.text = said.text.filter(|text| !text.is_empty()).map(cut);
         }
+        word
     }
 }
 

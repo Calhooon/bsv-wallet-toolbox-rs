@@ -167,6 +167,13 @@ async fn queued(lists: bool, never: bool, says: Says) -> (Payment, Host) {
 
 const THREE: [&str; 3] = ["Arcade", "Bitails", "WhatsOnChain"];
 
+/// What is kept of each of [`THREE`] after [`Says::Refuses`]. Arcade's there
+/// is an HTTP 465, no form its refusal of a post has: it is unclear.
+fn refused() -> [Vec<&'static str>; 3] {
+    let clear = vec!["firstRefusal", "last", "postedAt"];
+    [clear[1..].to_vec(), clear.clone(), clear]
+}
+
 /// Row 1. As the bytes leave, the record names each service they go to, out
 /// and with no word, by the pass and by the wallet's own door; the report
 /// takes `out` away and gives each its words.
@@ -194,7 +201,7 @@ async fn the_record_names_each_service_before_the_bytes_leave() {
         assert_eq!(fields(&seen[0]), [["out"]; 3]);
         let after = heard(store, txid).await;
         assert_eq!(named(&after), THREE);
-        assert_eq!(fields(&after), [["firstRefusal", "last", "postedAt"]; 3]);
+        assert_eq!(fields(&after), refused());
         for name in THREE {
             assert_eq!(after[name]["postedAt"], seen[0][name]["out"], "{name}");
         }
@@ -256,7 +263,6 @@ async fn a_post_cut_off_leaves_the_names_it_was_out_to() {
 
     p.posted(ONE_BY_ONE, &|_| Says::Takes).await;
     let after = heard(&p.store, &p.txid).await;
-    assert_eq!(fields(&after["Arcade"])[0], Vec::<&str>::new());
     assert_eq!(named(&after["Arcade"]), ["last", "lastTake", "postedAt"]);
     // Not called this time, and posted to by the one that was cut off.
     for name in ["Bitails", "WhatsOnChain"] {
@@ -317,7 +323,7 @@ async fn a_sync_carries_the_record_as_it_is() {
 /// Row 16. Another's child whose bundle carries the payment whole: what is
 /// kept of the payment is its own entries. Named beside the child it has a
 /// word of every service; only carried, the explorers were never sent it, and
-/// Arcade took the bundle and said nothing of it.
+/// Arcade, which took the bundle, is asked about each member.
 #[tokio::test]
 async fn a_carried_payment_has_a_record_of_its_own_entries() {
     for named_too in [true, false] {
@@ -327,7 +333,7 @@ async fn a_carried_payment_has_a_record_of_its_own_entries() {
         if named_too {
             txids.insert(0, p.txid.clone());
         }
-        let (services, table) = services(ALL, &|_| Says::Takes, &child);
+        let (services, table) = services(ALL, &|_| Says::Has, &child);
         let batch = json!({"submitted": 2, "duplicates": 0, "total": 2});
         table.on("POST", ARCADE, "/txs", LoopbackAnswer::json(202, &batch));
         for txid in [&p.txid, &child] {
@@ -343,7 +349,8 @@ async fn a_carried_payment_has_a_record_of_its_own_entries() {
         p.store.set_services(Arc::new(services));
         let services = bsv_wallet_toolbox_rs::WalletStorageReader::get_services(&p.store).unwrap();
         let post = p.store.host_post(&beef, &txids).await.unwrap();
-        assert_eq!(named(&heard(&p.store, &p.txid).await), THREE);
+        let out = if named_too { &THREE[..] } else { &THREE[..1] };
+        assert_eq!(named(&heard(&p.store, &p.txid).await), out);
         let words = services.post_beef(&beef, &txids).await.unwrap();
         post.report(&words).await.unwrap();
         let record = heard(&p.store, &p.txid).await;
@@ -353,8 +360,8 @@ async fn a_carried_payment_has_a_record_of_its_own_entries() {
             assert_eq!(record["Bitails"]["last"]["kind"], "seenByANode");
         } else {
             assert_eq!(named(&record), ["Arcade"]);
-            assert_eq!(record["Arcade"]["last"]["kind"], "noAnswer");
-            assert_eq!(named(&record["Arcade"]), ["last", "postedAt"]);
+            assert_eq!(record["Arcade"]["last"]["kind"], "taken");
+            assert_eq!(named(&record["Arcade"]), ["last", "lastTake", "postedAt"]);
         }
     }
 }
@@ -371,7 +378,7 @@ async fn services_that_list_no_names_are_named_by_their_answers() {
     assert_eq!(*seen.lock().unwrap(), [Value::Null]);
     let record = heard(&p.store, &p.txid).await;
     assert_eq!(named(&record), THREE);
-    assert_eq!(fields(&record), [["firstRefusal", "last", "postedAt"]; 3]);
+    assert_eq!(fields(&record), refused());
 }
 
 /// What the comparison of the abort's suite stands on

@@ -315,11 +315,21 @@ fn marked(mut history: serde_json::Map<String, serde_json::Value>, txid: &str) -
     serde_json::Value::Object(history).to_string()
 }
 
+/// `history`, that of the request of `txid`, with the start of a post on it:
+/// the services it goes to, `out` (`heard.rs`), and its mark.
+fn started(history: &str, out: &[String], txid: &str) -> String {
+    let mut history = history_object(history);
+    super::heard::start(&mut history, out, Utc::now());
+    marked(history, txid)
+}
+
 /// The mark of one post's start ([`StorageSqlx::start_post_on`]) on the
 /// requests of the transactions it is made for.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct PostMark {
     of: Vec<String>,
+    /// Each service the post goes to by name, where the services list them.
+    out: Vec<String>,
 }
 
 impl PostMark {
@@ -328,7 +338,7 @@ impl PostMark {
     pub(crate) fn on(&self, txid: &str, history: &str) -> Option<String> {
         let txid = txid.to_ascii_lowercase();
         let marks = self.of.contains(&txid);
-        marks.then(|| marked(history_object(history), &txid))
+        marks.then(|| started(history, &self.out, &txid))
     }
 }
 
@@ -362,10 +372,10 @@ pub(super) async fn write_history_on(
 
 /// The mark of a start on the request of each of `txids` (lower case), in
 /// the caller's write, which commits before the post.
-async fn started_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
+async fn started_on(conn: &mut SqliteConnection, txids: &[String], out: &[String]) -> Result<()> {
     for txid in txids {
         for (id, history) in histories_on(conn, txid).await? {
-            write_history_on(conn, id, marked(history_object(&history), txid)).await?;
+            write_history_on(conn, id, started(&history, out, txid)).await?;
         }
     }
     Ok(())
@@ -388,6 +398,7 @@ impl super::StorageSqlx {
         if let Some(mut posts) = Posts::read(history) {
             posts.hear(txid, words, solo);
             posts.write(history);
+            super::heard::report(history, txid, words, posts.started, Utc::now());
         }
     }
 
@@ -422,6 +433,7 @@ impl super::StorageSqlx {
                 if let Some(mut posts) = Posts::read(&history) {
                     posts.hear(&other, words, false);
                     posts.write(&mut history);
+                    super::heard::report(&mut history, &other, words, posts.started, Utc::now());
                     let history = serde_json::Value::Object(history).to_string();
                     write_history_on(conn, id, history).await?;
                 }
@@ -688,14 +700,27 @@ impl super::StorageSqlx {
         }
         self.posts_in_flight
             .extend(own, posted_for, carried, &others);
-        started_on(conn, &others).await?;
+        mark.out = self.services_posted_to();
+        // An explorer is sent what the post is made for and none of the rest.
+        let explorer = |name: &String| crate::storage::sent::is_explorer(name);
+        let whole: Vec<String> = mark.out.iter().filter(|n| !explorer(n)).cloned().collect();
+        started_on(conn, &others, &whole).await?;
         Ok(PostStart::Started(mark))
+    }
+
+    /// Each service a post goes to, by the name its answer carries, as the
+    /// services are configured now; none where they do not say.
+    fn services_posted_to(&self) -> Vec<String> {
+        let services = crate::storage::WalletStorageReader::get_services(self);
+        let instances = services.ok().and_then(|services| services.post_instances());
+        let names = instances.into_iter().flatten().map(|to| to.name);
+        names.collect()
     }
 
     /// The mark of a start on the requests of what its post is made for, for
     /// a path that writes none of them itself in that write.
     pub(crate) async fn mark_on(&self, conn: &mut SqliteConnection, mark: &PostMark) -> Result<()> {
-        started_on(conn, &mark.of).await
+        started_on(conn, &mark.of, &mark.out).await
     }
 
     /// [`Self::start_post_on`] in a write of its own, for a path whose

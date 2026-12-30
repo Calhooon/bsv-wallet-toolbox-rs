@@ -48,8 +48,8 @@ mod host_post;
 mod in_flight;
 mod received;
 // What a person may be shown of a service's word (#1094). The record of a sent
-// payment, its reader, comes with that issue's next slice, hence the allow.
-#[allow(dead_code)]
+// payment, its reader, is the SQL store's.
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) mod sent;
 mod traits;
 
