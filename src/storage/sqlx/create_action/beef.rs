@@ -788,3 +788,10 @@ mod beef_stubs;
 #[cfg(test)]
 #[path = "tests/beef_read_once.rs"]
 mod beef_read_once;
+
+#[cfg(test)]
+#[path = "tests/bundle_shapes.rs"]
+mod bundle_shapes;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tests/bundle_work.rs"]
+mod bundle_work;
