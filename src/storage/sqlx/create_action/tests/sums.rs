@@ -110,6 +110,7 @@ async fn plan_wanting(
         &mut ChangePick::Allocate,
         &storage.rng,
         &mut KeptScripts::default(),
+        &mut crate::storage::sqlx::contested_change::WithheldOnce::default(),
     )
     .await?;
     Ok(planned.change_outputs.iter().map(|o| o.satoshis).collect())

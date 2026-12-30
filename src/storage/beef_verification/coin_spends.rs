@@ -1,7 +1,8 @@
 //! ONE COIN IS SPENT ONCE, the one check every door that is given a bundle
 //! makes: no unproven transaction spends a coin another transaction of the
 //! bundle spends. At `createAction` one of the two is what the call brings or
-//! names: two that are both the store's own are not looked at. A coin is a txid and an output's number, so it asks nothing
+//! names, or the action itself: two that are both the store's own are not
+//! looked at. A coin is a txid and an output's number, so it asks nothing
 //! of the coin's maker, which a bundle may name by its txid alone, and nothing
 //! of the order the bundle is written in: a proven spender has the coin, and
 //! of two unproven ones the first.
@@ -12,9 +13,17 @@ use bsv_rs::transaction::beef_stream::{Element, Hash32, SpendRefusal};
 use std::collections::{HashMap, HashSet};
 
 /// A coin: its maker's txid and the output's number.
-type Coin = (Hash32, u32);
+pub(crate) type Coin = (Hash32, u32);
 
-/// An input of an unproven transaction.
+/// The coins a call names in its `inputs`.
+#[derive(Default)]
+pub(crate) struct Named {
+    pub all: HashSet<Coin>,
+    /// Those of them the store does not hold as spent already.
+    pub open: HashSet<Coin>,
+}
+
+/// An input of a transaction.
 struct CoinSpend {
     by: Hash32,
     vin: usize,
@@ -36,7 +45,7 @@ impl CoinSpend {
 pub(crate) struct CoinSpends {
     /// The txids each BUMP of the bundle holds as leaves, in its order.
     paths: Vec<HashSet<Hash32>>,
-    proven: Vec<(Coin, Hash32)>,
+    proven: Vec<CoinSpend>,
     unproven: Vec<CoinSpend>,
 }
 
@@ -53,17 +62,19 @@ impl CoinSpends {
             Element::TxidOnly { .. } => return,
         };
         let coins = body.inputs.iter().map(|input| (input.prev, input.vout));
-        if bump_index.is_some_and(|index| self.holds(index, txid)) {
-            return self.proven.extend(coins.map(|coin| (coin, *txid)));
-        }
+        let is_proven = bump_index.is_some_and(|index| self.holds(index, txid));
         let inputs = body.inputs.iter().zip(coins).enumerate();
-        self.unproven
-            .extend(inputs.map(|(vin, (input, coin))| CoinSpend {
-                by: *txid,
-                vin,
-                at: input.at,
-                coin,
-            }));
+        let spends = if is_proven {
+            &mut self.proven
+        } else {
+            &mut self.unproven
+        };
+        spends.extend(inputs.map(|(vin, (input, coin))| CoinSpend {
+            by: *txid,
+            vin,
+            at: input.at,
+            coin,
+        }));
     }
 
     /// Whether the BUMP at `index` holds `txid`, which is what proves it: an
@@ -77,14 +88,14 @@ impl CoinSpends {
     /// has, where one of the two is `asked` about.
     pub(super) fn refuse_a_second_spender(&self, asked: impl Fn(&Hash32) -> bool) -> Result<()> {
         let mut has: HashMap<Coin, Hash32> = HashMap::new();
-        for (coin, by) in &self.proven {
+        for CoinSpend { coin, by, .. } in &self.proven {
             let first = has.entry(*coin).or_insert(*by);
             if asked(by) {
                 *first = *by;
             }
         }
         // An entry with no proof of a transaction another entry proves.
-        let proven: HashSet<Hash32> = self.proven.iter().map(|(_, by)| *by).collect();
+        let proven: HashSet<Hash32> = self.proven.iter().map(|spend| spend.by).collect();
         for spend in self.unproven.iter().filter(|s| !proven.contains(&s.by)) {
             let first = has.entry(spend.coin).or_insert(spend.by);
             if *first != spend.by && (asked(first) || asked(&spend.by)) {
@@ -117,24 +128,32 @@ mod of_a_store {
     /// caller's bundle carries its bytes or it is among the `named`, whose
     /// coins the call spends by name, though the store holds it too. Two of
     /// which neither is the call's refuse nothing.
+    ///
+    /// The action spends the `named` itself: what it was `assembled` over
+    /// spends none of them. That is asked here of the `open` ones: of a row
+    /// that is spent its own refusal tells more, with a review of who spends it.
     pub(crate) fn one_coin_once(
         assembled: Option<&[u8]>,
         caller: Option<&[u8]>,
-        named: &HashSet<Hash32>,
+        named: &Named,
     ) -> Result<()> {
-        if caller.is_none() && named.is_empty() {
+        if caller.is_none() && named.all.is_empty() {
             return Ok(());
         }
         let mut brought = CoinSpends::default();
         caller.map_or(Ok(()), |bytes| brought.add_bytes(bytes))?;
-        let proven = brought.proven.iter().map(|(_, by)| *by);
+        let proven = brought.proven.iter().map(|spend| spend.by);
         let unproven = brought.unproven.iter().map(|spend| spend.by);
         let calls: HashSet<Hash32> = proven
             .chain(unproven)
-            .chain(named.iter().copied())
+            .chain(named.all.iter().map(|(maker, _)| *maker))
             .collect();
         let mut spends = CoinSpends::default();
         assembled.map_or(Ok(()), |bytes| spends.add_bytes(bytes))?;
+        let mut below = spends.proven.iter().chain(&spends.unproven);
+        if let Some(spend) = below.find(|spend| named.open.contains(&spend.coin)) {
+            return Err(spend.refused());
+        }
         spends.proven.append(&mut brought.proven);
         spends.unproven.append(&mut brought.unproven);
         spends.refuse_a_second_spender(|by| calls.contains(by))

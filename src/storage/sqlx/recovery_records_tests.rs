@@ -87,7 +87,14 @@ async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
     storage.make_available().await.unwrap();
     close(storage).await;
     for (table, rows) in &before {
-        assert_eq!(&rows_of(&mut c, table).await, rows, "{table}");
+        let mut now = rows_of(&mut c, table).await;
+        if table == "monitor_events" {
+            // That the coins two payments spend were looked for.
+            let noted = now.len();
+            now.retain(|row| !row.contains("sharedCoinsRecorded"));
+            assert_eq!(noted, now.len() + 1);
+        }
+        assert_eq!(&now, rows, "{table}");
     }
     for table in RECOVERY_TABLES {
         let rows = match table {

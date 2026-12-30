@@ -100,7 +100,7 @@ async fn a_pair_recorded_before_the_write_is_recorded_once() {
     let owed = store.owed(&mut left).await.unwrap();
     assert_eq!(owed.len(), 1);
     let now = chrono::Utc::now();
-    contested_change::record_on(&mut other, 3, 3, now)
+    contested_change::record_on(&mut other, [(3, 3)], now)
         .await
         .unwrap();
     store.record_over(&mut left).await.unwrap();

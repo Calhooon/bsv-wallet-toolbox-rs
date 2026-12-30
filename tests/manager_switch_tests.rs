@@ -28,7 +28,7 @@ use bsv_wallet_toolbox_rs::{
     WalletStorageProvider, WalletStorageSync, WalletStorageWriter,
 };
 
-use common::{other_lock, paying_derived, payment, wallet_on_manager};
+use common::{other_lock, payment, wallet_on_manager};
 use sync_support::cells::{arm, manager_over, rows, setup, state, Cell, Fails, Role, THIRD};
 use sync_support::double::Double;
 use sync_support::{count, exec, refusal, store, ALICE, DST, SRC};
@@ -81,7 +81,7 @@ async fn wallet_over(
 /// Receives one payment: its txid, or the refusal.
 async fn receive(wallet: &ManagedWallet, root: &PrivateKey) -> Result<String, String> {
     let sender = PrivateKey::random().public_key();
-    let (tx, txid) = paying_derived(root, &sender, PREFIX, SUFFIX);
+    let (tx, txid) = common::paying_derived_apart(root, &sender, PREFIX, SUFFIX);
     wallet
         .internalize_action(
             InternalizeActionArgs {

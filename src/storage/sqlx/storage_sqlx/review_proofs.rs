@@ -60,7 +60,7 @@ use super::super::super::abort_recovery::note_request_on;
 use super::super::super::monitor_state::{read_review_cursor_on, write_review_cursor_on};
 use super::super::super::proof_completion::{complete_on_proof, CheckedProof};
 use super::super::super::proof_root_checks::{
-    check_unchecked_stored_proof_on, record_root_checked_on, ReadCheck,
+    check_unchecked_stored_proof_on, confirm_held_root_on, ReadCheck,
 };
 use super::super::{commit, demote_linked_proof_on, demote_stale_proof_on, Result, StorageSqlx};
 use crate::storage::sqlx::stored_rows::{get, Unreadable};
@@ -288,7 +288,7 @@ impl StorageSqlx {
             return Ok(());
         }
         if let (ReadCheck::Confirmed, Some(root)) = (verdict, root) {
-            record_root_checked_on(&mut tx, txid, read.height, &root).await?;
+            confirm_held_root_on(&mut tx, txid, read.height, &root).await?;
         }
         let Some(proof) = CheckedProof::read_on(&mut tx, txid, read.proven_tx_id).await? else {
             return Ok(());
