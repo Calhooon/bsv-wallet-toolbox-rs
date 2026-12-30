@@ -33,6 +33,7 @@ use bsv_rs::wallet::{
 
 use crate::error::{Error, Result};
 use crate::services::cadence::OfferPace;
+use crate::services::post_answer::Said;
 use crate::services::WalletServices;
 use chrono::{DateTime, Utc};
 
@@ -2610,6 +2611,16 @@ impl MonitorStorage for WalletStorageManager {
             active
                 .mark_transaction_rejected_by(&txid, &provider, double_spend)
                 .await
+        })
+        .await
+    }
+
+    async fn hear_pushed_word(&self, txid: &str, provider: &str, said: &Said) -> Result<bool> {
+        let txid = txid.to_string();
+        let provider = provider.to_string();
+        let said = said.clone();
+        self.run_as_writer(|active| async move {
+            active.hear_pushed_word(&txid, &provider, &said).await
         })
         .await
     }

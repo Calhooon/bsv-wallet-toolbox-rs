@@ -36,6 +36,7 @@ use bsv_rs::wallet::{
 };
 
 use crate::error::{Error, Result};
+use crate::services::post_answer::Said;
 use crate::services::providers::http_client::{self, AnswerRead, Client, SimplifiedFetchTransport};
 
 /// The unauthenticated door's client: the connect time and the answer
@@ -1353,6 +1354,11 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
     /// store.
     async fn ask_for_proof_next(&self, _txid: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Nothing to tell, as for [`Self::ask_for_proof_next`].
+    async fn hear_pushed_word(&self, _txid: &str, _provider: &str, _said: &Said) -> Result<bool> {
+        Ok(false)
     }
 
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {

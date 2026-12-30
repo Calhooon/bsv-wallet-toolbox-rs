@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::services::post_answer::{ByIdAnswer, PostAnswer, Posted, Said, Tally};
+use crate::services::post_answer::{ByIdAnswer, PostAnswer, Posted, Said, StatusWord, Tally};
 use crate::services::providers::arcade::{
     arc_code_or_none, beef_to_ef_batch_skipping, missing_parent_hint, EfBatchEntry,
 };
@@ -81,13 +81,29 @@ pub mod status_codes {
     /// GorillaPool's "couldn't verify Merkle Roots ... BEEF verification
     /// timed out" after 7 s, 2026-09-01) is a provider-side timeout, not a
     /// verdict on the transaction: transient, the loop moves on and the tx
-    /// is never marked invalid. Every other 469 body is definitive.
+    /// is never marked invalid. Every other 469 body is definitive, one that
+    /// tells of a lock time out of its range among them.
     pub fn is_transient_beef_validation_timeout(code: u16, body: &str) -> bool {
-        if code != 469 {
-            return false;
-        }
+        code == 469 && tells_of_a_timeout(body)
+    }
+
+    /// Does the body of a refusal, whichever field says it, tell of a check
+    /// that timed out? Whatever code it stands under, that is the service's
+    /// own fault and no word on the transaction. A time that is out of its
+    /// range (`lock time out of range`) is a rule the transaction broke; a
+    /// `timeout of 5000ms` is a timeout.
+    pub(crate) fn tells_of_a_timeout(body: &str) -> bool {
         let lower = body.to_ascii_lowercase();
-        lower.contains("timed out") || lower.contains("timeout") || lower.contains("time out")
+        // Another word begins there: "timeOutOf", "time output", "outside".
+        let ends = |after: &str| !["of", "put", "side"].iter().any(|w| after.starts_with(w));
+        let of_a_range = |after: &str| {
+            let of = after.strip_prefix(" of ");
+            of.is_some_and(|of| !of.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        let after = |word| lower.split(word).skip(1);
+        after("timed out").next().is_some()
+            || after("timeout").any(ends)
+            || after("time out").any(|after| ends(after) && !of_a_range(after))
     }
 }
 
@@ -336,14 +352,30 @@ impl Arc {
     // =========================================================================
 
     /// Post a raw transaction (can be raw, EF, or BEEF v1 format).
+    ///
+    /// The result is of the transaction posted, `txids`' last: a refusal or a
+    /// double spend that names one the post did not is a fault of the post
+    /// (`service_error`), and says nothing of the one posted. With no `txids`
+    /// the transaction is read from the bytes; of a BEEF it is not, and the
+    /// answer stands as it was given.
     pub async fn post_raw_tx(
         &self,
         raw_tx_hex: &str,
         txids: Option<&[String]>,
     ) -> Result<PostTxResultForTxid> {
-        self.post_raw_tx_heard(raw_tx_hex, txids)
-            .await
-            .map(|(result, _)| result)
+        let sent = match txids.filter(|ids| !ids.is_empty()) {
+            Some(ids) => ids.to_vec(),
+            None => txid_of_hex(raw_tx_hex).into_iter().collect(),
+        };
+        let (result, _) = self.post_raw_tx_heard(raw_tx_hex, Some(&sent)).await?;
+        Ok(match sent.last() {
+            Some(txid) if refuses_another(&result, &sent) => self.service_error_result(
+                txid.clone(),
+                result.data.unwrap_or_default(),
+                "postRawTxOfAnother",
+            ),
+            _ => result,
+        })
     }
 
     /// [`Self::post_raw_tx`], and what the answer says of that transaction.
@@ -434,18 +466,16 @@ impl Arc {
 
                 // A refusing word here may stand on a row an earlier post
                 // left: the post was accepted, and is not refused by it.
-                let posted = if data.txid.eq_ignore_ascii_case(&txid) {
-                    Posted::of_word(data.said())
-                } else {
-                    Posted::default()
-                };
+                let posted = Posted::of_word_about(&data.txid, &txid, data.said());
                 Ok((self.classify_arc_response(data), posted))
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 let posted = refused_by_http(code, &body);
-                Ok((self.classify_arc_http_error(txid, code, &body), posted))
+                let refused = posted.answer == PostAnswer::Refused;
+                let entry = self.classify_arc_http_error(txid, code, &body, refused);
+                Ok((entry, posted))
             }
             Err(e) => Ok((
                 self.request_failed(txid, &e.to_string(), "postRawTxCatch"),
@@ -455,7 +485,8 @@ impl Arc {
     }
 
     /// Map a 2xx ARC body (a single submit, or one item of a `/v1/txs`
-    /// batch) to a per-txid result.
+    /// batch) to a per-txid result. The word decides, whatever code or text
+    /// is beside it.
     fn classify_arc_response(&self, data: ArcResponse) -> PostTxResultForTxid {
         let detail = format!("{} {}", data.tx_status, data.extra_info.unwrap_or_default());
         let mut r = PostTxResultForTxid {
@@ -523,8 +554,17 @@ impl Arc {
     /// ARC's `400`, a request it could not read
     /// ([`status_codes::is_request_fault`]), and a `469` whose body says the
     /// provider's own BEEF verification timed out
-    /// ([`status_codes::is_transient_beef_validation_timeout`]).
-    fn classify_arc_http_error(&self, txid: String, code: u16, body: &str) -> PostTxResultForTxid {
+    /// ([`status_codes::is_transient_beef_validation_timeout`]). `refused`:
+    /// the typed answer beside it is a refusal of the very post
+    /// ([`PostAnswer::Refused`]); without one a rejection code is no verdict,
+    /// and what ARC keeps of the transaction (nothing) is said all the same.
+    fn classify_arc_http_error(
+        &self,
+        txid: String,
+        code: u16,
+        body: &str,
+        refused: bool,
+    ) -> PostTxResultForTxid {
         let status = StatusCode::from_u16(code)
             .map(|s| s.to_string())
             .unwrap_or_else(|_| code.to_string());
@@ -627,18 +667,32 @@ impl Arc {
                 txid = %txid,
                 code,
                 body = %body,
-                "ARC definitively rejected the transaction"
+                definitive = refused,
+                "ARC rejected the transaction"
             );
+            let status = if refused {
+                code.to_string()
+            } else {
+                "error".to_string()
+            };
+            // What ARC keeps is left open beside a 469 that speaks of a time
+            // out of its range, as beside one that tells of a timeout.
+            let lower = body.to_ascii_lowercase();
+            let open = code == 469 && (lower.contains("timeout") || lower.contains("time out"));
             return PostTxResultForTxid {
                 txid,
-                status: code.to_string(),
+                status,
                 double_spend: false,
                 orphan_mempool: false,
                 competing_txs: None,
                 data: Some(error_msg),
-                service_error: false,
+                service_error: !refused,
                 taken_by: TakenBy::Broadcaster,
-                holding: Holding::DoesNotHold,
+                holding: if open {
+                    Holding::NotKnown
+                } else {
+                    Holding::DoesNotHold
+                },
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note(&self.name, "postRawTxRejected")],
@@ -756,6 +810,7 @@ impl Arc {
                 let mut unnamed = Vec::new();
                 let mut posted = Vec::new();
                 for item in items_json {
+                    let written = item.to_string();
                     let parsed: ArcBatchItem = match serde_json::from_value(item) {
                         Ok(p) => p,
                         Err(e) => {
@@ -786,8 +841,10 @@ impl Arc {
                     );
                     // Each item is the answer about the transaction it
                     // names: its status document, or its own refusal.
+                    let answer = parsed.posted(&written);
+                    let refused = answer.answer == PostAnswer::Refused;
                     if let Some(txid) = &named {
-                        posted.push((txid.clone(), parsed.posted()));
+                        posted.push((txid.clone(), answer));
                     }
                     let result = match parsed.tx_status.filter(|s| !s.is_empty()) {
                         Some(tx_status) => self.classify_arc_response(ArcResponse {
@@ -804,7 +861,7 @@ impl Arc {
                                     .or(parsed.title)
                                     .or(parsed.extra_info)
                                     .unwrap_or_default();
-                                self.classify_arc_http_error(txid, c, &detail)
+                                self.classify_arc_http_error(txid, c, &detail, refused)
                             }
                             _ => self.service_error_result(
                                 txid,
@@ -831,11 +888,25 @@ impl Arc {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
+                // It carried several transactions: a refusal of the subject
+                // only where it names it.
+                let named = refusal_names(&body, subject);
+                let answer = if named {
+                    refused_by_http(code, &body)
+                } else {
+                    Posted::default()
+                };
+                let refused = answer.answer == PostAnswer::Refused;
                 ArcBatchPost {
                     http_code: Some(code),
-                    posted: Vec::new(),
+                    posted: vec![(subject.to_string(), answer)],
                     never_left: false,
-                    items: vec![self.classify_arc_http_error(subject.to_string(), code, &body)],
+                    items: vec![self.classify_arc_http_error(
+                        subject.to_string(),
+                        code,
+                        &body,
+                        refused,
+                    )],
                     unnamed: Vec::new(),
                 }
             }
@@ -943,7 +1014,7 @@ impl Arc {
         // unproven ones of the bundle, which a try can leave out. Where the
         // bundle does not parse, its bytes go as they are and may carry any
         // transaction the post names.
-        let mut tally = Tally::of_package(txids.to_vec());
+        let mut tally = Tally::of_package(txids, txids.to_vec());
         let mut unproven: Vec<String> = Vec::new();
 
         // Strategy: use EF (Extended Format) when all BEEF ancestors are proven
@@ -981,6 +1052,7 @@ impl Arc {
                     unproven.clone_from(&unproven_ancestors);
                     unproven.extend(new_txid.clone());
                     tally = Tally::of_package(
+                        txids,
                         beef_parsed
                             .txs()
                             .iter()
@@ -1038,6 +1110,7 @@ impl Arc {
                                             let (r, posted) = self
                                                 .post_raw_tx_heard(&ef_hex, Some(txids))
                                                 .await?;
+                                            tally.hear_of_another(&posted);
                                             // The EF carries the one unproven
                                             // transaction alone; the answer is
                                             // read for the subject.
@@ -1158,8 +1231,15 @@ impl Arc {
 
         result.answers = tally.finish(unproven.iter().chain(txids));
 
-        result.status = post_result.status.clone();
-        result.txid_results.push(post_result.clone());
+        // The refusal of a transaction the post did not name is none of those
+        // it did, each of which has its own status read below; nor is a
+        // double spend of one.
+        if !txids.is_empty() && refuses_another(&post_result, txids) {
+            result.status = "error".to_string();
+        } else {
+            result.status = post_result.status.clone();
+            result.txid_results.push(post_result.clone());
+        }
         if post_result.is_success() {
             delivery.accepted_txids = accepted_on_success
                 .into_iter()
@@ -1369,6 +1449,7 @@ impl Arc {
                 let (r, posted) = self
                     .post_raw_tx_heard(&hex::encode(ef), Some(txids))
                     .await?;
+                tally.hear_of_another(&posted);
                 tally.hear(&subject, posted, is_request_fault_result(&r));
                 let refused = r.orphan_mempool
                     || is_request_fault_result(&r)
@@ -1417,8 +1498,7 @@ impl Arc {
                     || post.items.iter().any(|r| {
                         !r.is_success()
                             && (missing_parent_hint(r.data.as_deref().unwrap_or(""))
-                                || (r.txid != subject
-                                    && crate::storage::broadcast::is_definitive_rejection(r)))
+                                || (r.txid != subject && r.holding == Holding::DoesNotHold))
                     })
                     || unnamed_missing_parent(&post.unnamed);
                 let accepted: Vec<String> = if subject_result.is_success() {
@@ -1613,15 +1693,34 @@ impl ArcResponse {
 }
 
 /// What a non-2xx answer to a post of one transaction says of it: a refusal
-/// of ARC's own (460 to 469), but where the text says that ARC's check timed
-/// out. Every other code does not say.
+/// by one of its codes for one ([`status_codes::is_rejection`]; its 400 is a
+/// request it could not read), but where the body tells of a timeout and
+/// gives no refusing word. A 469 that tells of one never is a refusal. Every other
+/// code does not say.
 fn refused_by_http(code: u16, body: &str) -> Posted {
-    if matches!(code, 460..=469) && !status_codes::is_transient_beef_validation_timeout(code, body)
-    {
-        Posted::new(PostAnswer::Refused, Some(Said::of_refusal(code, body)))
+    let said = Said::of_refusal(code, body);
+    let refuses = said.word.as_ref().is_some_and(StatusWord::is_refusal);
+    let late = status_codes::is_transient_beef_validation_timeout(code, body)
+        || (!refuses && status_codes::tells_of_a_timeout(body));
+    if status_codes::is_rejection(code) && !status_codes::is_request_fault(code) && !late {
+        Posted::new(PostAnswer::Refused, Some(said))
     } else {
         Posted::default()
     }
+}
+
+/// Is `result` the refusal, or the double spend, of a transaction that is none
+/// of `sent`?
+fn refuses_another(result: &PostTxResultForTxid, sent: &[String]) -> bool {
+    (result.double_spend || crate::storage::broadcast::is_definitive_rejection(result))
+        && !sent.iter().any(|id| id.eq_ignore_ascii_case(&result.txid))
+}
+
+/// Does the refusal of a whole batch name `txid` as the one it is for?
+fn refusal_names(body: &str, txid: &str) -> bool {
+    let document = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let named = document.get("txid").and_then(serde_json::Value::as_str);
+    named.is_some_and(|named| named.eq_ignore_ascii_case(txid))
 }
 
 /// One item of ARC's `/v1/txs` answer: a `TransactionResponse` (has
@@ -1646,8 +1745,8 @@ struct ArcBatchItem {
 }
 
 impl ArcBatchItem {
-    /// What the item says of the transaction it names.
-    fn posted(&self) -> Posted {
+    /// What the item, `written` so, says of the transaction it names.
+    fn posted(&self, written: &str) -> Posted {
         let text = [&self.extra_info, &self.detail, &self.title]
             .into_iter()
             .find_map(|t| t.as_deref().filter(|t| !t.is_empty()));
@@ -1663,7 +1762,7 @@ impl ArcBatchItem {
         match self.status {
             Some(code) => Posted {
                 said: Some(said),
-                ..refused_by_http(code, text.unwrap_or_default())
+                ..refused_by_http(code, written)
             },
             None => Posted::default(),
         }
@@ -1835,6 +1934,14 @@ pub(crate) fn plain_beef(beef: &[u8]) -> &[u8] {
     }
 }
 
+/// The id of the transaction that `hex` is, raw or in Extended Format; none
+/// of anything else.
+fn txid_of_hex(hex: &str) -> Option<String> {
+    use bsv_rs::transaction::Transaction;
+    let tx = Transaction::from_hex(hex).or_else(|_| Transaction::from_hex_ef(hex));
+    tx.ok().map(|tx| tx.id())
+}
+
 fn compute_txid_from_hex(hex_str: &str) -> String {
     if let Ok(bytes) = hex::decode(hex_str) {
         crate::services::traits::txid_from_raw_tx(&bytes)
@@ -1880,6 +1987,26 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_no_timeout() {
+        for (body, late) in [
+            ("BEEF verification timed out", true),
+            ("Timeout", true),
+            ("request time out", true),
+            ("timeout of 5000ms exceeded", true),
+            ("time out: no answer", true),
+            // A time out of its range is a rule of the transaction's.
+            ("lock time out of range", false),
+            ("Lock Time Out Of Range (nLockTime)", false),
+            ("locktime out of range", false),
+            ("block time out of bounds", false),
+            ("time output 3 is not final", false),
+            ("", false),
+        ] {
+            assert_eq!(status_codes::tells_of_a_timeout(body), late, "{body}");
+        }
+    }
+
+    #[test]
     fn transient_469_only_when_the_body_says_timeout() {
         use status_codes::is_transient_beef_validation_timeout;
         // The GorillaPool shape, 2026-09-01.
@@ -1898,6 +2025,16 @@ mod tests {
             "BEEF validation failed: merkle root mismatch at height 800000"
         ));
         assert!(!is_transient_beef_validation_timeout(469, ""));
+        // A time out of its range is a rule, under 469 as under every code.
+        assert!(!is_transient_beef_validation_timeout(
+            469,
+            r#"{"title":"lock time out of range","status":469}"#
+        ));
+        // In whichever field a timeout is told of.
+        assert!(is_transient_beef_validation_timeout(
+            469,
+            r#"{"detail":"lock time out of range","title":"Timeout","status":469}"#
+        ));
         // Other codes never qualify, whatever the body says.
         assert!(!is_transient_beef_validation_timeout(465, "timed out"));
         assert!(!is_transient_beef_validation_timeout(468, "timeout"));
@@ -1913,6 +2050,7 @@ mod tests {
             txid.clone(),
             469,
             "BEEF validation failed: couldn't verify Merkle Roots: BEEF verification timed out",
+            false,
         );
         assert!(
             timeout.service_error,
@@ -1939,8 +2077,12 @@ mod tests {
             outcome
         );
 
-        let verdict =
-            arc.classify_arc_http_error(txid, 469, "BEEF validation failed: merkle root mismatch");
+        let verdict = arc.classify_arc_http_error(
+            txid,
+            469,
+            "BEEF validation failed: merkle root mismatch",
+            true,
+        );
         assert!(!verdict.service_error, "a real 469 verdict is definitive");
         assert_eq!(verdict.status, "469");
         assert!(crate::storage::broadcast::is_definitive_rejection(&verdict));

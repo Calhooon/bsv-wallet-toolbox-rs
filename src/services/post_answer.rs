@@ -10,10 +10,15 @@
 use serde::{Deserialize, Serialize};
 
 use super::traits::Holding;
+use crate::txid_text::txid_of;
 
 /// The most bytes of a reason text that [`Said::text`] keeps, cut at a
 /// character's end.
 pub const SAID_TEXT_MAX_BYTES: usize = 512;
+
+/// The most rivals that are kept of those a broadcaster named, where they are
+/// kept for a person or put together of several tries.
+pub(crate) const RIVALS_MAX: usize = 4;
 
 /// What a broadcaster answered to THIS post of a transaction. An answer that
 /// no rule of its provider places is [`Self::NotKnown`], which proves
@@ -250,6 +255,25 @@ impl Said {
         )
     }
 
+    /// What a store does with a status that a broadcaster pushed. A refusal
+    /// with 476 is not final yet: the transaction stays for the next post.
+    pub(crate) fn pushed(&self) -> Pushed {
+        match self.word {
+            Some(
+                StatusWord::SeenOnNetwork
+                | StatusWord::SeenMultipleNodes
+                | StatusWord::InABlock
+                | StatusWord::Mined
+                | StatusWord::Immutable,
+            ) => Pushed::Take,
+            Some(StatusWord::DoubleSpend) => Pushed::Refusal { conflict: true },
+            Some(StatusWord::Rejected) if self.code != Some(476) => Pushed::Refusal {
+                conflict: self.code == Some(466) || !self.competing_txs.is_empty(),
+            },
+            _ => Pushed::Nothing,
+        }
+    }
+
     /// An explorer's word, with its node's text and code where it gave them.
     pub(crate) fn of_explorer(
         word: Option<StatusWord>,
@@ -290,6 +314,48 @@ fn bounded(text: &str) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+/// What a pushed status is for the store that hears it ([`Said::pushed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pushed {
+    /// The network holds the transaction, or a block does.
+    Take,
+    /// A broadcaster's refusal: a hint, which writes no status.
+    Refusal {
+        /// Another transaction spends a coin of it.
+        conflict: bool,
+    },
+    /// It applies nothing.
+    Nothing,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many names [`rivals`] has read on this thread.
+    static RIVALS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rivals of `txid` among those a service `named`, which may be anything:
+/// only a transaction's id is one, once and in one letter case, and the
+/// payment is none of its own. The list is as long as the service made it: it
+/// is read no further than the last one kept.
+pub(crate) fn rivals<'a>(txid: &str, named: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    #[cfg(test)]
+    let named = named
+        .into_iter()
+        .inspect(|_| RIVALS_READ.with(|read| read.set(read.get() + 1)));
+    for rival in named.into_iter().filter_map(|named| txid_of(named)) {
+        let rival = rival.to_string();
+        if !rival.eq_ignore_ascii_case(txid) && !kept.contains(&rival) {
+            kept.push(rival);
+            if kept.len() == RIVALS_MAX {
+                break;
+            }
+        }
+    }
+    kept
 }
 
 /// One transaction of a post, and what the broadcaster answered of it.
@@ -349,11 +415,18 @@ impl PostAnswers {
 pub(crate) struct Posted {
     pub answer: PostAnswer,
     pub said: Option<Said>,
+    /// What the answer said of another transaction than the one it was read
+    /// for, which it names.
+    pub of_another: Option<(String, Said)>,
 }
 
 impl Posted {
     pub(crate) fn new(answer: PostAnswer, said: Option<Said>) -> Self {
-        Self { answer, said }
+        Self {
+            answer,
+            said,
+            of_another: None,
+        }
     }
 
     /// A post that got no HTTP answer.
@@ -372,6 +445,18 @@ impl Posted {
             .as_ref()
             .map_or(PostAnswer::NotKnown, StatusWord::answers_a_post);
         Self::new(answer, Some(said))
+    }
+
+    /// The same, of `txid`, where the answer names the transaction `named`:
+    /// of another one it says nothing of `txid`, and of none it says nothing.
+    pub(crate) fn of_word_about(named: &str, txid: &str, said: Said) -> Self {
+        if named.eq_ignore_ascii_case(txid) {
+            return Self::of_word(said);
+        }
+        Self {
+            of_another: (!named.is_empty()).then(|| (named.to_string(), said)),
+            ..Self::default()
+        }
     }
 
     /// An explorer's answer to a post, by what its node does with the
@@ -405,7 +490,7 @@ impl Posted {
 
 impl From<PostAnswer> for Posted {
     fn from(answer: PostAnswer) -> Self {
-        Self { answer, said: None }
+        Self::new(answer, None)
     }
 }
 
@@ -413,6 +498,8 @@ impl From<PostAnswer> for Posted {
 /// the whole package). A later try closes nothing an earlier one left open.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
+    /// The transactions the post named.
+    named: Vec<String>,
     /// The transactions of the post that its whole package carries.
     whole: Vec<String>,
     txs: Vec<TxAnswer>,
@@ -421,8 +508,10 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    pub(crate) fn of_package(whole: Vec<String>) -> Self {
+    /// Of a post that named `named`, whose whole package carries `whole`.
+    pub(crate) fn of_package(named: &[String], whole: Vec<String>) -> Self {
         Self {
+            named: named.to_vec(),
             whole,
             ..Self::default()
         }
@@ -437,6 +526,19 @@ impl Tally {
                 posted.of_a_member()
             };
             self.hear(&txid, posted, unread);
+        }
+        self.hear_of_another(posted);
+    }
+
+    /// The word a try's answer gave of another transaction than the try's
+    /// own is that one's, where the post named it, as the entry under it is.
+    pub(crate) fn hear_of_another(&mut self, posted: &Posted) {
+        let Some((txid, said)) = &posted.of_another else {
+            return;
+        };
+        let named = self.named.iter().find(|t| t.eq_ignore_ascii_case(txid));
+        if let Some(txid) = named.cloned() {
+            self.hear(&txid, Posted::of_word(said.clone()), false);
         }
     }
 
@@ -476,10 +578,9 @@ impl Tally {
         }
         tx.answer = answer;
         if let Some(mut said) = posted.said {
-            for named in tx.said.take().map(|s| s.competing_txs).unwrap_or_default() {
-                if !said.competing_txs.contains(&named) {
-                    said.competing_txs.push(named);
-                }
+            let earlier = tx.said.take().map(|s| s.competing_txs).unwrap_or_default();
+            if !earlier.is_empty() {
+                said.competing_txs = rivals(txid, said.competing_txs.iter().chain(&earlier));
             }
             tx.said = Some(said);
         }
@@ -579,5 +680,58 @@ impl PostInstance {
             name: name.into(),
             kind,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A post of several tries keeps the rivals of all of them, the last
+    /// one's first, and of a broadcaster's lists it reads no more names than
+    /// it takes to have the four that are kept.
+    #[test]
+    fn the_rivals_of_several_tries_are_read_no_further_than_the_fourth() {
+        let ids: Vec<String> = (1..=100_000).map(|n| format!("{n:064x}")).collect();
+        let (own, many) = ids.split_first().unwrap();
+        let (one, two) = (&many[..1], &many[..2]);
+        for (first, then, kept, read) in [
+            (many, many, &many[..4], 4),
+            (many, one, &many[..4], 5),
+            (two, one, two, 3),
+            (many, &[][..], &many[..4], 4),
+        ] {
+            RIVALS_READ.set(0);
+            let mut tally = Tally::default();
+            for named in [first, then] {
+                let said = Said {
+                    code: Some(466),
+                    competing_txs: named.to_vec(),
+                    ..Said::default()
+                };
+                tally.hear(own, Posted::new(PostAnswer::Refused, Some(said)), false);
+            }
+            let answers = tally.finish([]);
+            let said = answers.of(own).unwrap().said.as_ref().unwrap();
+            assert_eq!(said.competing_txs, kept);
+            assert_eq!(RIVALS_READ.get(), read);
+        }
+        // One try's list is handed on as it was named, and not read.
+        RIVALS_READ.set(0);
+        let said = Said {
+            competing_txs: many.to_vec(),
+            ..Said::default()
+        };
+        let mut tally = Tally::default();
+        tally.hear(own, Posted::new(PostAnswer::Refused, Some(said)), false);
+        let answers = tally.finish([]);
+        let named = &answers
+            .of(own)
+            .unwrap()
+            .said
+            .as_ref()
+            .unwrap()
+            .competing_txs;
+        assert_eq!((named.len(), RIVALS_READ.get()), (many.len(), 0));
     }
 }
