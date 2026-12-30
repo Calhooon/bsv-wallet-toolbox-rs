@@ -108,6 +108,18 @@ fn proven_at_sql() -> String {
     )
 }
 
+/// Who spends each of `coins` by a proof that was checked, with a row of it or
+/// with none: `(txid, vout, the spender)`.
+pub(super) async fn proven_at(
+    conn: &mut SqliteConnection,
+    coins: &[Outpoint],
+) -> Result<Vec<(String, u32, String)>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(proven_at_sql()))
+        .bind(serde_json::to_string(coins)?)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
 /// The payments of `spends` (each with the coins it spends, its txid in lower
 /// case) and who has beaten each, once. Each coin is looked up once, however
 /// many of the payments spend it, and none is held against another: the cost
@@ -125,11 +137,8 @@ async fn rivals_on(
     if spent_by.is_empty() {
         return Ok(HashSet::new());
     }
-    let coins: Vec<&Outpoint> = spent_by.keys().copied().collect();
-    let proven: Vec<(String, u32, String)> = sqlx::query_as(sqlx::AssertSqlSafe(proven_at_sql()))
-        .bind(serde_json::to_string(&coins)?)
-        .fetch_all(&mut *conn)
-        .await?;
+    let coins: Vec<Outpoint> = spent_by.keys().map(|coin| (*coin).clone()).collect();
+    let proven = proven_at(conn, &coins).await?;
     let mut rivals = HashSet::new();
     for (source, vout, winner) in proven {
         for lost in spent_by.get(&(source, vout)).into_iter().flatten() {

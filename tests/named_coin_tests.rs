@@ -56,8 +56,9 @@ async fn naming_to_pay(
     satoshis: u64,
 ) -> Vec<String> {
     let mut said = Vec::new();
-    for (call, no_send, sign, delayed) in CALLS {
-        let mut args = payment_of(satoshis, no_send, sign);
+    for (more, (call, no_send, sign, delayed)) in (0..).zip(CALLS) {
+        // No two of them are one transaction.
+        let mut args = payment_of(satoshis + more, no_send, sign);
         args.input_beef = beef.map(|beef| beef.clone().to_binary().unwrap());
         let options = args.options.as_mut().unwrap();
         options.accept_delayed_broadcast = delayed;
@@ -332,5 +333,131 @@ async fn a_coin_whose_maker_is_proven_here_is_given_whatever_it_was_built_on() {
             all_say(&before, WAITS);
             all_given(&proven);
         }
+    }
+}
+
+/// The answer of a coin of a transaction whose own input, or that of one it is
+/// built on, a mined one spends.
+const MINED: &str = "which is mined";
+
+/// A transaction the store holds nothing of, by the coins it spends and what it
+/// is built on, brought by the call alone; then the coin of one built on it, so
+/// that two of the bundle are unknown here.
+async fn naming_a_newcomer(scene: &mut Scene, coins: &[u32]) -> [Vec<String>; 2] {
+    let new = scene.made(coins, &[]);
+    let on_it = scene.made(&[], &[new]);
+    let mut said = Vec::new();
+    for (at, holds) in [(new, 9_000), (on_it, 3_000)] {
+        println!(" a coin of {}", if at == new { "it" } else { "one on it" });
+        let (txid, beef) = (scene.txid(at), scene.bundle(at));
+        // More than the coin holds: the wallet's change pays the rest.
+        said.push(naming_to_pay(scene, &txid, 1, Some(&beef), holds + 1_000).await);
+        assert!(!scene.holds(at).await);
+    }
+    [said.remove(0), said.remove(0)]
+}
+
+/// A payment that spends `coins`, with a node's word, whose coin the wallet
+/// keeps in a basket: no action is paid for with it, so no bundle shows what it
+/// spends.
+async fn received_apart(scene: &mut Scene, coins: &[u32]) -> usize {
+    let at = scene.made(coins, &[]);
+    scene.arrives_as(at, Some("kept")).await;
+    scene.node_word(at, 0).await;
+    at
+}
+
+/// A transaction the call brings that spends a coin a mined one of the store
+/// spends is never mined: no action is built over it, and the answer names the
+/// coin and who spends it.
+#[tokio::test]
+async fn a_coin_of_one_that_a_mined_one_has_beaten_is_refused_by_name() {
+    for (deep, with_row) in [(true, true), (false, true), (true, false)] {
+        println!("the proof stored {deep}, a row of the mined one {with_row}");
+        let mut scene = Scene::new().await;
+        // What pays for the actions.
+        let funds = scene.received(&[9], &[]).await;
+        scene.node_word(funds, 0).await;
+        let mined = if with_row {
+            let mined = received_apart(&mut scene, &[1]).await;
+            if deep {
+                mined_at(&scene.store, &scene.txid(mined), HEIGHT + 70).await;
+            } else {
+                // The store checks one it keeps for later where that decides
+                // something: beside a payment received of the same coin.
+                received_apart(&mut scene, &[1]).await;
+                proof_kept_for_later(&scene, mined).await;
+            }
+            mined
+        } else {
+            let mined = scene.made(&[1], &[]);
+            proven_with_no_row(&scene, mined).await;
+            // As every door that stores a transaction's bytes writes.
+            sqlx::query("INSERT INTO tx_inputs VALUES (?, 1, ?, 0)")
+                .bind(scene.maker.id())
+                .bind(scene.txid(mined))
+                .execute(scene.store.writer())
+                .await
+                .unwrap();
+            mined
+        };
+        for said in naming_a_newcomer(&mut scene, &[1, 2]).await {
+            all_say(&said, MINED);
+            all_say(&said, &format!("{}.1", scene.maker.id()));
+            all_say(&said, &scene.txid(mined));
+        }
+    }
+}
+
+/// One the call brings that spends a coin which a payment on offer spends, a
+/// received one or an action of the wallet's own, signed or not, waits as a
+/// payment received beside it would.
+#[tokio::test]
+async fn a_coin_of_one_beside_a_payment_on_offer_is_refused_as_one_that_waits() {
+    for by in ["received", "own, not signed", "own, signed"] {
+        println!("the coin is spent by one {by}");
+        let mut scene = Scene::new().await;
+        let funds = scene.received(&[9], &[]).await;
+        scene.node_word(funds, 0).await;
+        if by == "received" {
+            received_apart(&mut scene, &[1]).await;
+        } else {
+            let own = scene.starts_own(1, 9_000).await.unwrap();
+            if by == "own, signed" {
+                let own = scene.signs_own(&own, false).await;
+                seen(&scene.store, &own).await;
+            }
+        }
+        for said in naming_a_newcomer(&mut scene, &[1, 2]).await {
+            all_say(&said, WAITS);
+        }
+    }
+}
+
+/// One the call brings that shares no coin with anything the store holds is
+/// given; so is one beside a payment that waits itself, which holds no coin
+/// from another, and beside one that ended.
+#[tokio::test]
+async fn a_coin_of_one_that_nothing_offered_stands_beside_is_given() {
+    let mut scene = Scene::new().await;
+    let funds = scene.received(&[9], &[]).await;
+    scene.node_word(funds, 0).await;
+    println!("it shares no coin");
+    for said in naming_a_newcomer(&mut scene, &[5]).await {
+        all_given(&said);
+    }
+    let offered = scene.received(&[1], &[]).await;
+    scene.node_word(offered, 0).await;
+    let waits = scene.received(&[1, 2], &[]).await;
+    scene.node_word(waits, 1).await;
+    println!("the payment beside it waits");
+    for said in naming_a_newcomer(&mut scene, &[2]).await {
+        all_given(&said);
+    }
+    let ended = scene.received(&[3], &[]).await;
+    scene.ends(ended).await;
+    println!("the payment beside it ended");
+    for said in naming_a_newcomer(&mut scene, &[3]).await {
+        all_given(&said);
     }
 }
