@@ -149,9 +149,13 @@ impl Scene {
         let lock = bsv_rs::script::LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap();
         let ours = output(WORTH + at as u64, lock);
         // Outputs a later payment can be built on.
-        let more = (0..3).map(|_| output(9_000, anyone_lock()));
-        let outputs = std::iter::once(ours).chain(more);
-        let outputs = outputs.take(if on.is_empty() { 4 } else { 1 }).collect();
+        let more = if on.is_empty() {
+            (3, 9_000)
+        } else {
+            (1, 3_000)
+        };
+        let more = (0..more.0).map(|_| output(more.1, anyone_lock()));
+        let outputs = std::iter::once(ours).chain(more).collect();
         let tx = Transaction::with_params(1, inputs, outputs, 0);
         self.paid.push(tx);
         self.on.push(on.to_vec());

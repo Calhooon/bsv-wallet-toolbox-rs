@@ -5,6 +5,7 @@
 use super::super::reorg_tests::{seed_user, storage};
 use super::super::spends::tests::assert_sought;
 use super::super::spends::{Line, Member};
+use super::super::which_wait::{which_wait, One};
 use super::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -21,164 +22,47 @@ async fn the_withheld_change_is_sought_and_not_scanned() {
     }
 }
 
-type PlainPlace = ((u8, i64), bool, bool, Option<i64>, i64);
-
-/// [`withheld_of_line`] as its words say it, pass after pass over all that is
-/// left: the square of a group, and the cube of a chain.
+/// Those of `line` that wait, by the words of the order alone (`which_wait`).
 fn as_the_words_say(
     line: &Line,
     coins: &[&Coin],
     stands_as: &HashMap<i64, Stood>,
     as_they: AsThey<'_>,
-) -> BTreeMap<i64, Option<i64>> {
+) -> BTreeSet<i64> {
     let checked = line.on_a_checked_proof(stands_as);
     let mined: HashSet<i64> = line.mined().union(&checked).copied().collect();
-    let stands = |id: &i64| line.stands(*id, &mined);
-    let stood = |id: &i64| stands_as.get(id).copied().unwrap_or_default();
-
-    let mut withheld = BTreeMap::new();
-    let ended = line.members.iter();
-    let ended = ended.filter(|(id, m)| m.status == "failed" && !stood(id).checked);
-    for (id, _) in ended {
-        withhold_plainly(line, *id, None, &checked, &mut withheld);
-    }
-    let mut spent: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    let mut holds: Vec<Option<i64>> = vec![None; coins.len()];
-    for (at, coin) in coins.iter().enumerate() {
-        for by in coin.by.iter().filter(|by| stands(by)) {
-            if mined.contains(by) {
-                holds[at].get_or_insert(*by);
-            } else {
-                spent.entry(*by).or_default().push(at);
-            }
-        }
-    }
-    // What each of them is built on, of those still to be judged.
-    let mut ground: HashMap<i64, Vec<i64>> = HashMap::new();
-    for id in spent.keys() {
-        for above in built_over(line, *id, &checked) {
-            if above != *id && spent.contains_key(&above) {
-                ground.entry(above).or_default().push(*id);
-            }
-        }
-    }
+    let all = line.members.iter().map(|(id, member)| {
+        let of_checked = checked.contains(id);
+        let numbered = coins.iter().enumerate();
+        let spends = numbered.filter(|(_, coin)| coin.by.contains(id));
+        let on = line.spends.iter().filter(|(_, _, by)| by == id);
+        let one = One {
+            ended: member.status == "failed" && !stands_as[id].checked,
+            proven: member.status == "completed" || of_checked,
+            mined: mined.contains(id),
+            spends: spends.map(|(at, _)| at).collect(),
+            on: on.map(|(maker, _, _)| *maker).collect(),
+        };
+        (*id, one)
+    });
     let built_on = line.own_makers(stands_as).into_iter();
     let built_on = line.with_what_it_is_built_on(built_on);
-    let place = |id: &i64| -> PlainPlace {
-        let Stood {
-            received,
-            word,
-            kept,
-            ..
-        } = stood(id);
-        let word = word.filter(|_| received);
-        let ahead = match (kept.filter(|_| built_on.contains(id)), as_they) {
-            (Some(kept), _) => (0, kept.saturating_neg()),
-            _ if !built_on.contains(id) => (3, 0),
-            (None, AsThey::CameToStand(new) | AsThey::WereBrought(new)) if !new.contains(id) => {
+    which_wait(&all.collect(), |id, coin: Option<&usize>| {
+        let stood = stands_as[&id];
+        let word = stood.word.filter(|_| stood.received);
+        let ahead = match (stood.kept.filter(|_| built_on.contains(&id)), as_they) {
+            (Some(kept), _) => (0, -kept),
+            _ if !built_on.contains(&id) => (3, 0),
+            (None, AsThey::CameToStand(new) | AsThey::WereBrought(new)) if !new.contains(&id) => {
                 (1, 0)
             }
             (None, AsThey::WereBrought(_)) => (2, 0),
             _ => (3, 0),
         };
-        (ahead, received, word.is_none(), word, *id)
-    };
-    let ahead = |other: &i64, id: &i64, at: usize| {
-        let (theirs, ours) = (place(other), place(id));
-        let own = !theirs.1 && !ours.1 && theirs.0 == ours.0;
-        match coins[at].named.filter(|_| own) {
-            Some(named) if named == *other => true,
-            Some(named) if named == *id => false,
-            _ => theirs < ours,
-        }
-    };
-    let mut left: Vec<i64> = spent.keys().copied().collect();
-    left.sort_by_key(place);
-    let mut open: HashSet<i64> = left.iter().copied().collect();
-    while !left.is_empty() {
-        let mut waiting = Vec::new();
-        let mut first_grounded = None;
-        let mut moved = false;
-        for id in left {
-            if withheld.contains_key(&id) {
-                open.remove(&id);
-                moved = true;
-                continue;
-            }
-            let ours = &spent[&id];
-            if let Some(holder) = ours.iter().find_map(|at| holds[*at]) {
-                withhold_plainly(line, id, Some(holder), &checked, &mut withheld);
-                open.remove(&id);
-                moved = true;
-                continue;
-            }
-            // One withheld since is open no more.
-            let is_open = |other: &i64| open.contains(other) && !withheld.contains_key(other);
-            let grounded = !ground.get(&id).into_iter().flatten().any(is_open);
-            let is_first = |at: &usize| {
-                let others = coins[*at].by.iter().filter(|by| **by != id && is_open(by));
-                !others.into_iter().any(|other| ahead(other, &id, *at))
-            };
-            if grounded && ours.iter().all(is_first) {
-                for at in ours {
-                    holds[*at] = Some(id);
-                }
-                open.remove(&id);
-                moved = true;
-                continue;
-            }
-            if grounded && first_grounded.is_none() {
-                first_grounded = Some(id);
-            }
-            waiting.push(id);
-        }
-        if let Some(id) = first_grounded.filter(|_| !moved) {
-            for at in &spent[&id] {
-                holds[*at] = Some(id);
-            }
-            open.remove(&id);
-            waiting.retain(|other| *other != id);
-        } else if !moved {
-            // None of them stands on ground: a ring of parents, which no
-            // bytes make.
-            for id in &waiting {
-                withhold_plainly(line, *id, None, &checked, &mut withheld);
-            }
-            break;
-        }
-        left = waiting;
-    }
-    withheld
-}
-
-/// `id` and what is built on it, no further than one `completed` or of
-/// `checked`.
-fn built_over(line: &Line, id: i64, checked: &HashSet<i64>) -> BTreeSet<i64> {
-    let mut over = BTreeSet::new();
-    let mut next = vec![id];
-    while let Some(id) = next.pop() {
-        if over.insert(id) {
-            let built = line.children(id).map(|(_, by)| by);
-            let open = |by: &i64| {
-                let word = line.members.get(by).map(|m| m.status.as_str());
-                word.is_some_and(|word| word != "completed") && !checked.contains(by)
-            };
-            next.extend(built.filter(open));
-        }
-    }
-    over
-}
-
-fn withhold_plainly(
-    line: &Line,
-    id: i64,
-    holder: Option<i64>,
-    checked: &HashSet<i64>,
-    withheld: &mut BTreeMap<i64, Option<i64>>,
-) {
-    for id in built_over(line, id, checked) {
-        withheld.entry(id).or_insert(holder);
-    }
+        let named = coin.is_some_and(|at| coins[*at].named == Some(id));
+        let not_named = !stood.received && !named;
+        (ahead, stood.received, not_named, word.is_none(), word, id)
+    })
 }
 
 /// A line of up to nine of any word, linked by the coins they share and by what
@@ -254,10 +138,8 @@ fn the_walk_withholds_what_its_words_say() {
         };
         let walked = withheld_of_line(&line, &coins, &stood, as_they);
         let said = as_the_words_say(&line, &coins, &stood, as_they);
-        let ids = |withheld: &BTreeMap<i64, Option<i64>>| -> Vec<i64> {
-            withheld.keys().copied().collect()
-        };
-        assert_eq!(ids(&walked), ids(&said), "{line:?} {stood:?}");
+        let ids: BTreeSet<i64> = walked.keys().copied().collect();
+        assert_eq!(ids, said, "{line:?} {stood:?}");
         withheld_in += walked.len();
         for (id, holder) in walked {
             let Some(holder) = holder else { continue };

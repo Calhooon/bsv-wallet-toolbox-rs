@@ -12,6 +12,7 @@
 use super::create_action_internal;
 use crate::storage::sqlx::contested_change::withheld_makers_on;
 use crate::storage::sqlx::recovery_records::record_inputs_on;
+use crate::storage::sqlx::which_wait::{which_wait, One};
 use crate::storage::sqlx::{StorageSqlx, StorageSqlxOptions};
 use crate::storage::WalletStorageWriter;
 use crate::Error;
@@ -24,7 +25,7 @@ use bsv_rs::wallet::CreateActionArgs;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
 /// The coins the payments can share, and one more that no payment spends.
@@ -733,9 +734,9 @@ fn mined(group: &[Paid]) -> BTreeSet<usize> {
 
 /// Of any linked payments, whatever is proven, whichever the store has no row
 /// of and whenever a node's word of each was heard: no two that are offered
-/// spend one coin, and one is held back only where one THAT IS OFFERED spends a
-/// coin it spends, a mined one or, of payments built on none, one that stood
-/// earlier; or where a payment it is built on is held back.
+/// spend one coin, and those held back are the ones the order says, however
+/// they are linked (`which_wait`): one is only where one THAT IS OFFERED spends
+/// a coin it spends, or where a payment it is built on is held back.
 #[tokio::test]
 async fn no_two_payments_that_are_offered_spend_one_coin() {
     let mut rng = StdRng::seed_from_u64(1_090);
@@ -790,10 +791,27 @@ async fn no_two_payments_that_are_offered_spend_one_coin() {
             let held = arrivals(group);
             let mined = mined(group);
             let is_withheld = |at: usize| withheld.contains_key(&rows[&made.txs[at].id()]);
-            let place = |at: usize| {
-                let row = rows[&made.txs[at].id()];
-                (!mined.contains(&at), words[at].is_none(), words[at], row)
-            };
+            let row = |at: usize| rows[&made.txs[at].id()];
+            let ones = held.iter().map(|at| {
+                let on = group[*at].on.iter().map(|(on, _)| *on);
+                let on = on.filter(|on| group[*on].stood.is_some());
+                let one = One {
+                    ended: false,
+                    proven: group[*at].proven,
+                    mined: mined.contains(at),
+                    spends: spends(group, *at).into_iter().collect(),
+                    on: on.map(row).collect(),
+                };
+                (row(*at), one)
+            });
+            let word: BTreeMap<i64, Option<u32>> =
+                held.iter().map(|at| (row(*at), words[*at])).collect();
+            let said = which_wait(&ones.collect(), |id, _: Option<&u32>| {
+                (word[&id].is_none(), word[&id], id)
+            });
+            let waits = held.iter().copied().filter(|at| is_withheld(*at));
+            let waits: BTreeSet<i64> = waits.map(row).collect();
+            assert_eq!(waits, said, "{group:?}, words {words:?}, rows {word:?}");
             let shares = |a: usize, b: usize| {
                 let theirs = spends(group, b);
                 a != b && spends(group, a).iter().any(|coin| theirs.contains(coin))
@@ -804,15 +822,11 @@ async fn no_two_payments_that_are_offered_spend_one_coin() {
                 pairs += rivals().count();
                 if is_withheld(at) {
                     withheld_in += 1;
-                    let ahead = |other: &usize| {
-                        let apart = group.iter().all(|one| one.on.is_empty());
-                        !is_withheld(*other) && (!apart || place(*other) < place(at))
-                    };
                     let below = group[at].on.iter().map(|(on, _)| *on);
                     let below = below.filter(|on| group[*on].stood.is_some());
                     let below = below.into_iter().any(is_withheld);
                     assert!(!mined.contains(&at), "{at} of {group:?}");
-                    let why = rivals().any(|other| ahead(&other)) || below;
+                    let why = rivals().any(|other| !is_withheld(other)) || below;
                     unfounded += usize::from(!why);
                     if !why && unfounded == 1 {
                         println!("held back for none: {at} of {group:?}, words {words:?}");

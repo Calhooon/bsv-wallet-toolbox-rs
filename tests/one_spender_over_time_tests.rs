@@ -737,6 +737,24 @@ async fn an_action_over_an_output_with_no_row_keeps_its_payments_place() {
     }
 }
 
+/// The same of two payments no node was heard to have: the action's payment
+/// keeps its place from the write that names its output, and the other's first
+/// word moves nothing.
+#[tokio::test]
+async fn an_action_over_an_output_with_no_row_keeps_the_place_of_a_payment_with_no_word() {
+    let mut scene = Scene::new().await;
+    for _ in 0..2 {
+        scene.received(&[1], &[]).await;
+    }
+    let withheld = Some(ReceivedWait::Withheld);
+    assert_eq!(scene.waits(1).await.0, withheld);
+    scene.starts_over(0, 1, 5_000).await.unwrap();
+    scene.node_word(1, 0).await;
+    println!("{:?} {:?}", scene.waits(0).await, scene.waits(1).await);
+    assert_eq!(scene.waits(1).await.0, withheld);
+    assert_ne!(scene.waits(0).await.0, withheld);
+}
+
 /// What is built on an output of a payment that was never the wallet's waits
 /// where that payment ended: a payment received on it, which a node holds, and
 /// an action that named the output while the payment stood. It is offered again

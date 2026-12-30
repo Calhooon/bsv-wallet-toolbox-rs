@@ -10,8 +10,13 @@
 //!   spends a coin it spends, or where what it is built on waits or has ended;
 //! - one that was offered while a standing action of the wallet was built on it
 //!   is offered still, unless it ended, that action did, or a mined one has its
-//!   coin (or that of what it is built on).
+//!   coin (or that of what it is built on); in another store the wallet was
+//!   synced into too;
+//! - those that wait are the ones the order says (`which_wait`), whatever they
+//!   are linked by, the time a node was first heard to have one being the first.
 //!
+//! An action names a coin of the wallet's, a stranger's, or an output of a
+//! payment that was never the wallet's, which the store has no row of.
 //! And no action the wallet picked every coin of is built over two spenders of
 //! one coin.
 
@@ -31,6 +36,8 @@ use rand::{Rng, SeedableRng};
 use serde_json::json;
 
 use super::contested_change::withheld_makers_on;
+use super::held_receipts::{first_node_word, kept_place};
+use super::which_wait::{which_wait, One};
 use super::{StorageSqlx, StorageSqlxOptions};
 use crate::storage::{
     AuthId, MonitorStorage, RequestSyncChunkArgs, StorageCreateActionResult,
@@ -82,6 +89,13 @@ struct Now {
     is: BTreeMap<i64, Is>,
     mined: BTreeSet<i64>,
     withheld: BTreeSet<i64>,
+    /// The txid of each, or its reference while it has none.
+    named: BTreeMap<i64, String>,
+    /// The place kept, and when a node's word stood first.
+    kept: BTreeMap<i64, i64>,
+    word: BTreeMap<i64, i64>,
+    /// Who holds a coin by its row.
+    holds: BTreeSet<(Coin, i64)>,
 }
 
 impl Now {
@@ -98,6 +112,23 @@ impl Now {
         let all = self.is.keys().copied();
         all.filter(|by| *by != id && self.stands(*by) && !self.is[by].spends.is_disjoint(ours))
             .collect()
+    }
+
+    /// Those of them that are not mined.
+    fn open_rivals(&self, id: i64) -> Vec<i64> {
+        let mut rivals = self.rivals(id);
+        rivals.retain(|by| !self.mined.contains(by));
+        rivals
+    }
+
+    /// Whether it stands, not mined, and what it is built on, or itself, spends
+    /// a coin another spends or ended.
+    fn shares(&self, id: i64) -> bool {
+        let ground = self.ground(id);
+        let mut ground = ground.iter();
+        self.stands(id)
+            && !self.mined.contains(&id)
+            && ground.any(|id| !self.stands(*id) || !self.rivals(*id).is_empty())
     }
 
     /// `id` and what it is built on.
@@ -121,6 +152,58 @@ impl Now {
         let below = own.flat_map(|(_, is)| &is.on);
         below.flat_map(|id| self.ground(*id)).collect()
     }
+
+    /// The same by the row numbers of `other`, a store this one went into.
+    fn numbered_as(&self, other: &Now) -> Now {
+        let of = |id: &i64| {
+            let found = other
+                .named
+                .iter()
+                .find(|(_, name)| **name == self.named[id]);
+            found.map(|(id, _)| *id)
+        };
+        let is = self.is.iter().filter_map(|(id, is)| {
+            let on = is.on.iter().filter_map(of).collect();
+            Some((of(id)?, Is { on, ..is.clone() }))
+        });
+        Now {
+            is: is.collect(),
+            mined: self.mined.iter().filter_map(of).collect(),
+            withheld: self.withheld.iter().filter_map(of).collect(),
+            ..Now::default()
+        }
+    }
+
+    /// Those that wait by the order's own words.
+    fn wait_by_the_order(&self) -> BTreeSet<i64> {
+        let all = self.is.iter().map(|(id, is)| {
+            let one = One {
+                ended: is.status == "failed",
+                proven: is.status == "completed",
+                mined: self.mined.contains(id),
+                spends: is.spends.clone(),
+                on: is.on.clone(),
+            };
+            (*id, one)
+        });
+        let built_on = self.built_on();
+        which_wait(&all.collect(), |id, coin: Option<&Coin>| {
+            let received = self.is[&id].received;
+            let kept = self.kept.get(&id).filter(|_| built_on.contains(&id));
+            let named = coin.is_some_and(|coin| self.holds.contains(&(coin.clone(), id)));
+            let word = self.word.get(&id).filter(|_| received);
+            let not_named = !received && !named;
+            (
+                kept.is_none(),
+                kept.map(|kept| -kept),
+                received,
+                not_named,
+                word.is_none(),
+                word,
+                id,
+            )
+        })
+    }
 }
 
 struct Life {
@@ -133,6 +216,9 @@ struct Life {
     /// The actions made and not signed: what the store answered.
     unsigned: Vec<StorageCreateActionResult>,
     minute: u32,
+    /// When a node was first heard to have a payment that shared a coin then,
+    /// and has since.
+    first_heard: BTreeMap<String, i64>,
     stores: u32,
     told: Vec<String>,
 }
@@ -172,6 +258,7 @@ impl Life {
             made: BTreeMap::new(),
             unsigned: Vec::new(),
             minute: 0,
+            first_heard: BTreeMap::new(),
             stores: 1,
             told: Vec::new(),
         }
@@ -184,8 +271,28 @@ impl Life {
 
     async fn now(&self) -> Now {
         let mut conn = self.store.pool().acquire().await.unwrap();
-        let rows: Vec<(i64, Option<String>, String, bool)> = sqlx::query_as(
-            "SELECT transaction_id, lower(txid), status, is_outgoing = 0 FROM transactions",
+        let rows = format!(
+            "SELECT transaction_id, lower(txid), status, is_outgoing = 0, reference, {}, {} \
+             FROM transactions t",
+            first_node_word("t.txid"),
+            kept_place("t.txid"),
+        );
+        type Row = (
+            i64,
+            Option<String>,
+            String,
+            bool,
+            String,
+            Option<i64>,
+            Option<i64>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(rows))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        let holds: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT lower(m.txid), o.vout, o.spent_by FROM outputs o \
+             JOIN transactions m USING (transaction_id) WHERE o.spent_by IS NOT NULL",
         )
         .fetch_all(&mut *conn)
         .await
@@ -207,8 +314,16 @@ impl Life {
             .iter()
             .filter_map(|(id, txid, ..)| txid.as_ref().map(|txid| (txid, *id)))
             .collect();
-        let mut now = Now::default();
-        for (id, _, status, received) in &rows {
+        let holds = holds.into_iter().map(|(txid, vout, by)| ((txid, vout), by));
+        let mut now = Now {
+            holds: holds.collect(),
+            ..Now::default()
+        };
+        for (id, txid, status, received, reference, word, kept) in &rows {
+            now.named
+                .insert(*id, txid.clone().unwrap_or(reference.clone()));
+            now.word.extend(word.map(|word| (*id, word)));
+            now.kept.extend(kept.map(|kept| (*id, kept)));
             let coins = spends.iter().filter(|(by, ..)| by == id);
             let coins: BTreeSet<Coin> =
                 coins.map(|(_, txid, vout)| (txid.clone(), *vout)).collect();
@@ -298,8 +413,14 @@ impl Life {
     }
 
     /// A node is heard to have `txid`, a minute after what was heard before.
-    async fn heard(&mut self, txid: &str) -> String {
+    async fn heard(&mut self, now: &Now, id: i64, txid: &str) -> String {
         self.minute += 1;
+        let rivals = now.rivals(id);
+        let beaten = rivals.iter().any(|by| now.mined.contains(by));
+        if !(rivals.is_empty() || beaten || now.word.contains_key(&id)) {
+            let at = 1_767_225_600 + 60 * i64::from(self.minute);
+            self.first_heard.insert(txid.into(), at);
+        }
         MonitorStorage::mark_transaction_seen_on_network_by(&self.store, txid, "a node")
             .await
             .unwrap();
@@ -313,11 +434,12 @@ impl Life {
     }
 
     /// An action that pays out of what is offered, of the coin a payment has
-    /// that it `names`, or of a stranger's coin.
+    /// that it `names`, by the output's number, or of a stranger's coin. The
+    /// output 0 of a payment is the wallet's, and the others are not.
     async fn starts(
         &mut self,
         rng: &mut StdRng,
-        names: Option<String>,
+        names: Option<(String, u32)>,
         outside: Option<u32>,
     ) -> String {
         let input = |txid: &str, vout: u32| {
@@ -330,8 +452,8 @@ impl Life {
             "outputs": [{ "lockingScript": "51", "satoshis": satoshis,
                 "outputDescription": "the recipient" }],
         });
-        if let Some(txid) = &names {
-            args["inputs"] = input(txid, 0);
+        if let Some((txid, vout)) = &names {
+            args["inputs"] = input(txid, *vout);
         }
         if let Some(coin) = outside {
             args["inputs"] = input(&self.maker.id(), coin);
@@ -339,6 +461,11 @@ impl Life {
         let mut args: CreateActionArgs = serde_json::from_value(args).unwrap();
         if outside.is_some() {
             args.input_beef = Some(self.proof.clone().to_binary().unwrap());
+        }
+        if let Some((txid, _)) = names.as_ref().filter(|(_, vout)| *vout > 0) {
+            let mut beef = self.proof.clone();
+            self.put(txid, &mut beef);
+            args.input_beef = Some(beef.to_binary().unwrap());
         }
         let made = self.store.create_action(&self.auth, args).await;
         let what = format!("starts, names {names:?} outside {outside:?}");
@@ -407,6 +534,23 @@ impl Life {
         format!("{} signed: {:?}", &txid[..6], done.map(|_| ()))
     }
 
+    /// The first time a node was heard to have a payment is the one the store
+    /// reads, for as long as the payment shares a coin.
+    fn first_heard_stands(&mut self, now: &Now) {
+        let id = |txid: &String| now.named.iter().find(|(_, name)| *name == txid);
+        self.first_heard.retain(|txid, _| {
+            id(txid).is_some_and(|(id, _)| {
+                now.is[id].status != "failed"
+                    && !now.mined.contains(id)
+                    && !now.open_rivals(*id).is_empty()
+            })
+        });
+        for (txid, at) in &self.first_heard {
+            let word = id(txid).and_then(|(id, _)| now.word.get(id));
+            assert_eq!(word, Some(at), "{txid} {now:#?} {:#?}", self.told);
+        }
+    }
+
     /// `txid` ends, where no broadcaster may hold it or what is built on it.
     async fn ends(&mut self, now: &Now, id: i64, txid: &str) -> String {
         if !now.is[&id].received {
@@ -423,6 +567,8 @@ impl Life {
         ] {
             self.run(sql, txid).await;
         }
+        // Its word was written over with no word of the store's own.
+        self.first_heard.remove(txid);
         let done = WalletStorageWriter::mark_internalized_tx_failed(&self.store, txid).await;
         format!("{} ends: {done:?}", &txid[..6])
     }
@@ -516,8 +662,19 @@ fn holds(before: &Now, now: &Now, told: &[String]) -> (usize, usize) {
             );
         }
     }
+    let ended = now.is.iter().filter(|(_, is)| is.status == "failed");
+    let ended = ended.map(|(id, _)| *id);
+    let waits: BTreeSet<i64> = now.withheld.iter().copied().chain(ended).collect();
+    let said = now.wait_by_the_order();
+    let said: BTreeSet<i64> = said.into_iter().filter(|id| now.shares(*id)).collect();
+    let waits: BTreeSet<i64> = waits.into_iter().filter(|id| now.shares(*id)).collect();
+    assert_eq!(waits, said, "not by the order: {now:#?} {told:#?}");
     let spent = before.built_on();
-    for id in spent.into_iter().filter(|id| before.offered(*id)) {
+    let held = now.is.keys().filter(|id| before.is.contains_key(id));
+    for id in held
+        .copied()
+        .filter(|id| spent.contains(id) && before.offered(*id))
+    {
         let ended = now.is[&id].status == "failed";
         if ended || !now.built_on().contains(&id) {
             continue;
@@ -557,7 +714,7 @@ async fn lives(seed: u64, lives: u32) {
             let (what, told) = match (rng.gen_range(0..100), any.zip(txid)) {
                 (0..=21, _) | (_, None) => ("arrives", life.arrives(&mut rng, &before).await),
                 (22..=39, Some((id, txid))) if before.is[&id].status != "failed" => {
-                    ("heard", life.heard(&txid).await)
+                    ("heard", life.heard(&before, id, &txid).await)
                 }
                 (40..=45, Some((_, txid))) => {
                     let word = ["unknown", "rejected"][rng.gen_range(0..2)];
@@ -566,11 +723,15 @@ async fn lives(seed: u64, lives: u32) {
                     ("word written over", format!("{} reads {word}", &txid[..6]))
                 }
                 (46..=59, _) => ("spends", life.starts(&mut rng, None, None).await),
-                (60..=63, Some((_, txid))) => (
+                (60..=62, Some((_, txid))) => (
                     "names a coin",
-                    life.starts(&mut rng, Some(txid), None).await,
+                    life.starts(&mut rng, Some((txid, 0)), None).await,
                 ),
-                (64..=71, _) => {
+                (63..=66, Some((id, txid))) if before.is[&id].received => (
+                    "names an output with no row",
+                    life.starts(&mut rng, Some((txid, 1)), None).await,
+                ),
+                (67..=71, _) => {
                     let coin = rng.gen_range(0..COINS);
                     ("own started", life.starts(&mut rng, None, Some(coin)).await)
                 }
@@ -600,9 +761,17 @@ async fn lives(seed: u64, lives: u32) {
             *count.entry(what).or_default() += usize::from(did);
             life.told.push(told);
             let now = life.now().await;
-            // Another store numbers its rows anew.
-            let ahead = if what == "synced" { &now } else { &before };
-            let (shared, still) = holds(ahead, &now, &life.told);
+            // Another store numbers its rows anew, and no word of a node goes
+            // into it.
+            let ahead = match what {
+                "synced" => before.numbered_as(&now),
+                _ => before,
+            };
+            if what == "synced" {
+                life.first_heard.clear();
+            }
+            life.first_heard_stands(&now);
+            let (shared, still) = holds(&ahead, &now, &life.told);
             pairs += shared;
             kept += still;
             before = now;
