@@ -1,5 +1,5 @@
 use super::beef_storage::parse_input_txids;
-use super::gathered::{carried_by, flag_leaves, look_at, Gathered, FEW};
+use super::gathered::{carried_by, few, flag_leaves, look_at, Gathered};
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
@@ -125,7 +125,7 @@ pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
     let paths = beef.bumps().len();
     let looks = unlinked.len().saturating_mul(paths);
     // A few looks cost less than the maps below.
-    if looks <= FEW {
+    if looks <= few() {
         look_at(looks);
         let mut linked = false;
         for txid in unlinked {

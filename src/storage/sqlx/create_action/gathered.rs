@@ -395,11 +395,11 @@ fn merged(paths: Vec<MerklePath>, entries: &[Entry]) -> Result<Beef> {
 pub(super) const FEW: usize = 64;
 
 #[cfg(not(test))]
-fn few() -> usize {
+pub(super) fn few() -> usize {
     FEW
 }
 #[cfg(test)]
-fn few() -> usize {
+pub(super) fn few() -> usize {
     one_at_a_time::FEW.get()
 }
 

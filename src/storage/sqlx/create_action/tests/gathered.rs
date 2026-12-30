@@ -7,7 +7,7 @@ use super::bundle_bytes::whole;
 use super::bundle_shapes::*;
 use crate::proof_leaf::{tx_of_len, unlink_unprovable};
 use crate::storage::sqlx::create_action::gathered::one_at_a_time::{with_few, MERGED_PATHS};
-use crate::storage::sqlx::create_action::gathered::Gathered;
+use crate::storage::sqlx::create_action::gathered::{Gathered, FEW};
 use bsv_rs::primitives::sha256d;
 use bsv_rs::transaction::{MerkleHash, MerklePath, MerklePathLeaf};
 use bsv_rs::Txid;
@@ -353,6 +353,21 @@ fn link_one_at_a_time(beef: &mut Beef) {
     }
 }
 
+/// Links `beef` by a search for each transaction, and by the link's two ways:
+/// the search it makes of a few, and the map it makes of more. All three
+/// bundles are one.
+fn link_both_ways(beef: &Beef, what: &str) -> Beef {
+    let mut by_search = beef.clone();
+    link_one_at_a_time(&mut by_search);
+    let expected = whole(&by_search);
+    for few in [0, FEW] {
+        let mut linked = beef.clone();
+        with_few(few, || link_txids_carried_by_bumps(&mut linked));
+        assert_eq!(whole(&linked), expected, "{what}, at most {few} by search");
+    }
+    by_search
+}
+
 #[test]
 fn the_link_is_that_of_one_search_for_each_transaction() {
     let world = world();
@@ -366,11 +381,53 @@ fn the_link_is_that_of_one_search_for_each_transaction() {
                 let _ = beef.set_bump_index(*txid, None);
             }
         }
-        let mut by_search = beef.clone();
-        link_one_at_a_time(&mut by_search);
-        link_txids_carried_by_bumps(&mut beef);
-        assert_eq!(whole(&beef), whole(&by_search), "seed {seed}");
-        linked += beef.txs().iter().filter(|tx| tx.has_proof()).count();
+        let proven = |beef: &Beef| beef.txs().iter().filter(|tx| tx.has_proof()).count();
+        let by_search = link_both_ways(&beef, &format!("seed {seed}"));
+        linked += proven(&by_search) - proven(&beef).min(proven(&by_search));
     }
+    println!("{linked} transactions linked");
     assert!(linked > 20_000, "{linked}");
+}
+
+/// Past the few, with nothing set for the test: a bundle of many proofs, two
+/// in three of its transactions without their path, half of the leaves plain
+/// hashes, and some transactions in two paths, the last of which is theirs.
+#[test]
+fn the_link_of_many_transactions_is_that_of_one_search_for_each() {
+    for (shape, n) in [
+        (Shape::OwnHeights, 30),
+        (Shape::OwnHeights, 200),
+        (Shape::OneApart, 200),
+        (Shape::OneFolded, 200),
+        (Shape::TwoBlocks, 200),
+    ] {
+        let (mut paths, mut entries, _) = fan_in(n, shape, vec![stray()]);
+        for i in (0..n).step_by(5) {
+            paths.push(lone(sha256d(&parent(i)), BASE + 5_000 + i as u32));
+        }
+        // Children first, so that a link has them to sort.
+        entries.reverse();
+        let mut beef = held(paths, entries);
+        let mut unlinked = 0;
+        for i in (0..n).filter(|i| i % 3 != 0) {
+            let txid = Txid::from_wire_bytes(sha256d(&parent(i)));
+            beef.set_bump_index(txid, None).unwrap();
+            unlinked += 1;
+            for at in (0..beef.bumps().len()).filter(|_| i % 2 == 0) {
+                let plain = |path: &mut MerklePath| {
+                    for leaf in &mut path.path[0] {
+                        if leaf.hash() == Some(MerkleHash::from_wire_bytes(*txid.as_wire_bytes())) {
+                            *leaf = MerklePathLeaf::new(leaf.offset, leaf.hash().unwrap());
+                        }
+                    }
+                };
+                beef.edit_bump(at, plain).unwrap();
+            }
+        }
+        let looks = unlinked * beef.bumps().len();
+        assert!(looks > FEW, "{shape:?} {n}: {looks} looks are a few");
+        let linked = link_both_ways(&beef, &format!("{shape:?} {n}"));
+        let without = linked.txs().iter().filter(|tx| !tx.has_proof()).count();
+        assert_eq!(without, 2, "{shape:?} {n}: all but the root and the stray");
+    }
 }
