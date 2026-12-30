@@ -499,16 +499,20 @@ async fn judged_on(
 }
 
 impl Judged {
-    /// A coin `id` spends that a mined one spends, and the txid of that one.
-    fn spent_by_a_mined(&self, id: i64) -> Option<(&Outpoint, &str)> {
+    /// The mined ones, and what they are built on.
+    fn mined(&self) -> HashSet<i64> {
         // Of a `completed` one the change is offered, its proof checked or not.
         let mined = self.line.on_a_checked_proof(&self.stood).into_iter();
-        let mined = self
-            .line
-            .with_what_it_is_built_on(mined.chain(self.line.mined()));
+        self.line
+            .with_what_it_is_built_on(mined.chain(self.line.mined()))
+    }
+
+    /// A coin `id` spends that another of `those` spends, and the txid of that
+    /// one.
+    fn spent_by_one_of(&self, id: i64, those: &HashSet<i64>) -> Option<(&Outpoint, &str)> {
         let ours = self.coins.values().filter(|coin| coin.by.contains(&id));
         ours.into_iter().find_map(|coin| {
-            let by = coin.by.iter().find(|by| **by != id && mined.contains(by))?;
+            let by = coin.by.iter().find(|by| **by != id && those.contains(by))?;
             let txid = self.line.members.get(by)?.txid.as_deref()?;
             Some((coin.outpoint.as_ref()?, txid))
         })
@@ -1384,7 +1388,8 @@ pub(crate) async fn record_shared_on(
 /// place beside it. One of them that a mined transaction of the wallet spends
 /// is gone, and refuses the action by name: it could never be mined, and may
 /// be paid for with what that one made, whose bundle ends at a proof and does
-/// not show it.
+/// not show it. So does one that a transaction it is built on itself spends: the
+/// bundle kept of that one may end at a proof taken back since.
 pub(crate) async fn record_started_on(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -1395,13 +1400,16 @@ pub(crate) async fn record_started_on(
     let spending = coins.into_iter().map(|coin| (id, coin)).collect();
     if record_outside_on(conn, user_id, spending, now).await? {
         let judged = settle_places_on(conn, user_id, AsThey::CameToStand(&[id])).await?;
-        let gone = judged
-            .as_ref()
-            .and_then(|judged| judged.spent_by_a_mined(id));
-        if let Some(((txid, vout), by)) = gone {
-            return Err(Error::ValidationError(format!(
-                "the input {txid}.{vout} is spent by {by}, which is mined"
-            )));
+        let Some(judged) = judged else {
+            return Ok(());
+        };
+        let below = judged.line.with_what_it_is_built_on([id].into_iter());
+        for (those, which) in [(judged.mined(), "is mined"), (below, "it is built on")] {
+            if let Some(((txid, vout), by)) = judged.spent_by_one_of(id, &those) {
+                return Err(Error::ValidationError(format!(
+                    "the input {txid}.{vout} is spent by {by}, which {which}"
+                )));
+            }
         }
     }
     Ok(())

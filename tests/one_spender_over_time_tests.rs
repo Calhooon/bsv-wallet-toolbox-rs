@@ -788,6 +788,27 @@ async fn what_is_built_on_an_output_with_no_row_waits_where_its_payment_ended() 
     }
 }
 
+/// An own action started on a coin that what pays for it is built on a spender
+/// of is refused, by name, though the bundle does not show it: the payment
+/// between them was mined when it was spent, and its proof was taken back since.
+#[tokio::test]
+async fn an_action_is_not_started_on_a_coin_what_pays_for_it_spends_below_a_proof_taken_back() {
+    let mut scene = Scene::new().await;
+    let first = scene.received(&[1], &[]).await;
+    let second = scene.received(&[], &[first]).await;
+    let txid = scene.txid(second);
+    mined_at(&scene.store, &txid, HEIGHT + 70).await;
+    // Paid with what the second one paid, so built on the first one too.
+    let over = scene.spends_what_is_offered(3_000).await;
+    let demoted = MonitorStorage::demote_stale_proof(&scene.store, &txid).await;
+    assert!(demoted.unwrap());
+    let made = scene.starts_own(1, 101_000).await;
+    println!("over {over}: {made:?}");
+    let why = made.unwrap_err();
+    let by = format!("is spent by {}, which it is built on", scene.txid(first));
+    assert!(why.contains(&by), "{why}");
+}
+
 /// A mined child shows its parent through an output that was never the
 /// wallet's: one that ended, and one that waits. What else spends the parent's
 /// coin waits from the write in which the child completes.
