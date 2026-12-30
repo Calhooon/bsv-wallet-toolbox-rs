@@ -32,7 +32,8 @@ use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::*;
 use bsv_wallet_toolbox_rs::storage::MonitorStorage;
 use bsv_wallet_toolbox_rs::{
-    Result, StorageSqlx, Wallet, WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
+    HeardKind, Result, SentMay, ServiceSaid, StorageSqlx, Wallet, WalletStorageManager,
+    WalletStorageProvider, WalletStorageReader, WalletStorageWriter,
 };
 use real_ladder::*;
 use serde_json::{json, Value};
@@ -663,6 +664,65 @@ async fn a_service_that_does_not_have_it_any_more_says_so_beside_its_take() {
     let arcade = heard(&p.store, &p.txid).await["Arcade"].clone();
     assert_eq!(arcade["last"]["kind"], "taken");
     assert_eq!(stamp(&p).await, at);
+}
+
+/// What `sent_standing` reads of Arcade is what stands on record of it, field
+/// by field, and no other service is read: the count of quiet writes and that
+/// more came are left. The abort answers as the read says.
+async fn read_as_kept(p: &Payment, row: &str) -> ServiceSaid {
+    let kept = heard(&p.store, &p.txid).await["Arcade"].clone();
+    let read = p.store.sent_standing(&p.auth, &p.txid).await.unwrap();
+    let read = read.unwrap();
+    let [said] = &read.services[..] else {
+        panic!("{row}: {read:#?}")
+    };
+    let told = serde_json::to_value(said).unwrap();
+    assert_eq!(told["service"], "Arcade", "{row}");
+    assert!(!said.out && kept.get("out").is_none(), "{row}: {kept}");
+    for field in ["postedAt", "last", "firstRefusal", "lastTake"] {
+        // One that is not on record is told as none.
+        let kept = kept.get(field).unwrap_or(&Value::Null);
+        assert_eq!(&told[field], kept, "{row}: {field}");
+    }
+    assert_eq!(read.may, SentMay::Wait, "{row}");
+    assert_eq!(p.abort().await, HELD, "{row}");
+    said.clone()
+}
+
+/// The read of a payment tells the words heard outside a post as they are
+/// kept: pushed ones, those that apply nothing up to the last that is kept and
+/// past it, and "I do not have it".
+#[tokio::test]
+async fn the_read_tells_a_word_heard_outside_a_post_as_it_is_kept() {
+    let p = received().await;
+    read_as_kept(&p, "taken").await;
+    pushed(&p, &p.txid, "REJECTED", Some(465), Some("fee too low")).await;
+    let said = read_as_kept(&p, "refused").await;
+    assert_eq!(said.last, said.first_refusal);
+    assert_eq!(said.last.unwrap().kind, HeardKind::FeeOrPolicy);
+    assert_eq!(said.last_take.unwrap().kind, HeardKind::Taken);
+
+    let p = received().await;
+    arcade_answers(&p, "GET", LoopbackAnswer::status(404, "{}"));
+    asked(&p).await;
+    let said = read_as_kept(&p, "not here").await;
+    assert_eq!(said.last.unwrap().kind, HeardKind::NotHere);
+    assert_eq!(said.last_take.unwrap().kind, HeardKind::Taken);
+
+    let p = received().await;
+    let words = ["UNKNOWN", "SEEN_IN_ORPHAN_MEMPOOL"].into_iter().cycle();
+    let mut fields = Vec::new();
+    for word in words.take(10) {
+        pushed(&p, &p.txid, word, None, None).await;
+        let kept = heard(&p.store, &p.txid).await["Arcade"].clone();
+        fields.push((kept["quiet"].as_u64(), kept["moreCame"] == true));
+        let said = read_as_kept(&p, word).await;
+        let kind = said.last.unwrap().kind;
+        assert!([HeardKind::Unclear, HeardKind::MissingInputs].contains(&kind));
+    }
+    let counted = (1..8).map(|made| (Some(made), false));
+    let as_kept: Vec<_> = counted.chain([(None, true); 3]).collect();
+    assert_eq!(fields, as_kept);
 }
 
 /// What the comparison of the abort's suite stands on

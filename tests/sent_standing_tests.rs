@@ -1217,6 +1217,89 @@ async fn a_service_kept_under_two_names_is_one() {
     assert_eq!(said.last.as_ref().unwrap().kind, HeardKind::FeeOrPolicy);
 }
 
+/// A store an untagged build wrote: the post record keeps a service's fault
+/// under one of its names and its refusal under another. The read says that
+/// the service may hold it, once; a post cut off ahead of its report leaves
+/// one word of the service, and so says the read; the next lone post that is
+/// refused opens the abort.
+#[tokio::test]
+async fn a_service_the_post_record_keeps_under_two_names() {
+    let p = queued().await;
+    let word = |keeps_nothing| json!({"answer": "465", "keepsNothing": keeps_nothing});
+    let words = json!({
+        "ArcadeV2": word(true), "Bitails": word(true),
+        "WhatsOnChain": word(false), "WoC": word(true),
+    });
+    let history = json!({
+        "notes": [{"what": "submissionStarted"}],
+        "posts": {"dirty": false, "words": words},
+    });
+    let done = sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+        .bind(history.to_string())
+        .bind(&p.txid)
+        .execute(p.store.writer())
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let names = || async {
+        let answers = p.read().await.answers;
+        let names = answers.into_iter().map(|answer| answer.broadcaster);
+        names.collect::<Vec<_>>()
+    };
+    let s = Of::a(&p);
+    assert_eq!(
+        names().await,
+        ["ArcadeV2", "Bitails", "WhatsOnChain", "WoC"]
+    );
+    let held = held_by(&["WhatsOnChain"]);
+    let row = "a fault under one name, a refusal under another";
+    s.reads(row, &p.txid, "unclear", SentMay::Wait, held).await;
+
+    let bundle = stored_bundle(&p.store, &p.txid).await;
+    let out = p.store.host_post(&bundle, std::slice::from_ref(&p.txid));
+    drop(out.await.unwrap());
+    assert_eq!(names().await, ["ArcadeV2", "Bitails", "WoC"]);
+    let row = "one word a service, a post cut off";
+    s.reads(row, &p.txid, "unclear", SentMay::Wait, held_by(&THREE))
+        .await;
+
+    p.posted(ALL, &|_| Says::Refuses).await;
+    let row = "then a lone post refused by all";
+    let read = s.reads(row, &p.txid, "trying", SentMay::Abort, None).await;
+    let shown: Vec<_> = read.services.iter().map(|said| &*said.service).collect();
+    assert_eq!(shown, THREE);
+}
+
+/// TAAL's test network is a service of its own to the abort, and is shown by
+/// the one name TAAL: one entry to a person, which holds the payment for as
+/// long as either of the two may.
+#[tokio::test]
+async fn two_services_shown_by_one_name_are_one_entry() {
+    let (store, w, _) = funded(1).await;
+    let txid = pay(&w, 1000).await;
+    set_words(&store, &txid, "sending", "unsent").await;
+    let s = of(&store, w.identity_key()).await;
+    let refused = |name| says(name, &txid, "465", Holding::DoesNotHold);
+    let silent = says("arcTaalTest", &txid, "503", Holding::NotKnown);
+    for (row, words, open) in [
+        ("one refuses", vec![refused("arcTaal"), silent], false),
+        ("it refuses again", vec![refused("arcTaal")], false),
+        ("the other refuses", vec![refused("arcTaalTest")], true),
+    ] {
+        post(&store, words).await;
+        let (may, because) = match open {
+            true => (SentMay::Abort, None),
+            false => (SentMay::Wait, held_by(&["TAAL"])),
+        };
+        let read = s.reads(row, &txid, "trying", may, because).await;
+        let [said] = &read.services[..] else {
+            panic!("{row}: {read:#?}")
+        };
+        assert_eq!(said.service, "TAAL", "{row}");
+        assert!(said.first_refusal.is_some(), "{row}: {said:?}");
+    }
+}
+
 /// A payment received, an id nobody holds, a store that has no such call.
 #[tokio::test]
 async fn a_payment_the_wallet_did_not_make() {
