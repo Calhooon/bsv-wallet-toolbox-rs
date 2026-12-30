@@ -819,62 +819,6 @@ impl GetMerklePathResult {
     }
 }
 
-#[cfg(test)]
-mod merkle_path_verdict_tests {
-    use super::*;
-
-    fn result(notes: Vec<HashMap<String, serde_json::Value>>) -> GetMerklePathResult {
-        GetMerklePathResult {
-            name: Some("Services".into()),
-            merkle_path: None,
-            header: None,
-            error: None,
-            notes,
-        }
-    }
-
-    #[test]
-    fn a_clean_negative_is_a_witness_and_a_provider_error_is_a_fault() {
-        let r = result(vec![
-            merkle_path_note("WoC", "getMerklePathNotFound", None),
-            merkle_path_note("Bitails", "getMerklePathBadStatus", Some("HTTP 429")),
-            merkle_path_note("Arcade", "getMerklePathNotMined", None),
-            merkle_path_note("TAAL", "getMerklePathNoPath", None),
-        ]);
-        assert_eq!(
-            r.not_mined_witnesses(),
-            vec!["WoC".to_string(), "Arcade".to_string()]
-        );
-        assert_eq!(r.faults(), vec!["Bitails: HTTP 429".to_string()]);
-        assert!(r.refuted_witnesses().is_empty());
-        assert_eq!(r.provider_verdicts().len(), 4);
-    }
-
-    #[test]
-    fn a_served_path_the_tracker_refuted_is_a_refutation_not_a_proof() {
-        let r = result(vec![
-            merkle_path_note("WoC", "getMerklePathSuccess", None),
-            merkle_path_note("WoC", "getMerklePathInvalidRoot", None),
-            merkle_path_note("Bitails", "getMerklePathSuccess", None),
-            merkle_path_note("Bitails", "getMerklePathTrackerError", Some("timeout")),
-        ]);
-        assert_eq!(r.refuted_witnesses(), vec!["WoC".to_string()]);
-        assert_eq!(r.faults(), vec!["Bitails: timeout".to_string()]);
-        assert!(r.not_mined_witnesses().is_empty());
-    }
-
-    #[test]
-    fn one_provider_never_counts_twice_and_unknown_notes_are_ignored() {
-        let r = result(vec![
-            merkle_path_note("WoC", "getMerklePathNotFound", None),
-            merkle_path_note("WoC", "getMerklePathNoData", None),
-            merkle_path_note("WoC", "somethingElse", None),
-        ]);
-        assert_eq!(r.not_mined_witnesses(), vec!["WoC".to_string()]);
-        assert_eq!(r.provider_verdicts().len(), 1);
-    }
-}
-
 // =============================================================================
 // Post BEEF Result
 // =============================================================================
@@ -1538,5 +1482,61 @@ pub fn convert_script_hash(
             let reversed: Vec<u8> = hash.into_iter().rev().collect();
             Ok(hex::encode(reversed))
         }
+    }
+}
+
+#[cfg(test)]
+mod merkle_path_verdict_tests {
+    use super::*;
+
+    fn result(notes: Vec<HashMap<String, serde_json::Value>>) -> GetMerklePathResult {
+        GetMerklePathResult {
+            name: Some("Services".into()),
+            merkle_path: None,
+            header: None,
+            error: None,
+            notes,
+        }
+    }
+
+    #[test]
+    fn a_clean_negative_is_a_witness_and_a_provider_error_is_a_fault() {
+        let r = result(vec![
+            merkle_path_note("WoC", "getMerklePathNotFound", None),
+            merkle_path_note("Bitails", "getMerklePathBadStatus", Some("HTTP 429")),
+            merkle_path_note("Arcade", "getMerklePathNotMined", None),
+            merkle_path_note("TAAL", "getMerklePathNoPath", None),
+        ]);
+        assert_eq!(
+            r.not_mined_witnesses(),
+            vec!["WoC".to_string(), "Arcade".to_string()]
+        );
+        assert_eq!(r.faults(), vec!["Bitails: HTTP 429".to_string()]);
+        assert!(r.refuted_witnesses().is_empty());
+        assert_eq!(r.provider_verdicts().len(), 4);
+    }
+
+    #[test]
+    fn a_served_path_the_tracker_refuted_is_a_refutation_not_a_proof() {
+        let r = result(vec![
+            merkle_path_note("WoC", "getMerklePathSuccess", None),
+            merkle_path_note("WoC", "getMerklePathInvalidRoot", None),
+            merkle_path_note("Bitails", "getMerklePathSuccess", None),
+            merkle_path_note("Bitails", "getMerklePathTrackerError", Some("timeout")),
+        ]);
+        assert_eq!(r.refuted_witnesses(), vec!["WoC".to_string()]);
+        assert_eq!(r.faults(), vec!["Bitails: timeout".to_string()]);
+        assert!(r.not_mined_witnesses().is_empty());
+    }
+
+    #[test]
+    fn one_provider_never_counts_twice_and_unknown_notes_are_ignored() {
+        let r = result(vec![
+            merkle_path_note("WoC", "getMerklePathNotFound", None),
+            merkle_path_note("WoC", "getMerklePathNoData", None),
+            merkle_path_note("WoC", "somethingElse", None),
+        ]);
+        assert_eq!(r.not_mined_witnesses(), vec!["WoC".to_string()]);
+        assert_eq!(r.provider_verdicts().len(), 1);
     }
 }
