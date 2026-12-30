@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::storage::sqlx::contested_change::WithheldOnce;
 use bsv_rs::wallet::{CreateActionOptions, CreateActionOutput};
 
 fn named_input_args(txid: &str, no_send: Option<bool>) -> bsv_rs::wallet::CreateActionArgs {
@@ -32,6 +33,7 @@ async fn guard_named_input(
         &named_input_args(txid, no_send),
         ReceivedRule::default(),
         &mut KeptScripts::default(),
+        &mut WithheldOnce::default(),
     )
     .await
 }
