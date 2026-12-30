@@ -6,7 +6,11 @@
 
 use super::verdict_check::agree;
 use super::*;
-use crate::storage::WalletStorageWriter;
+use crate::storage::sqlx::post_record::names_tests::{
+    answers, history_of_an_older_build, names_in, Answer, Event, NAMES,
+};
+use crate::storage::sqlx::post_record::PostStart;
+use crate::storage::{Own, WalletStorageWriter};
 use sqlx::{Column, Row, ValueRef};
 
 const POSTED: &str = r#"{"notes": [{"what": "submissionStarted"}], "posts": {"dirty": false,
@@ -168,6 +172,160 @@ async fn rows(store: &StorageSqlx) -> Vec<String> {
     kept
 }
 
+/// The request of the action `held` with `history`; the verdict.
+async fn told_with(scene: &Scene, history: &str) -> String {
+    sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+        .bind(history)
+        .bind("04".repeat(32))
+        .execute(scene.store.writer())
+        .await
+        .unwrap();
+    let asked = abort_verdict(&scene.store, scene.user_id, "held").await;
+    said(&asked.unwrap())
+}
+
+/// Posts the action `held` again by the store's own start and report, the
+/// post out alone or with no guard; the verdict after each of the two writes,
+/// and the names the record then holds.
+async fn posted_again(
+    scene: &Scene,
+    told: &[(&str, Answer)],
+    alone: bool,
+) -> ([String; 2], Vec<String>) {
+    let (store, txid) = (&scene.store, "04".repeat(32));
+    let of = std::slice::from_ref(&txid);
+    let guard = store.in_flight(of);
+    let own = if alone { guard.own() } else { Own::NONE };
+    let start = store.start_post(own, of, of).await.unwrap();
+    assert!(matches!(start, PostStart::Started(_)));
+    let verdict = || async {
+        let asked = abort_verdict(store, scene.user_id, "held").await;
+        said(&asked.unwrap())
+    };
+    let started = verdict().await;
+    let words = answers(&txid, told);
+    store.record_post_answers(own, &txid, &words).await;
+    drop(guard);
+    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    ([started, verdict().await], names_in(&history))
+}
+
+/// A fault kept under a service's older name stands beside its later refusal:
+/// the record does not say which came last, since another history, whose
+/// refusal came with no guard, left the same one. The abort is refused until
+/// the next post of the payment reports, and that post, out alone and refused
+/// by the service, opens it; one that is silent, is not about the service or
+/// was not out alone does not. The record then holds one name of the service.
+#[tokio::test]
+async fn a_fault_under_a_services_older_name_ends_with_its_next_lone_refusal() {
+    use Answer::{Refused, Silent};
+    let scene = scene().await;
+    let refused = |told: &str| told.contains("with no answer on record");
+    let mut wrong = Vec::new();
+    for (older, name) in NAMES {
+        let came = history_of_an_older_build(&[
+            (0, Event::Start),
+            (1, Event::Solo(&[(older, Silent)])),
+            (10, Event::Start),
+            (11, Event::Solo(&[(name, Refused)])),
+        ]);
+        // The clock goes back a while after the start at 10, and on again.
+        let never_let_go = history_of_an_older_build(&[
+            (10, Event::Start),
+            (1, Event::Solo(&[(older, Silent)])),
+            (11, Event::Beside(&[(name, Refused)])),
+        ]);
+        assert_eq!(came, never_let_go);
+        for (case, told, alone, opens) in [
+            ("refused, out alone", &[(name, Refused)][..], true, true),
+            ("silent, out alone", &[(name, Silent)], true, false),
+            ("of another service", &[("ArcadeV2", Refused)], true, false),
+            ("refused, not alone", &[(name, Refused)], false, false),
+        ] {
+            let before = told_with(&scene, &came).await;
+            assert!(refused(&before), "{name}: {before}");
+            let ([started, after], names) = posted_again(&scene, told, alone).await;
+            assert!(refused(&started), "{name}: {started}");
+            let right = if opens {
+                after == "sent"
+            } else {
+                refused(&after)
+            };
+            if !right || names.iter().any(|name| name == older) {
+                wrong.push(format!("{older}, {name}, {case}: {after} {names:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // What the verdict opens, the abort does.
+    assert_eq!(
+        posted_again(&scene, &[("arcGorillaPool", Refused)], true)
+            .await
+            .0[1],
+        "sent"
+    );
+    let args = AbortActionArgs {
+        reference: "held".to_string(),
+    };
+    let done = abort_action_internal(&scene.store, scene.user_id, args).await;
+    assert!(done.unwrap().aborted);
+}
+
+/// A HISTORY KEPT UNDER TWO NAMES OF ONE SERVICE OPENS NO ABORT THAT THE SAME
+/// HISTORY UNDER ONE NAME REFUSES: the clock goes back, a host reports with no
+/// guard, and such a report comes after a post that did not ask the service.
+#[tokio::test]
+async fn an_abort_one_name_refuses_is_refused_under_two() {
+    use Answer::{Refused, Silent};
+    let scene = scene().await;
+    let mut wrong = Vec::new();
+    for (older, name) in NAMES {
+        for one_name in [true, false] {
+            let older = if one_name { name } else { older };
+            let histories: [(&str, &[(i64, Event<'_>)]); 3] = [
+                (
+                    "the clock went back ahead of the last post, which was silent",
+                    &[
+                        (60, Event::Start),
+                        (61, Event::Solo(&[(name, Refused)])),
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                    ],
+                ),
+                (
+                    "the last post was silent, then a host reported a refusal",
+                    &[
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                        (2, Event::Beside(&[(name, Refused)])),
+                    ],
+                ),
+                (
+                    "the last post did not ask it, then a host reported a refusal",
+                    &[
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                        (10, Event::Start),
+                        (11, Event::Solo(&[("ArcadeV2", Refused)])),
+                        (12, Event::Beside(&[(name, Refused)])),
+                    ],
+                ),
+            ];
+            for (case, events) in histories {
+                let told = told_with(&scene, &history_of_an_older_build(events)).await;
+                if !told.contains("with no answer on record") {
+                    wrong.push(format!("{older}, {name}, {case}: {told}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What `verdict` says, in a word or the refusal's text.
 fn said(verdict: &AbortVerdict) -> String {
     match verdict {
@@ -197,6 +355,42 @@ async fn the_verdict_asked_without_the_abort_is_the_aborts_own_answer() {
     assert!(matches!(nothing, Error::NotFound { .. }), "{nothing:?}");
 }
 
+/// A store holds two rows of one payment, with another built on each: the
+/// refusal names the same one of the two each time it is asked.
+#[tokio::test]
+async fn a_payment_of_two_rows_is_refused_in_the_same_words_each_time() {
+    let Scene { store, user_id, .. } = &scene().await;
+    let id = "(SELECT transaction_id FROM transactions WHERE reference = ";
+    for sql in [
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, \
+         lock_time, description, txid, created_at, updated_at) \
+         SELECT user_id, status, 'its other row', 1, 1000, 1, 0, description, txid, created_at, \
+         updated_at FROM transactions WHERE reference = 'nosend'"
+            .to_string(),
+        format!("UPDATE outputs SET spent_by = {id}'held') WHERE transaction_id = {id}'nosend')"),
+        format!(
+            "UPDATE outputs SET transaction_id = {id}'its other row'), spent_by = {id}'refused') \
+             WHERE transaction_id = {id}'spent')"
+        ),
+        format!(
+            "UPDATE proven_tx_reqs SET history = '{HELD}' WHERE txid = '{}'",
+            "03".repeat(32)
+        ),
+    ] {
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(store.writer());
+        assert_eq!(done.await.unwrap().rows_affected(), 1);
+    }
+    let mut told = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        told.insert(said(
+            &abort_verdict(store, *user_id, "nosend").await.unwrap(),
+        ));
+    }
+    assert_eq!(told.len(), 1, "{told:#?}");
+    let through = format!("transaction {}, built on it", "04".repeat(32));
+    assert!(told.first().unwrap().contains(&through), "{told:?}");
+}
+
 /// The check at each abort tells two answers apart.
 #[test]
 fn an_answer_that_is_not_the_verdict_fails_the_check() {
@@ -208,6 +402,7 @@ fn an_answer_that_is_not_the_verdict_fails_the_check() {
     assert!(agree(&open(), &aborted()));
     assert!(agree(&refused("held"), &Err(refusal("held"))));
     assert!(agree(&open(), &Err(busy())));
+    assert!(agree(&refused("held"), &Err(busy())));
     assert!(!agree(&open(), &Err(refusal("held"))));
     assert!(!agree(&refused("held"), &Err(refusal("taken"))));
     assert!(!agree(&refused("held"), &aborted()));

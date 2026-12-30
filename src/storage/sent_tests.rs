@@ -793,6 +793,7 @@ fn a_service_is_shown_by_one_name() {
         for instance in services.post_instances().unwrap() {
             let (name, kind) = service(&instance.name);
             assert_eq!(kind, instance.kind, "{}", instance.name);
+            assert_eq!(result_name(&instance.name), instance.name);
             shown.push(name.to_string());
         }
     }
@@ -816,6 +817,19 @@ fn a_service_is_shown_by_one_name() {
     let names = ["Arcade", "Bitails", "WhatsOnChain", "TAAL", "GorillaPool"];
     assert_eq!(shown[..5], names);
     assert_eq!(service("a host's"), ("a host's", PostInstanceKind::Host));
+    for (name, carried) in [
+        (PROVIDER_ARCADE_V2, "ArcadeV2"),
+        (PROVIDER_TAAL_ARC, "arcTaal"),
+        (PROVIDER_GORILLAPOOL_ARC, "arcGorillaPool"),
+        (PROVIDER_WHATSONCHAIN, "WoC"),
+        (PROVIDER_BITAILS, "Bitails"),
+        ("BananaBlocks", "BananaBlocks"),
+        ("arcTaalTest", "arcTaalTest"),
+        ("a host's", "a host's"),
+    ] {
+        assert_eq!(result_name(name), carried);
+        assert_eq!(result_name(carried), carried);
+    }
 }
 
 /// Every recorded answer: the sweep's and those above.

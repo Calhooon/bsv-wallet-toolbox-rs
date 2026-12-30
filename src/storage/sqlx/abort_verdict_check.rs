@@ -43,9 +43,9 @@ fn one_refusal(one: &Error, other: &Error) -> bool {
 /// the store itself says nothing of the verdict.
 pub(super) fn agree(asked: &Result<AbortVerdict>, answer: &Result<AbortActionResult>) -> bool {
     match (asked, answer) {
+        (_, Err(error)) if !is_refusal(error) => true,
         (Ok(AbortVerdict::Open(..)), Ok(done)) => done.aborted,
         (Ok(AbortVerdict::Refused(asked)), Err(refused)) => one_refusal(asked, refused),
-        (_, Err(error)) => !is_refusal(error),
         _ => false,
     }
 }
