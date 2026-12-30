@@ -45,7 +45,7 @@ pub(super) fn agree(asked: &Result<AbortVerdict>, answer: &Result<AbortActionRes
     match (asked, answer) {
         (_, Err(error)) if !is_refusal(error) => true,
         (Ok(AbortVerdict::Open(..)), Ok(done)) => done.aborted,
-        (Ok(AbortVerdict::Refused(asked)), Err(refused)) => one_refusal(asked, refused),
+        (Ok(AbortVerdict::Refused(asked, _)), Err(refused)) => one_refusal(asked, refused),
         _ => false,
     }
 }

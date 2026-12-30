@@ -329,10 +329,15 @@ impl Payment {
     /// the last post a day old, through a ladder that answers `says`.
     pub async fn posted(&self, ladder: (Mode, PostBeefMode), says: &dyn Fn(usize) -> Says) {
         let (services, table) = services(ladder, says, &self.txid);
+        self.posted_through(services, &table).await;
+    }
+
+    /// The same through `services`, answered by `table`.
+    pub async fn posted_through(&self, services: Services, table: &LoopbackTable) {
         self.store.set_services(Arc::new(services));
         self.last_posted_a_day_ago().await;
         self.pass().await;
-        assert!(posts(&table) > 0, "{ladder:?}: it was posted");
+        assert!(posts(table) > 0, "it was posted");
     }
 
     /// The payment is a day old, and so is its last post.

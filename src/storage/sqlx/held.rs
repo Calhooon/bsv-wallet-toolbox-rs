@@ -26,9 +26,12 @@ use sqlx::SqliteConnection;
 use super::abort_action::stored_accepting_word;
 use super::amounts::IS_INDEX;
 use super::contested_change::shown_mined_txid_on;
+use super::held_receipts::REPLACED_BLOCK;
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK};
+use crate::storage::sent::{shown_name, SentBecause};
 
 /// The word for a transaction that a mined one built on it shows in the chain.
 const SHOWN_WORD: &str = "a transaction built on it is proven";
@@ -73,6 +76,11 @@ impl Held {
     /// service is asked of one that is.
     pub fn on_record(&self) -> bool {
         self.through.is_none() && matches!(self.word, HeldWord::Accepted(_))
+    }
+
+    /// Whether it is held because the chain shows it, by one built on it.
+    fn is_shown(&self) -> bool {
+        matches!(&self.word, HeldWord::Accepted(word) if word == SHOWN_WORD)
     }
 
     /// The reason, for a report and a log.
@@ -134,6 +142,7 @@ impl StorageSqlx {
         asked.extend(walked.iter().map(|(id, _)| *id));
         let mut held: HashMap<i64, Held> = HashMap::new();
         let shown = line.shown();
+        let mut beaten = Beaten::default();
         for id in &asked {
             let Some(member) = line.members.get(id).filter(|m| m.status != "failed") else {
                 continue;
@@ -151,7 +160,7 @@ impl StorageSqlx {
                 None => continue,
             };
             let settled = in_chain || member.status == "completed";
-            if settled || !beaten_at_depth_on(conn, txid).await? {
+            if settled || !beaten.of(conn, txid).await? {
                 held.insert(*id, Held::itself(word));
             }
         }
@@ -181,6 +190,76 @@ impl StorageSqlx {
         }
         held.retain(|id, _| line.members[id].status != "failed");
         Ok(held)
+    }
+
+    /// Why `held`, the answer of [`Self::held_on`] of `txid`, keeps its abort
+    /// closed, for the person who sent it: a post of it that is out, the
+    /// services that may hold it, or what is built on it. `carried` where the
+    /// wallet never sent it by itself and one built on it is held: its bytes
+    /// left with that one's.
+    pub(super) async fn closed_by_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+        held: &Held,
+        carried: bool,
+    ) -> Result<SentBecause> {
+        if carried || held.through.is_some() || held.is_shown() {
+            return Ok(SentBecause::BuiltOnItMayBeHeld);
+        }
+        let taken = matches!(held.word, HeldWord::Accepted(_));
+        if !taken && self.posts_in_flight.holds(txid) {
+            return Ok(SentBecause::PostOut);
+        }
+        let by = self.holders_on(conn, txid, taken).await?;
+        Ok(SentBecause::MayBeHeld { by })
+    }
+
+    /// The services that may hold `txid`, by the name each is shown by and in
+    /// that order: those whose word of it is short of "keeps nothing"; where
+    /// it is `taken`, those that took it; and where no post of it that was out
+    /// alone has reported, those a post is still out to, or, where the record
+    /// names none, every one on it, whoever else holds it.
+    async fn holders_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+        taken: bool,
+    ) -> Result<Vec<String>> {
+        let record = self.post_record_on(conn, txid).await?;
+        let said = super::heard::said_on(conn, txid).await?;
+        let shown = |name: &str| shown_name(name).into_owned();
+        let answers = record.answers.iter();
+        let holding = answers.clone().filter(|answer| !answer.keeps_nothing);
+        let mut by: BTreeSet<String> = holding.map(|answer| shown(&answer.broadcaster)).collect();
+        if taken {
+            let took: Vec<String> = sqlx::query_scalar(
+                "SELECT provider FROM broadcast_seen WHERE txid = ? \
+                 AND status IN ('accepted', 'handed', 'seen', 'mined')",
+            )
+            .bind(txid)
+            .fetch_all(&mut *conn)
+            .await?;
+            // A row under one of these names is no service's own.
+            let nobody = [
+                BROADCAST_PROVIDER_NETWORK,
+                BROADCAST_PROVIDER_CHAIN,
+                REPLACED_BLOCK,
+            ];
+            let took = took.iter().filter(|name| !nobody.contains(&name.as_str()));
+            by.extend(took.map(|name| shown(name)));
+            let took = said.iter().filter(|service| service.last_take.is_some());
+            by.extend(took.map(|service| service.service.clone()));
+        }
+        if record.unreported {
+            let out = said.iter().filter(|service| service.out);
+            by.extend(out.map(|service| service.service.clone()));
+            if !said.iter().any(|service| service.out) {
+                by.extend(said.iter().map(|service| service.service.clone()));
+                by.extend(answers.map(|answer| shown(&answer.broadcaster)));
+            }
+        }
+        Ok(by.into_iter().collect())
     }
 
     /// [`Self::held_on`] of every row of `txid`, the first of them that is
@@ -247,48 +326,117 @@ fn lost_sql() -> String {
     )
 }
 
-/// Whether a checked proof, at the depth this store asks, shows that `txid`
-/// can never be mined: one of another transaction that spends a coin it
-/// spends, or a coin that something it is built on spends, no further up than
-/// a `completed` one. Read from the bytes the store holds and its own proofs;
-/// a coin marked spent with no such proof is no evidence, and nobody is asked.
+/// [`Beaten::of`] of `txid` alone.
 pub(crate) async fn beaten_at_depth_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
-    let gate = super::monitor_state::read_proof_gate_on(conn).await?;
-    if gate == 0 {
+    Beaten::default().of(conn, txid).await
+}
+
+/// Which transactions a checked proof, at the depth this store asks, shows
+/// can never be mined, as `conn` reads the store: each is looked at once,
+/// however many that are built on it are asked of. For one read of the store:
+/// it is not kept past a write.
+#[derive(Debug, Default)]
+struct Beaten {
+    /// The depth, once read: no proof higher than it is evidence.
+    gate: Option<u32>,
+    /// By txid in lower case, whether it can never be mined.
+    known: HashMap<String, bool>,
+}
+
+impl Beaten {
+    /// Whether the proof of another transaction shows it of `txid`: one that
+    /// spends a coin it spends, or a coin that something it is built on
+    /// spends, no further up than a `completed` one. Read from the bytes the
+    /// store holds and its own proofs; a coin marked spent with no such proof
+    /// is no evidence, and nobody is asked.
+    async fn of(&mut self, conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+        let gate = match self.gate {
+            Some(gate) => gate,
+            None => super::monitor_state::read_proof_gate_on(conn).await?,
+        };
+        self.gate = Some(gate);
+        if gate == 0 {
+            return Ok(false);
+        }
+        // The way up from `txid`, each with those it is built on that were
+        // not looked at yet. No way comes back to itself: the bytes hash.
+        let mut way: Vec<(String, Vec<String>)> = Vec::new();
+        let mut next = Some(txid.to_ascii_lowercase());
+        loop {
+            if let Some(txid) = next.take() {
+                let above = match self.known.get(&txid) {
+                    Some(false) => Some(Vec::new()),
+                    Some(true) => None,
+                    None => not_beaten_itself_on(conn, &txid, gate).await?,
+                };
+                let is_beaten = above.is_none();
+                way.push((txid, above.unwrap_or_default()));
+                if is_beaten {
+                    // So is each on the way, which is built on it.
+                    self.known
+                        .extend(way.into_iter().map(|(txid, _)| (txid, true)));
+                    return Ok(true);
+                }
+            }
+            let Some((_, above)) = way.last_mut() else {
+                return Ok(false);
+            };
+            next = above.pop();
+            if next.is_none() {
+                self.known.extend(way.pop().map(|(txid, _)| (txid, false)));
+            }
+        }
+    }
+}
+
+/// None where the checked proof of another transaction, no higher than
+/// `gate`, spends a coin that `txid` (lower case) itself spends; else the
+/// transactions it is built on, but for the `completed` ones.
+async fn not_beaten_itself_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    gate: u32,
+) -> Result<Option<Vec<String>>> {
+    let Some(tx) = super::abort_recovery::held_transaction_on(conn, txid).await? else {
+        return Ok(Some(Vec::new()));
+    };
+    let coins = super::competitor_proof::inputs_of(&tx);
+    let sources = serde_json::to_string(&coins)?;
+    let beaten = format!("SELECT EXISTS ({})", lost_sql());
+    let is_beaten: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(beaten))
+        .bind(&sources)
+        .bind(txid)
+        .bind(i64::from(gate))
+        .fetch_one(&mut *conn)
+        .await?;
+    if is_beaten {
+        return Ok(None);
+    }
+    let above = sqlx::query_scalar(
+        "SELECT DISTINCT lower(t.txid) FROM json_each(?) coin \
+         CROSS JOIN transactions t ON t.txid IN (coin.value ->> 0, upper(coin.value ->> 0)) \
+         WHERE t.status <> 'completed'",
+    )
+    .bind(&sources)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Some(above))
+}
+
+/// Whether `txid`, a payment that ended, can never be mined as the store
+/// reads now ([`beaten_at_depth_on`]). Where the store holds its own checked
+/// proof too, or one built on it is shown in the chain, the evidence is not
+/// one, and it is not said.
+pub(super) async fn beaten_for_good_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    if !beaten_at_depth_on(conn, txid).await? {
         return Ok(false);
     }
-    let beaten = format!("SELECT EXISTS ({})", lost_sql());
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut next = vec![txid.to_ascii_lowercase()];
-    while let Some(txid) = next.pop() {
-        if !seen.insert(txid.clone()) {
-            continue;
-        }
-        let Some(tx) = super::abort_recovery::held_transaction_on(conn, &txid).await? else {
-            continue;
-        };
-        let coins = super::competitor_proof::inputs_of(&tx);
-        let sources = serde_json::to_string(&coins)?;
-        let is_beaten: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(beaten.as_str()))
-            .bind(&sources)
-            .bind(&txid)
-            .bind(i64::from(gate))
-            .fetch_one(&mut *conn)
-            .await?;
-        if is_beaten {
-            return Ok(true);
-        }
-        let parents: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT lower(t.txid) FROM json_each(?) coin \
-             CROSS JOIN transactions t ON t.txid IN (coin.value ->> 0, upper(coin.value ->> 0)) \
-             WHERE t.status <> 'completed'",
-        )
-        .bind(&sources)
-        .fetch_all(&mut *conn)
+    let own = super::held_receipts::checked_proof_condition("lower(?)");
+    let own: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {own}")))
+        .bind(txid)
+        .fetch_one(&mut *conn)
         .await?;
-        next.extend(parents);
-    }
-    Ok(false)
+    Ok(!own && !shown_mined_txid_on(conn, txid).await?)
 }
 
 /// Why a coin an ended transaction spent is no coin to give back.
@@ -352,3 +500,7 @@ pub(super) async fn lost_on(
     }
     Ok(lost)
 }
+
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod tests;
