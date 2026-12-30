@@ -508,6 +508,29 @@ async fn a_post_that_is_out() {
         .await;
 }
 
+/// Services that do not say where they post: one gave no clear answer and one
+/// refused, and the next post is cut off. It may have gone to either.
+#[tokio::test]
+async fn a_post_cut_off_where_nobody_is_named() {
+    let (store, w, _) = funded(1).await;
+    let txid = pay(&w, 1000).await;
+    set_words(&store, &txid, "sending", "unsent").await;
+    let s = of(&store, w.identity_key()).await;
+    let silent = says("ArcadeV2", &txid, "503", Holding::NotKnown);
+    let refused = says("WoC", &txid, "465", Holding::DoesNotHold);
+    post(&store, vec![silent, refused]).await;
+    let row = "one unclear, one refused";
+    let held = held_by(&["Arcade"]);
+    s.reads(row, &txid, "trying", SentMay::Wait, held).await;
+    let bundle = stored_bundle(&store, &txid).await;
+    let out = store.host_post(&bundle, std::slice::from_ref(&txid));
+    drop(out.await.unwrap());
+    let row = "then a post cut off, nobody named";
+    let held = held_by(&["Arcade", "WhatsOnChain"]);
+    let read = s.reads(row, &txid, "trying", SentMay::Wait, held).await;
+    assert!(read.services.iter().all(|said| !said.out), "{read:#?}");
+}
+
 /// Posted from one store with no answer; then the wallet's other store is
 /// its active one.
 #[tokio::test]

@@ -219,7 +219,7 @@ impl StorageSqlx {
     /// that order: those whose word of it is short of "keeps nothing"; where
     /// it is `taken`, those that took it; and where no post of it that was out
     /// alone has reported, those a post is still out to, or, where the record
-    /// says of none, every one on it.
+    /// names none, every one on it, whoever else holds it.
     async fn holders_on(
         &self,
         conn: &mut SqliteConnection,
@@ -254,7 +254,7 @@ impl StorageSqlx {
         if record.unreported {
             let out = said.iter().filter(|service| service.out);
             by.extend(out.map(|service| service.service.clone()));
-            if by.is_empty() {
+            if !said.iter().any(|service| service.out) {
                 by.extend(said.iter().map(|service| service.service.clone()));
                 by.extend(answers.map(|answer| shown(&answer.broadcaster)));
             }
