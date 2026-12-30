@@ -1,5 +1,5 @@
 use super::beef_storage::parse_input_txids;
-use super::gathered::{carried_by, flag_leaves, look_at, Gathered};
+use super::gathered::{carried_by, flag_leaves, look_at, Gathered, FEW};
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
@@ -112,16 +112,37 @@ pub(in crate::storage::sqlx) fn merge_proof_for(
 /// gave it is taken off (BRC-237, `crate::proof_leaf::unlink_unprovable`).
 pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
     crate::proof_leaf::unlink_unprovable(beef);
-    let unlinked: HashSet<Txid> = beef
+    let unlinked: Vec<Txid> = beef
         .txs()
         .iter()
         .filter(|tx| tx.bump_index().is_none())
         .filter(|tx| tx.raw_tx().is_none_or(crate::proof_leaf::path_can_prove))
         .map(|tx| tx.txid())
         .collect();
+    if unlinked.is_empty() {
+        return;
+    }
+    let paths = beef.bumps().len();
+    let looks = unlinked.len().saturating_mul(paths);
+    // A few looks cost less than the maps below.
+    if looks <= FEW {
+        look_at(looks);
+        let mut linked = false;
+        for txid in unlinked {
+            if let Some(i) = beef.bumps().iter().rposition(|b| b.contains(txid)) {
+                let _ = beef.edit_bump(i, |b| b.contains_and_mark(txid));
+                linked |= beef.set_bump_index(txid, Some(i)).is_ok();
+            }
+        }
+        if linked {
+            beef.sort_txs();
+        }
+        return;
+    }
     // One look at each path, whatever the count of the entries: the last that
     // carries each of them.
-    look_at(beef.bumps().len());
+    look_at(paths);
+    let unlinked: HashSet<Txid> = unlinked.into_iter().collect();
     let mut last: HashMap<Txid, usize> = HashMap::new();
     for (i, bump) in beef.bumps().iter().enumerate() {
         last.extend(

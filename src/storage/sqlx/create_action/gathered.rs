@@ -23,7 +23,8 @@
 //!
 //! Where a block's paths do not fold in one pass to what they fold to one at a
 //! time ([`Union::take`]), what is gathered is merged, and the rest is merged
-//! into it one at a time by the library.
+//! into it one at a time by the library. So is a bundle of a few paths and
+//! entries ([`FEW`]), from its first: keeping them apart costs more there.
 
 use super::beef_graph::{link_txids_carried_by_bumps, merge_beef_linked};
 use crate::error::Result;
@@ -387,8 +388,11 @@ fn merged(paths: Vec<MerklePath>, entries: &[Entry]) -> Result<Beef> {
     Ok(beef)
 }
 
-/// So many paths and entries at most are merged as they come: none.
-pub(super) const FEW: usize = 0;
+/// So many paths and entries at most are merged as they come, at the cost they
+/// had. A prune costs the same both ways at 19 proofs of blocks of their own
+/// and at 27 of one block (39 and 55 paths and entries); at 32 proofs, the
+/// first count past this, keeping them apart is 0.81 and 0.92 of the merges.
+pub(super) const FEW: usize = 64;
 
 #[cfg(not(test))]
 fn few() -> usize {
