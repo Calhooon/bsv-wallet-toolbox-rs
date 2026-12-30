@@ -2,11 +2,12 @@ use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
 use super::beef_storage::get_tx_with_proof;
-use super::beef_verification::{read_once, tracker_fault, ReadOnce};
+use super::beef_verification::{one_coin_once, read_once, tracker_fault, CoinSpends, ReadOnce};
 use super::beef_walk::{walk_noting_unread, Unread};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
+use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -145,6 +146,47 @@ pub(super) async fn assemble_input_beef(
     known_txids: &[String],
     trust_self: bool,
 ) -> Result<Option<Vec<u8>>> {
+    let (inputs, user) = (extended_inputs, user_input_beef);
+    let assembled = assemble_beef(
+        conn,
+        writer,
+        trackers,
+        inputs,
+        change_inputs,
+        user,
+        trust_self,
+    );
+    let Some(mut beef) = assembled.await? else {
+        return Ok(None);
+    };
+
+    // Gap #2: Trim known_txids to txid-only format
+    // This reduces BEEF size when the recipient already has these transactions
+    beef.make_txids_only(known_txids);
+
+    // Serialize BEEF to binary
+    let beef_bytes = beef.to_binary()?;
+
+    // Only return BEEF if it contains data beyond the header
+    // BEEF V2 header is 4 bytes (0x0100EFBE for V1 or 0x0200EFBE for V2)
+    if beef_bytes.len() > 4 {
+        Ok(Some(beef_bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+/// `assemble_input_beef`'s BEEF in hand, verified, no known txid trimmed and
+/// its bytes not written: what the pre-check judges.
+pub(super) async fn assemble_beef(
+    conn: &mut SqliteConnection,
+    writer: Option<&SqlitePool>,
+    trackers: AssemblyTrackers<'_>,
+    extended_inputs: &[ExtendedInput],
+    change_inputs: &[AllocatedChangeInput],
+    user_input_beef: Option<&[u8]>,
+    trust_self: bool,
+) -> Result<Option<Beef>> {
     let AssemblyTrackers {
         verify: chain_tracker,
         read_check: read_check_tracker,
@@ -297,21 +339,7 @@ pub(super) async fn assemble_input_beef(
         None if !roots.is_empty() => return Err(super::beef_verification::no_header_source()),
         None => {}
     }
-
-    // Gap #2: Trim known_txids to txid-only format
-    // This reduces BEEF size when the recipient already has these transactions
-    beef.make_txids_only(known_txids);
-
-    // Serialize BEEF to binary
-    let beef_bytes = beef.to_binary()?;
-
-    // Only return BEEF if it contains data beyond the header
-    // BEEF V2 header is 4 bytes (0x0100EFBE for V1 or 0x0200EFBE for V2)
-    if beef_bytes.len() > 4 {
-        Ok(Some(beef_bytes))
-    } else {
-        Ok(None)
-    }
+    Ok(Some(beef))
 }
 
 /// The trackers an assembly reads.
@@ -445,18 +473,22 @@ fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSe
 }
 
 /// The txids of `txids` the store holds: a row in `transactions`,
-/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader.
+/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader. A
+/// confiscation transaction whose proof was taken back is not one of them: it
+/// was taken on that proof, and is judged as any unproven one is.
 async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<HashSet<String>> {
     let mut held = HashSet::new();
+    let sql = format!(
+        "SELECT (EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
+         OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
+         OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)) AND NOT {}",
+        unproven_confiscation_condition("?1")
+    );
     for txid in txids {
-        let holds: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)",
-        )
-        .bind(txid)
-        .fetch_one(&mut *conn)
-        .await?;
+        let holds: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?;
         if holds {
             held.insert(txid.clone());
         }
@@ -466,42 +498,80 @@ async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<Ha
 
 /// Judge each input of every transaction in create's judged set
 /// (`judged_set`) under the node's word (#426), on `assembled`: the BEEF
-/// `build_input_beef` assembled for the pre-check, its structure and roots
+/// `assemble_beef` answered the pre-check, its structure and roots
 /// already verified and no known txid trimmed, so every judged
 /// transaction's ancestry is whole. An empty set asks no word and no tip.
+///
+/// Answers what the transactions of the assembly and of the caller's BEEF
+/// spend, as one, since the assembly leaves out what no input reaches: no
+/// unproven one of them may spend a coin another one spends, whoever judged
+/// them. The pick sees to that where it can (`one_spender`); where it cannot,
+/// `refuse_one_coin` has the refusal.
 pub(super) async fn judge_caller_beef(
     conn: &mut SqliteConnection,
-    assembled: Option<&[u8]>,
+    mut assembled: Option<&mut Beef>,
     caller: Option<&[u8]>,
     word: &CallerWord<'_>,
-) -> Result<()> {
-    let (Some(assembled), Some(caller)) = (assembled, caller) else {
-        return Ok(());
+) -> Result<CoinSpends> {
+    let mut spends = CoinSpends::default();
+    if let (Some(assembled), Some(caller)) = (assembled.as_deref_mut(), caller) {
+        judge_brought(conn, assembled, caller, word).await?;
+    }
+    if let Some(assembled) = assembled {
+        spends.add_held(assembled)?;
+    }
+    if let Some(caller) = caller {
+        spends.add_bytes(caller)?;
+    }
+    Ok(spends)
+}
+
+/// `refusal`, a second spender of one coin in what the call itself brings,
+/// told from the bundles' bytes: the offset it names is the input's there.
+pub(super) fn refuse_one_coin(
+    refusal: Error,
+    assembled: Option<&mut Beef>,
+    caller: Option<&[u8]>,
+) -> Error {
+    let assembled = match assembled.map(Beef::to_binary).transpose() {
+        Ok(assembled) => assembled,
+        Err(e) => return e.into(),
     };
+    let bundles: Vec<&[u8]> = assembled.as_deref().into_iter().chain(caller).collect();
+    one_coin_once(&bundles).err().unwrap_or(refusal)
+}
+
+/// The word on what `caller` brings to `assembled`.
+async fn judge_brought(
+    conn: &mut SqliteConnection,
+    assembled: &mut Beef,
+    caller: &[u8],
+    word: &CallerWord<'_>,
+) -> Result<()> {
     // Under `a8-beef-bytes` (#556) each BEEF is read once; bytes either
     // stream refuses take the oracle below, its texts and its verdict.
     if super::beef_verification::a8_beef_bytes() {
-        if let (Ok(caller), Ok(read)) = (read_once(caller), read_once(assembled)) {
-            return judge_read_caller_beef(conn, &caller, assembled, &read, word).await;
+        let bytes = assembled.to_binary()?;
+        if let (Ok(caller), Ok(read)) = (read_once(caller), read_once(&bytes)) {
+            return judge_read_caller_beef(conn, &caller, &bytes, &read, word).await;
         }
     }
     // The assembly parsed the caller's bytes already.
     let Ok(caller) = Beef::from_binary(caller) else {
         return Ok(());
     };
-    let beef = Beef::from_binary(assembled)?;
-    let raw: Vec<String> = judged_set(&caller, &beef, &HashSet::new())
+    let raw: Vec<String> = judged_set(&caller, assembled, &HashSet::new())
         .into_iter()
         .collect();
     if raw.is_empty() {
         return Ok(());
     }
     let held = store_holds(conn, &raw).await?;
-    let judged = judged_set(&caller, &beef, &held);
+    let judged = judged_set(&caller, assembled, &held);
     if judged.is_empty() {
         return Ok(());
     }
-    judge_word(word, assembled, None, &|txid| {
+    judge_word(word, &assembled.to_binary()?, None, &|txid| {
         judged.contains(&display_hex(txid))
     })
     .await

@@ -596,3 +596,26 @@ async fn an_open_coin_a_standing_payment_spends_is_closed_by_the_opening() {
         assert_eq!(changes(&s).await, before);
     }
 }
+
+/// The first reading notes each confiscation transaction, and no other.
+#[tokio::test]
+async fn the_first_reading_notes_a_confiscation_transaction() {
+    use bsv_rs::transaction::{Transaction, TransactionOutput};
+    let s = storage().await;
+    let (user, _) = seed_user(&s).await;
+    let plain = spending(&[(&"ab".repeat(32), 0)], 1);
+    let mut form = Transaction::from_binary(&plain.1).unwrap();
+    let first = bsv_rs::script::LockingScript::from_hex("006a04636674780101").unwrap();
+    let first = TransactionOutput::new(0, first);
+    form.outputs_mut().insert(0, first);
+    let form = (form.id(), form.to_binary());
+    let rows = [&plain, &form].map(|tx| row(tx, "unproven", Some(&tx.1)));
+    write_as_before(&s, user, &rows).await;
+    index_again(&s).await;
+    let noted: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM monitor_state WHERE key LIKE 'confiscation:%'")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(noted, [format!("confiscation:{}", form.0)]);
+}

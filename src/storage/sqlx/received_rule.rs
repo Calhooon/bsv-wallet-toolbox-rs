@@ -17,7 +17,9 @@
 //! - so does one that names none where the setting is `Node`, unless the
 //!   payment arrived over a parent with no proof, or its arrival is not known
 //!   (`arrivals.rs`): that one, and every one at the other two settings, waits
-//!   for the payment's own proof.
+//!   for the payment's own proof;
+//! - the coin of a confiscation transaction waits for its own proof whatever
+//!   the action names and whatever the setting.
 //!
 //! WHAT IS BUILT ON A PAYMENT THAT IS LOST OR HELD ([`built_on_no_ground`]):
 //! from the moment another's checked proof has beaten the payment, and while
@@ -42,7 +44,8 @@ use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::beaten::{beaten_condition, BEATEN_BY};
 use super::held_receipts::{
-    reachable_condition, received_take, spendable_condition, spendable_on_a_nodes_word,
+    no_confiscation_condition, reachable_condition, received_take, spendable_condition,
+    spendable_on_a_nodes_word,
 };
 use super::stored_rows::get;
 use crate::storage::{ReceivedSpend, ReceivedTake, ReceivedWait, ReceivedWord};
@@ -105,6 +108,8 @@ pub(super) struct ReceivedRule {
     /// A received payment is [`lost_or_held`], so what is built on one is
     /// asked of each coin: nearly every wallet holds none and pays nothing.
     pub(super) any_lost_or_held: bool,
+    /// The store holds no confiscation transaction, so no coin is asked.
+    pub(super) no_confiscation: bool,
 }
 
 impl ReceivedRule {
@@ -113,16 +118,18 @@ impl ReceivedRule {
         let least = received_take(conn).await?;
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM transactions r WHERE r.is_outgoing = 0 \
-             AND r.status IN ('unproven', 'sending') AND {})",
-            lost_or_held()
+             AND r.status IN ('unproven', 'sending') AND {}), {}",
+            lost_or_held(),
+            no_confiscation_condition()
         );
-        let any_lost_or_held = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        let (any_lost_or_held, no_confiscation) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_one(&mut *conn)
             .await?;
         Ok(Self {
             least,
             named,
             any_lost_or_held,
+            no_confiscation,
         })
     }
 
@@ -139,7 +146,10 @@ impl ReceivedRule {
     /// that joins the two: every coin of a `completed` transaction, the
     /// wallet's own change, and the received coins the predicate gives.
     pub(super) fn offered_clause(self) -> String {
-        format!("AND {}", self.offers(&spendable_condition(self.named)))
+        format!(
+            "AND {}",
+            self.offers(&spendable_condition(self.named, self.no_confiscation))
+        )
     }
 
     /// The condition of [`Self::offered_clause`]; `spendable` says of a
@@ -249,11 +259,11 @@ pub(super) fn spend_columns() -> String {
          {} AS offered_on_its_proof, {} AS no_ground, \
          (SELECT a.over_unproven FROM action_records a \
           WHERE a.transaction_id = t.transaction_id) AS over_unproven",
-        told(plain.offers(&spendable_condition(false))),
+        told(plain.offers(&spendable_condition(false, false))),
         told(plain.offers(&spendable_on_a_nodes_word(false))),
-        told(named.offers(&spendable_condition(true))),
+        told(named.offers(&spendable_condition(true, false))),
         told(named.offers(&spendable_on_a_nodes_word(true))),
-        told(on_its_proof.offers(&spendable_condition(false))),
+        told(on_its_proof.offers(&spendable_condition(false, false))),
         told(format!(
             "t.status <> 'completed' AND {} AND {}",
             may_be_lost_or_held(),
@@ -283,6 +293,7 @@ pub(super) fn spends_of(
             least,
             named,
             any_lost_or_held: no_ground,
+            ..ReceivedRule::default()
         };
         let on_a_nodes_word = rule.spends_on_a_nodes_word();
         let waits = if ended {

@@ -65,20 +65,29 @@ const INPUTS_A_STATEMENT: usize = 200;
 /// input's place in its bytes.
 pub(crate) type InputRow = (String, u32, String, i64);
 
-/// The rows of what `txid` (lower case) spends, read from `raw_tx`: `None`
+/// What `txid` (lower case) spends and whether it is a confiscation
+/// transaction, read from `raw_tx`: `None`
 /// where the bytes are not that transaction's, or where an input names no
 /// source, since the rest would read as the whole.
-pub(crate) fn input_rows(txid: &str, raw_tx: &[u8]) -> Option<Vec<InputRow>> {
+pub(crate) fn input_rows(txid: &str, raw_tx: &[u8]) -> Option<Read> {
     let tx = super::abort_recovery::transaction_of(txid, raw_tx)?;
     let inputs = super::competitor_proof::inputs_of(&tx);
     if inputs.len() != tx.inputs().len() {
         return None;
     }
     let rows = inputs.into_iter().zip(0..);
-    Some(
-        rows.map(|((source, vout), vin)| (source, vout, txid.to_string(), vin))
+    Some(Read {
+        inputs: rows
+            .map(|((source, vout), vin)| (source, vout, txid.to_string(), vin))
             .collect(),
-    )
+        confiscation: crate::confiscation::is_one(&tx),
+    })
+}
+
+/// What a door keeps of the bytes it stores.
+pub(crate) struct Read {
+    pub(crate) inputs: Vec<InputRow>,
+    pub(crate) confiscation: bool,
 }
 
 /// Writes `rows`. One somebody's word made (no `vin`) gets its place.
@@ -103,7 +112,8 @@ pub(crate) async fn write_inputs_on(conn: &mut SqliteConnection, rows: &[InputRo
 }
 
 /// Record what `txid` spends, read from `raw_tx`; that they could not be
-/// read, where the bytes are not that transaction's (`unread_bytes`).
+/// read, where the bytes are not that transaction's (`unread_bytes`); and that
+/// it is a confiscation transaction, where it is one.
 ///
 /// WHOLE OR NOT AT ALL. It is called in the write that stores the bytes, and
 /// its error ends that write: a part of the inputs is never committed, and nor
@@ -118,7 +128,12 @@ pub(crate) async fn record_inputs_on(
     }
     let txid = txid.to_ascii_lowercase();
     match input_rows(&txid, raw_tx) {
-        Some(rows) => write_inputs_on(conn, &rows).await,
+        Some(read) => {
+            if read.confiscation {
+                super::held_receipts::note_confiscation_on(conn, &txid).await?;
+            }
+            write_inputs_on(conn, &read.inputs).await
+        }
         None => super::unread_bytes::note_on(conn, &txid).await,
     }
 }

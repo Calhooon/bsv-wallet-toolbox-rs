@@ -55,6 +55,7 @@ fn a_spend_refusal_reads_back_as_itself() {
             floor: 620_538,
             spend_height: 943_816,
         }),
+        judged(NotJudgedCause::Confiscation),
         SpendRefusal::Script("The signature must use SIGHASH_FORKID.".to_string()),
     ];
     for why in whys {
