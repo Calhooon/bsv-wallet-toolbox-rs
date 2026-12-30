@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 /// Core BFS ancestor walk for BEEF construction.
 ///
@@ -174,9 +174,8 @@ pub(super) async fn walk_noting_unread(
         chain_tracker.or(storage_tracker.as_deref());
 
     let mut queued: HashSet<String> = pending_txids.iter().map(|(t, _)| t.clone()).collect();
-    while let Some((txid, depth)) = pending_txids.first().cloned() {
-        pending_txids.remove(0);
-
+    let mut pending = VecDeque::from(std::mem::take(pending_txids));
+    while let Some((txid, depth)) = pending.pop_front() {
         if processed_txids.contains(&txid) {
             continue;
         }
@@ -436,7 +435,7 @@ pub(super) async fn walk_noting_unread(
                 for input_txid in input_txids {
                     // One queued before is waiting, or was walked.
                     if !processed_txids.contains(&input_txid) && queued.insert(input_txid.clone()) {
-                        pending_txids.push((input_txid, depth.saturating_add(1)));
+                        pending.push_back((input_txid, depth.saturating_add(1)));
                     }
                 }
             }
