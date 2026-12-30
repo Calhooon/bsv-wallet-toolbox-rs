@@ -41,8 +41,14 @@ const COIN: u64 = 1_100;
 /// The `nth` payment to `root`, of three managed coins and one for a basket, over a
 /// parent of its own, proven or not.
 fn paying(root: &PrivateKey, nth: u32, over_unproven: bool) -> (InternalizeActionArgs, String) {
-    let sender = PrivateKey::random().public_key();
-    let anyone = hex::encode(&sender.to_compressed()[1..21]);
+    paying_over(root, &a_parent(nth, over_unproven))
+}
+
+/// The `nth` stranger's transaction of one coin, proven or not: its bundle and
+/// its txid.
+fn a_parent(nth: u32, over_unproven: bool) -> (Vec<u8>, String) {
+    let stranger = PrivateKey::random().public_key();
+    let anyone = hex::encode(&stranger.to_compressed()[1..21]);
     let anyone = LockingScript::from_hex(&format!("14{anyone}757551")).unwrap();
     let (mut beef, parent) = spend_beef_apart(5, anyone);
     if !over_unproven {
@@ -56,8 +62,18 @@ fn paying(root: &PrivateKey, nth: u32, over_unproven: bool) -> (InternalizeActio
         proven.merge_raw_tx(raw, Some(bump)).unwrap();
         beef = proven.to_binary().unwrap();
     }
+    (beef, parent)
+}
+
+/// A payment as [`paying`] makes, that spends the coin of `parent`: no two of
+/// one parent are the same transaction.
+fn paying_over(
+    root: &PrivateKey,
+    (beef, parent): &(Vec<u8>, String),
+) -> (InternalizeActionArgs, String) {
+    let sender = PrivateKey::random().public_key();
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent).unwrap(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(parent).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     let mut outputs = Vec::new();
@@ -77,7 +93,7 @@ fn paying(root: &PrivateKey, nth: u32, over_unproven: bool) -> (InternalizeActio
         outputs.push(output);
     }
     let txid = tx.id();
-    let mut beef = Beef::from_binary(&beef).unwrap();
+    let mut beef = Beef::from_binary(beef).unwrap();
     beef.merge_raw_tx(tx.to_binary(), None).unwrap();
     let id = bsv_rs::Txid::from_hex(&txid).unwrap();
     let mut paid = args(
@@ -208,6 +224,7 @@ impl Scene {
             Word::None => vec![],
             Word::Whole => vec![RULE.to_string()],
             Word::A => vec![one(&self.a)],
+            Word::B => vec![one(&self.b)],
             Word::AAndB => vec![one(&self.b), one(&self.a.to_uppercase())],
             Word::WholeAndA => vec![one(&self.a), RULE.to_string()],
             Word::Stranger => vec![one(&"5a".repeat(32))],
@@ -239,6 +256,7 @@ impl Scene {
             Err(e) if e.ends_with("the action names underReceivedRule for other payments") => {
                 Err(Did::NotNamed)
             }
+            Err(e) if e.contains("another transaction of the wallet spends") => Err(Did::Withheld),
             Err(e) => panic!("{e}"),
         }
     }
@@ -281,6 +299,7 @@ enum Word {
     None,
     Whole,
     A,
+    B,
     /// One label a payment, one of the two in upper case.
     AAndB,
     /// Both forms on one action.
@@ -304,6 +323,7 @@ impl Word {
             Self::None | Self::Stranger => false,
             Self::Whole | Self::AAndB | Self::WholeAndA => true,
             Self::A => payment == 'A',
+            Self::B => payment == 'B',
         }
     }
 }
@@ -677,4 +697,114 @@ async fn a_label_that_names_no_waiting_payment_answers_as_no_label_does() {
         }
     }
     assert_eq!(cells, 204);
+}
+
+impl Scene {
+    /// Two payments a node holds that spend one coin: A, whose node's word stood
+    /// first, is the one offered and B waits beside it, whichever came in first.
+    async fn rivals(least: ReceivedTake, over_unproven: bool, a_first: bool) -> Self {
+        let w = World::asking(&[NODE], &["unknown"], least).await;
+        let parent = a_parent(0, over_unproven);
+        let [a, b] = [(); 2].map(|()| paying_over(&w.root, &parent));
+        let arriving = if a_first { [&a, &b] } else { [&b, &a] };
+        for (args, txid) in arriving {
+            let _ = w
+                .wallet
+                .internalize_action(args.clone(), Some(ORIGIN))
+                .await;
+            let seen = w.store().mark_transaction_seen_on_network_by(txid, "arc");
+            seen.await.unwrap();
+        }
+        for (txid, at) in [(&a.1, "2026-01-01 00:00:00"), (&b.1, "2026-01-01 00:01:00")] {
+            sqlx::query("UPDATE broadcast_seen SET seen_at = ? WHERE txid = ?")
+                .bind(at)
+                .bind(txid)
+                .execute(w.store().writer())
+                .await
+                .unwrap();
+        }
+        let (a, b) = (a.1, b.1);
+        let ids = vec![w.ids_of(&a).await[0], w.ids_of(&b).await[0]];
+        Self { w, a, b, ids }
+    }
+}
+
+/// The label is the word about a proof, not about a rival. Of two payments that
+/// spend one coin, B waits beside A: an action that names B is given no coin of
+/// B by any road, and where the rule for B is met it is refused for the rival;
+/// one that names A is given A's as if B were not there; and so with the plain
+/// label. The rule is asked first: an action it refuses hears of the rule.
+#[tokio::test]
+async fn a_label_that_names_a_payment_that_waits_beside_a_rival_opens_no_coin_of_it() {
+    let mut wrong = Vec::new();
+    let mut cells = 0;
+    for least in SETTINGS {
+        for (over_unproven, a_first) in [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let s = Scene::rivals(least, over_unproven, a_first).await;
+            let (of_a, of_b) = (s.w.ids_of(&s.a).await, s.w.ids_of(&s.b).await);
+            let refused = if over_unproven {
+                Did::PaymentHeld
+            } else {
+                Did::NotNamed
+            };
+            for word in [Word::None, Word::Whole, Word::A, Word::B, Word::AAndB] {
+                let may = |payment| wanted(least, over_unproven, word, Coin::Of(payment));
+                // The pick takes only what is counted.
+                let picks = may('A') && least != ReceivedTake::CheckedProof;
+                let picked = |ids: &[i64]| {
+                    if picks {
+                        Ok(ids.to_vec())
+                    } else {
+                        Err(Did::NotOffered)
+                    }
+                };
+                let named = |payment, ids: &[i64]| match (may(payment), payment) {
+                    (false, _) => Err(refused.clone()),
+                    (true, 'A') => Ok(ids.to_vec()),
+                    (true, _) => Err(Did::Withheld),
+                };
+                let labels = s.labels(word);
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let mut answers = s.answers(&labels).await;
+                // Which of A's coins the whole wallet's pick takes is its own order.
+                let (_, some) = answers.remove(4);
+                // Every coin of both offered: no more than A's three are there.
+                let all = [of_a.clone(), of_b.clone()].concat();
+                let more = s.offered(3 * COIN, word, &all, &[]).await;
+                answers.push(("offered both for more".to_string(), more));
+                let should = [
+                    ("Of('A') offered", picked(&of_a[..1])),
+                    ("Of('A') must-spend", named('A', &of_a[..1])),
+                    ("Of('B') offered", Err(Did::NotOffered)),
+                    ("Of('B') must-spend", named('B', &[])),
+                    ("picks for 2200", picked(&of_a)),
+                    ("Of('A') in inputs", named('A', &[])),
+                    ("Of('B') in inputs", named('B', &[])),
+                    ("offered both for more", Err(Did::NotOffered)),
+                ];
+                let name = format!("{least:?} over_unproven={over_unproven} a_first={a_first}");
+                println!("CELL {name} {word:?} picks for 500: {some:?}");
+                let of_a_alone = match &some {
+                    Ok(ids) => picks && !ids.is_empty() && ids.iter().all(|id| of_a.contains(id)),
+                    Err(did) => !picks && *did == Did::NotOffered,
+                };
+                if !of_a_alone {
+                    wrong.push(format!("{name} {word:?} picks for 500: {some:?}"));
+                }
+                assert_eq!(answers.len(), should.len());
+                for ((what, is), (road, should)) in answers.into_iter().zip(should) {
+                    assert_eq!(what, road);
+                    println!("CELL {name} {word:?} {what}: {is:?}");
+                    if is != should {
+                        wrong.push(format!("{name} {word:?} {what}: {is:?}, not {should:?}"));
+                    }
+                }
+                cells += 9;
+            }
+        }
+    }
+    println!("CELLS {cells}, {} wrong", wrong.len());
+    assert_eq!(cells, 540);
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
