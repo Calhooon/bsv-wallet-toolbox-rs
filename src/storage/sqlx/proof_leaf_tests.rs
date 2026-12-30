@@ -258,7 +258,7 @@ async fn read_check_holding(held: &[u8]) -> (bool, ReadCheck) {
 /// A held proof row of a transaction of exactly 64 bytes, its root recorded
 /// as checked before the rule, is no evidence: not of a take at the receive
 /// door (`held_receipts::was_taken`) and not of the chain for the retirement
-/// of a failed root (`abort_action::chain_evidence_for`). Its 65-byte twin
+/// of a failed root (`abort_action::chain_evidence_on`). Its 65-byte twin
 /// is both, as before.
 #[tokio::test]
 async fn a_held_proof_row_of_64_bytes_is_no_evidence() {

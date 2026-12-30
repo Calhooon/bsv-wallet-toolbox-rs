@@ -343,6 +343,10 @@ pub struct StorageSqlx {
     withheld: Arc<tokio::sync::Mutex<Option<withheld::Kept>>>,
     /// The rows the writer wrote last.
     changes: Arc<std::sync::Mutex<withheld::Changes>>,
+    /// Whether an opening could not write, or could not look for, what stands
+    /// on the ended payments: the next `createAction` does it
+    /// (`ended_roots.rs`).
+    owes_records: Arc<maintenance::Owed>,
     /// Tests only: the next process step answers busy at its first write,
     /// inside its write transaction.
     #[cfg(test)]
@@ -359,6 +363,10 @@ pub struct StorageSqlx {
     /// writer pool's hooks (a fresh connection and an idle one both).
     #[cfg(test)]
     writer_acquires: Arc<std::sync::atomic::AtomicUsize>,
+    /// Tests only: for how many milliseconds the next pass over the ended
+    /// payments waits before it says whether records are owed still.
+    #[cfg(test)]
+    pause_after_a_pass: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A second handle over the same store: every field but `writes_for` is shared
@@ -390,6 +398,7 @@ impl Clone for StorageSqlx {
             offer_clock: Arc::clone(&self.offer_clock),
             withheld: Arc::clone(&self.withheld),
             changes: Arc::clone(&self.changes),
+            owes_records: Arc::clone(&self.owes_records),
             #[cfg(test)]
             busy_next_process_action: Arc::clone(&self.busy_next_process_action),
             #[cfg(test)]
@@ -398,6 +407,8 @@ impl Clone for StorageSqlx {
             busy_next_certificate_field: Arc::clone(&self.busy_next_certificate_field),
             #[cfg(test)]
             writer_acquires: Arc::clone(&self.writer_acquires),
+            #[cfg(test)]
+            pause_after_a_pass: Arc::clone(&self.pause_after_a_pass),
         }
     }
 }
@@ -558,6 +569,7 @@ impl StorageSqlx {
             offer_clock: Default::default(),
             withheld: Default::default(),
             changes,
+            owes_records: Default::default(),
             #[cfg(test)]
             busy_next_process_action: Default::default(),
             #[cfg(test)]
@@ -566,6 +578,8 @@ impl StorageSqlx {
             busy_next_certificate_field: Default::default(),
             #[cfg(test)]
             writer_acquires,
+            #[cfg(test)]
+            pause_after_a_pass: Default::default(),
         };
         store.serve(served).await?;
         Ok(store)
