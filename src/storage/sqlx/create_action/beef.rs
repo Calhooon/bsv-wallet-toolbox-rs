@@ -656,6 +656,8 @@ pub(super) struct CoinGap {
     missing: Vec<String>,
     /// The tracker's fault, where its answer is all the coin lacks (#1091).
     fault: Option<Error>,
+    /// The payment `failed` in this wallet it stands on.
+    failed: Option<String>,
 }
 
 impl CoinGap {
@@ -668,8 +670,16 @@ impl CoinGap {
         self.fault.is_some()
     }
 
+    /// The failed payment the coin stands on, where that is its gap.
+    pub(super) fn failed(&self) -> Option<&String> {
+        self.failed.as_ref()
+    }
+
     /// The call's error where `coin` alone covers the action.
     pub(super) fn into_error(self, coin: &AllocatedChangeInput) -> Error {
+        if let Some(txid) = self.failed {
+            return Error::FailedAncestor { txid };
+        }
         self.fault.unwrap_or_else(|| Error::UnspendableCoin {
             outpoint: format!("{}.{}", coin.txid, coin.vout),
             missing: self.missing,
@@ -681,8 +691,8 @@ impl CoinGap {
 /// walked from stored bytes as `build_input_beef` walks it, is invalid.
 /// Returns the ancestors it lacks (the coin's own txid when its bytes are
 /// not stored, or when the walk reaches no proof with no input missing), with
-/// the tracker's fault where that is all it lacks, or `None` when the coin's
-/// BEEF is complete.
+/// the tracker's fault where that is all it lacks, the failed payment it stands
+/// on (`over_failed`), or `None` when the coin's BEEF is complete.
 pub(super) async fn change_coin_gap(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
@@ -690,7 +700,21 @@ pub(super) async fn change_coin_gap(
     txid: &str,
 ) -> Result<Option<CoinGap>> {
     let roots = [txid.to_string()];
-    let gap = |missing, fault| Ok(Some(CoinGap { missing, fault }));
+    let gap = |missing, fault| {
+        let failed = None;
+        Ok(Some(CoinGap {
+            missing,
+            fault,
+            failed,
+        }))
+    };
+    let stands_on = |failed| {
+        Ok(Some(CoinGap {
+            missing: Vec::new(),
+            fault: None,
+            failed: Some(failed),
+        }))
+    };
     let mut unread = Unread::new();
     let mut gathered = Gathered::of(Beef::new());
     let mut pending = vec![(txid.to_string(), 0)];
@@ -715,10 +739,21 @@ pub(super) async fn change_coin_gap(
                 .and_then(|b| fault_for_unread(&b, &unread, &roots));
             return gap(roots.to_vec(), fault);
         }
-        (Err(e), Ok(beef)) => return Err(fault_for_refusal(e, &beef, &unread, &roots)),
+        (Err(e), Ok(beef)) => {
+            return match fault_for_refusal(e, &beef, &unread, &roots) {
+                Error::FailedAncestor { txid } => stands_on(txid),
+                other => Err(other),
+            }
+        }
         (Err(e), Err(_)) => return Err(e),
     };
     prune_beef_to_roots(&mut beef, &roots)?;
+    if let Some(txid) = failed_in(&mut *conn, &beef).await? {
+        return match fault_for_unread(&beef, &unread, &roots) {
+            Some(fault) => gap(roots.to_vec(), Some(fault)),
+            None => stands_on(txid),
+        };
+    }
     // Judged in the order `to_binary` writes, as the assembly above is.
     beef.sort_txs();
     if beef.verify_valid(true).valid {

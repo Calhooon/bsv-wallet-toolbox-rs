@@ -544,7 +544,7 @@ mod sync_received {
                 any_lost_or_held: false,
                 no_confiscation: false,
             };
-            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
+            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule, &[])
                 .await
                 .unwrap();
             let mut reserved = PickReservation::new(std::sync::Arc::default());

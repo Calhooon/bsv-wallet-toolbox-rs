@@ -9,6 +9,9 @@
 //!
 //! - the assembly of `createAction`, ahead of its action's signing, whatever
 //!   its options (`create_action::beef`);
+//! - the pick and the must-spend list, of each coin's own bundle
+//!   (`change_coin_gap`), once an assembly was refused: a coin is offered and
+//!   left out whether or not a record withholds it (`contested_change`);
 //! - `signAction` and a `sendWith` that queues, of the bundle the action was
 //!   stored with ([`refuse_over_failed_on`]).
 //!
