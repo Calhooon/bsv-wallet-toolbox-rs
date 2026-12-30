@@ -955,6 +955,8 @@ async fn apply_chunk(
             count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, req.updated_at);
         }
+        let txids: Vec<&str> = reqs.iter().map(|req| req.txid.as_str()).collect();
+        super::end_record::name_aborts_on(&mut *conn, user_id, &txids).await?;
         moved.extend(standing_by_requests(&mut *conn, user_id, reqs).await?);
     }
 
@@ -1047,7 +1049,9 @@ async fn record_moved(
         .map(|(id, ..)| *id)
         .collect();
     let with = super::ended_line::With::WhatNobodyHolds;
-    let ended = super::ended_line::end_on(storage, conn, &mut line, &roots, with, now).await?;
+    // The rows it brought were recorded as they were written.
+    let why = super::end_record::Why::of(super::end_record::EndCause::NotKnown);
+    let ended = super::ended_line::end_on(storage, conn, &mut line, &roots, with, why, now).await?;
     let with_them: HashSet<i64> = ended.with_it.iter().map(|(id, _)| *id).collect();
     let mut standing = Vec::new();
     for (id, txid, status) in rows {
@@ -2153,6 +2157,17 @@ async fn upsert_output_tag(
     }
 }
 
+/// `tx` arrived `failed` on the row `local_id`, which read `from` here.
+async fn ended_by_sync_on(
+    conn: &mut SqliteConnection,
+    local_id: i64,
+    from: Option<&str>,
+    tx: &TableTransaction,
+) -> Result<()> {
+    let (txid, at) = (tx.txid.as_deref(), tx.updated_at);
+    super::end_record::ended_by_sync_on(conn, local_id, txid, from, at).await
+}
+
 async fn upsert_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -2161,7 +2176,7 @@ async fn upsert_transaction(
     // Check if exists by reference (unique per user)
     let existing = sqlx::query(
         r#"
-        SELECT transaction_id, updated_at FROM transactions
+        SELECT transaction_id, updated_at, status FROM transactions
         WHERE user_id = ? AND reference = ?
         "#,
     )
@@ -2203,6 +2218,15 @@ async fn upsert_transaction(
             if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
                 record_inputs_on(conn, txid, raw_tx).await?;
             }
+            let read: String = get(&row, "status")?;
+            match (read.as_str(), status_str) {
+                ("failed", "failed") => {}
+                ("failed", _) => {
+                    super::end_record::brought_back_on(conn, &[local_id], Utc::now()).await?;
+                }
+                (from, "failed") => ended_by_sync_on(conn, local_id, Some(from), tx).await?,
+                _ => {}
+            }
         }
 
         Ok(UpsertResult {
@@ -2237,8 +2261,13 @@ async fn upsert_transaction(
             record_inputs_on(conn, txid, raw_tx).await?;
         }
 
+        let local_id = result.last_insert_rowid();
+        if status_str == "failed" {
+            ended_by_sync_on(conn, local_id, None, tx).await?;
+        }
+
         Ok(UpsertResult {
-            local_id: result.last_insert_rowid(),
+            local_id,
             is_new: true,
         })
     }

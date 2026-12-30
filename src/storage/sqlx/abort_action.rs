@@ -61,6 +61,7 @@ use sqlx::sqlite::SqliteConnection;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
+use super::abort_recovery::AbortMark;
 use super::ended_line::{end_on, With};
 use super::held::{lost_on, Lost};
 use super::locked_inputs::LOCKED_VERDICT_UNKNOWN;
@@ -101,6 +102,7 @@ pub(super) struct TransactionRecord {
     status: String,
     is_outgoing: bool,
     pub(super) txid: Option<String>,
+    reference: String,
 }
 
 /// Which abort a transaction's status calls for.
@@ -225,7 +227,7 @@ pub(crate) async fn abort_on(
     match kind {
         AbortKind::Pending => abort_pending(storage, db_tx, &tx, &mut line, by).await,
         AbortKind::Broadcast | AbortKind::Taken => {
-            abort_broadcast(storage, db_tx, &tx, &mut line).await
+            abort_broadcast(storage, db_tx, &tx, &mut line, by).await
         }
     }
 }
@@ -247,21 +249,15 @@ async fn abort_pending(
     // Step 5: Update transaction status to 'failed', and end what is built on
     // it by its bytes alone (its coins' rows name no spender, step 3)
     let (own, with) = ([tx.transaction_id], With::WhatNobodyHolds);
-    let ended = end_on(storage, &mut db_tx, line, &own, with, Utc::now()).await?;
+    let now = Utc::now();
+    let mark = mark_of(&mut db_tx, tx, by, now).await?;
+    let ended = end_on(storage, &mut db_tx, line, &own, with, mark.why(), now).await?;
 
     // The abort's mark, which a later take reads (`abort_recovery`). It
     // names the outputs left open here: the review-status pass closes them,
     // and one that no mark names would be opened by no take.
     if let Some(txid) = tx.txid.as_deref() {
-        let open = open_outputs_of(&mut db_tx, tx.transaction_id).await?;
-        super::abort_recovery::write_abort_mark(
-            &mut db_tx,
-            txid,
-            tx.transaction_id,
-            &open,
-            Utc::now(),
-        )
-        .await?;
+        super::abort_recovery::write_abort_mark(&mut db_tx, txid, &mark, now).await?;
     }
 
     // A `noSend` transaction's request ends with its row, in this write, as
@@ -298,17 +294,22 @@ async fn abort_pending(
     Ok(AbortActionResult { aborted: true })
 }
 
-/// The outputs of `transaction_id` that are open.
-async fn open_outputs_of(
+/// The mark of the abort of `tx` by `by`: it names the outputs that are open.
+async fn mark_of(
     conn: &mut sqlx::SqliteConnection,
-    transaction_id: i64,
-) -> Result<Vec<i64>> {
-    Ok(sqlx::query_scalar(
-        "SELECT output_id FROM outputs WHERE transaction_id = ? AND spendable = 1 ORDER BY output_id",
-    )
-    .bind(transaction_id)
-    .fetch_all(&mut *conn)
-    .await?)
+    tx: &TransactionRecord,
+    by: AbortedBy,
+    now: chrono::DateTime<Utc>,
+) -> Result<AbortMark> {
+    Ok(AbortMark {
+        when: Some(now),
+        by: Some(by),
+        reference: Some(tx.reference.clone()),
+        transaction_id: Some(tx.transaction_id),
+        outputs: Some(super::end_record::open_outputs_of(conn, tx.transaction_id).await?),
+        closed: Vec::new(),
+        recovered: false,
+    })
 }
 
 /// The abort of a broadcast transaction (see the module docs).
@@ -317,6 +318,7 @@ async fn abort_broadcast(
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
     line: &mut Line,
+    by: AbortedBy,
 ) -> Result<AbortActionResult> {
     let txid = tx.txid.as_deref().ok_or_else(|| {
         Error::InvalidTransactionStatus(format!(
@@ -334,7 +336,7 @@ async fn abort_broadcast(
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
     // (`abort_recovery`).
-    let closed = open_outputs_of(&mut db_tx, tx.transaction_id).await?;
+    let mark = mark_of(&mut db_tx, tx, by, now).await?;
     sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?")
         .bind(now)
         .bind(tx.transaction_id)
@@ -342,7 +344,7 @@ async fn abort_broadcast(
         .await?;
 
     let (own, with) = ([tx.transaction_id], With::WhatNobodyHolds);
-    let ended = end_on(storage, &mut db_tx, line, &own, with, now).await?;
+    let ended = end_on(storage, &mut db_tx, line, &own, with, mark.why(), now).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
@@ -356,8 +358,7 @@ async fn abort_broadcast(
     .bind(txid)
     .execute(&mut *db_tx)
     .await?;
-    super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
-        .await?;
+    super::abort_recovery::write_abort_mark(&mut db_tx, txid, &mark, now).await?;
 
     super::storage_sqlx::commit(db_tx).await?;
 
@@ -615,7 +616,7 @@ async fn find_transaction_by_reference(
 ) -> Result<Option<TransactionRecord>> {
     let row = sqlx::query(
         r#"
-        SELECT transaction_id, status, is_outgoing, txid
+        SELECT transaction_id, status, is_outgoing, txid, reference
         FROM transactions
         WHERE user_id = ? AND reference = ?
         "#,
@@ -631,6 +632,7 @@ async fn find_transaction_by_reference(
             status: get(&row, "status")?,
             is_outgoing: get(&row, "is_outgoing")?,
             txid: get(&row, "txid")?,
+            reference: get(&row, "reference")?,
         })),
         None => Ok(None),
     }
@@ -644,7 +646,7 @@ async fn find_transaction_by_txid(
 ) -> Result<Option<TransactionRecord>> {
     let row = sqlx::query(
         r#"
-        SELECT transaction_id, status, is_outgoing, txid
+        SELECT transaction_id, status, is_outgoing, txid, reference
         FROM transactions
         WHERE user_id = ? AND txid = ?
         "#,
@@ -660,6 +662,7 @@ async fn find_transaction_by_txid(
             status: get(&row, "status")?,
             is_outgoing: get(&row, "is_outgoing")?,
             txid: get(&row, "txid")?,
+            reference: get(&row, "reference")?,
         })),
         None => Ok(None),
     }

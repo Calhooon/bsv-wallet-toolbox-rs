@@ -644,7 +644,8 @@ async fn a_request_is_kept_for_the_received_row_whatever_the_wallets_own_row_rea
 }
 
 /// The purge a host calls for its user leaves the same requests: of a payment
-/// that stands, and of one that failed.
+/// that stands, of one that failed, and of a completed one while no proof row
+/// holds its bytes.
 #[tokio::test]
 async fn a_users_own_purge_leaves_the_request_of_a_standing_payment() {
     let (c, _) = received().await;
@@ -654,7 +655,17 @@ async fn a_users_own_purge_leaves_the_request_of_a_standing_payment() {
         purge_completed: true,
         purge_failed: true,
     };
-    for (reads, there) in [("sending", true), ("failed", true), ("completed", false)] {
+    for (reads, proven, there) in [
+        ("sending", false, true),
+        ("failed", false, true),
+        ("completed", false, true),
+        ("completed", true, false),
+    ] {
+        if proven {
+            let raw = super::held_receipt_scope_tests::p_raw();
+            let bump = single_leaf_bump(P_HEIGHT, &c.p);
+            insert_proven(&c.s, &c.p, P_HEIGHT, &"0".repeat(64), &raw, &bump).await;
+        }
         sqlx::query("UPDATE transactions SET status = ? WHERE transaction_id = ?")
             .bind(reads)
             .bind(c.y_row)
@@ -664,7 +675,7 @@ async fn a_users_own_purge_leaves_the_request_of_a_standing_payment() {
         WalletStorageWriter::purge_data(&c.s, &c.y, params())
             .await
             .unwrap();
-        assert_eq!(request(&c).await.is_some(), there, "{reads}");
+        assert_eq!(request(&c).await.is_some(), there, "{reads}, {proven}");
     }
 }
 

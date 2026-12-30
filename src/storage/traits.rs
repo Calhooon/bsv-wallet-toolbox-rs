@@ -284,6 +284,16 @@ pub struct StorageProcessActionArgs {
     pub send_with: Vec<String>,
 }
 
+impl StorageProcessActionArgs {
+    /// The txid of a new action the store keeps and nobody sends: its caller
+    /// alone is given the signed bytes.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn returned_unsent(&self) -> Option<&str> {
+        let kept = self.is_new_tx && self.is_no_send && !self.is_send_with;
+        self.txid.as_deref().filter(|_| kept)
+    }
+}
+
 /// Results from processAction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

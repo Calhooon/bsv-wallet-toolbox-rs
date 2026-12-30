@@ -137,6 +137,7 @@ pub(crate) async fn complete_on_proof(
         }
         return Ok(failed);
     }
+    super::end_record::brought_back_on(conn, &failed, now).await?;
     // The inputs and the losers are read from the store's own copy of the
     // transaction that hashes to the txid; without one neither is read.
     let marked = super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;

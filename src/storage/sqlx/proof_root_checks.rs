@@ -49,6 +49,15 @@ pub(crate) async fn record_root_checked_on(
     .bind(chrono::Utc::now())
     .execute(&mut *conn)
     .await?;
+    // Kept when an earlier proof of it went (`stale_proofs`): the proof row
+    // holds the bytes again.
+    sqlx::query(
+        "DELETE FROM spenders WHERE txid = lower(?1) \
+           AND raw_tx = (SELECT raw_tx FROM proven_txs WHERE txid = ?1)",
+    )
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

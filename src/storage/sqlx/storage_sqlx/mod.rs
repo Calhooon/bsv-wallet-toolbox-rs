@@ -20,6 +20,7 @@ pub(super) mod competitors;
 mod core_tests;
 mod door_notes;
 mod labels;
+mod last_copy;
 mod list_outputs;
 mod maintenance;
 mod monitor;

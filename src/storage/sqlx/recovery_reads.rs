@@ -5,11 +5,16 @@
 //!
 //! A fact of an action ([`action_fact`]) is a "yes" or not known, never a
 //! "no": an earlier version of this crate, run on the store after this one,
-//! acts on an action and writes none of these records.
+//! acts on an action and writes none of these records. How a payment ended is
+//! [`end_of`].
 #![allow(dead_code)]
 
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sqlx::SqliteConnection;
 
+use super::end_record::EndCause;
+use super::stored_rows::get;
 use crate::error::Result;
 
 /// What a record answers.
@@ -211,4 +216,77 @@ pub(crate) async fn action_fact(
     } else {
         Recorded::Unknown
     })
+}
+
+/// Why a payment ended, as `end_record.rs` keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EndRecord {
+    pub(crate) cause: EndCause,
+    /// Of one that ended with a payment it is built on: that one's txid, and
+    /// the cause of the first end.
+    pub(crate) over: Option<String>,
+    pub(crate) because: Option<EndCause>,
+    /// What its row read before.
+    pub(crate) from: Option<String>,
+    pub(crate) at: Option<DateTime<Utc>>,
+    /// The transaction whose proof beat it, and the proof's height.
+    pub(crate) rival: Option<(String, Option<u32>)>,
+    /// The last word of each service that had one: its name, the word, when.
+    pub(crate) words: Vec<(String, String, String)>,
+    /// The word a host or a broadcaster ended it with.
+    pub(crate) told: Option<String>,
+    /// The indexes of the outputs an abort closed.
+    pub(crate) outputs: Vec<u32>,
+    /// Another store ended it, and a sync brought that.
+    pub(crate) by_sync: bool,
+}
+
+/// How the payment of the row ended: none where the row does not read
+/// `failed`, whatever is on record (an earlier version brings a payment back
+/// and clears nothing); where it does and nothing is on record, it ended and
+/// the cause is not known.
+pub(crate) async fn end_of(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+) -> Result<Option<EndRecord>> {
+    let row = sqlx::query(
+        "SELECT r.end_cause, r.ended_from, r.ended_at, r.ended_by_txid, r.ended_height, \
+           r.end_detail \
+         FROM transactions t LEFT JOIN action_records r \
+           ON r.transaction_id = t.transaction_id AND r.ended = 1 \
+         WHERE t.transaction_id = ? AND t.status = 'failed'",
+    )
+    .bind(transaction_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let detail: Option<String> = get(&row, "end_detail")?;
+    let detail: Value = detail
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let text = |of: &Value| of.as_str().map(str::to_string);
+    let list = |key: &str| detail[key].as_array().cloned().unwrap_or_default();
+    let cause: Option<String> = get(&row, "end_cause")?;
+    let height: Option<u32> = get(&row, "ended_height")?;
+    let rival: Option<String> = get(&row, "ended_by_txid")?;
+    Ok(Some(EndRecord {
+        cause: cause.map_or(EndCause::NotKnown, |word| EndCause::of(&word)),
+        over: text(&detail["over"]),
+        because: detail["because"].as_str().map(EndCause::of),
+        from: get(&row, "ended_from")?,
+        at: get(&row, "ended_at")?,
+        rival: rival.map(|txid| (txid, height)),
+        words: list("words")
+            .iter()
+            .filter_map(|word| Some((text(&word["by"])?, text(&word["said"])?, text(&word["at"])?)))
+            .collect(),
+        told: text(&detail["told"]),
+        outputs: list("outputs")
+            .iter()
+            .filter_map(|vout| u32::try_from(vout.as_u64()?).ok())
+            .collect(),
+        by_sync: detail["bySync"].as_bool().unwrap_or(false),
+    }))
 }

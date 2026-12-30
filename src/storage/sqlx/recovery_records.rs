@@ -172,6 +172,28 @@ pub(crate) async fn record_posted_of_proof_on(
     Ok(())
 }
 
+/// The signed bytes of `txid`, the user's own `noSend` payment, are about to
+/// be given to its caller, in a write that commits before they are. Evidence
+/// for a person, read by no rule: a hand-over is no take, and only a service's
+/// take, a node's word or a proof says that the network has a payment.
+pub(crate) async fn record_returned_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txid: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO action_records (transaction_id, txid, bytes_returned) \
+         SELECT transaction_id, lower(txid), 1 FROM transactions \
+         WHERE txid = ? AND +user_id = ? AND is_outgoing = 1 \
+         ON CONFLICT(transaction_id) DO UPDATE SET txid = excluded.txid, bytes_returned = 1",
+    )
+    .bind(txid)
+    .bind(user_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The transactions `beef` carries the bytes of.
 pub(crate) fn carried_whole(beef: &bsv_rs::transaction::Beef) -> Vec<String> {
     beef.txs()

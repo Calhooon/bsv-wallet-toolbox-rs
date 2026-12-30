@@ -82,7 +82,7 @@ Write operations (extends `WalletStorageReader`):
 | `relinquish_output()` | Release an output |
 | `update_transaction_status_after_broadcast()` | Update tx/proven_tx_req status after broadcast attempt; `NotFound` for a txid the store holds no transaction of |
 | `review_status()` | Review storage status, clean up aged items |
-| `purge_data()` | Remove old completed/failed records |
+| `purge_data()` | Remove what is old and held twice, never the last copy of a transaction's bytes nor what an ended payment left (`sqlx/storage_sqlx/last_copy.rs`) |
 | `begin_transaction()` | Start a new transaction scope, returns `TrxToken` |
 | `commit_transaction()` | Commit all operations under a `TrxToken` |
 | `rollback_transaction()` | Discard all operations under a `TrxToken` |
@@ -125,7 +125,7 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 | `un_fail()` | Attempt recovery of incorrectly failed transactions |
 | `review_status()` | Monitor-level status review (no AuthId required); an invalid request fails its transaction, unless it was never broadcast, and voids its created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
 | `un_fail_without_recheck()`, `review_status_without_give_back()` | The same two passes without the re-check of locked inputs, and giving no coin back (#1085); refused by the default and by a remote store |
-| `purge_data()` | Monitor-level purge (no AuthId required) |
+| `purge_data()` | Monitor-level purge (no AuthId required), by the same rule |
 | `try_acquire_task_lock()` | Acquire distributed lock for multi-instance support (default: always acquires) |
 | `release_task_lock()` | Release a previously acquired task lock (default: no-op) |
 | `update_proven_tx_req_status()` | Update proven_tx_req status (used by reorg task; default: logs warning) |
