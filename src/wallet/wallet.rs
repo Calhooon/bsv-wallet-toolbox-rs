@@ -1512,8 +1512,9 @@ where
     /// be wallet-managed change inside the offer, unspent and this user's;
     /// a received coin meets the rule a picked one does
     /// ([`WalletOptions::received_take`]: at the default a node holds its
-    /// payment; `underReceivedRule` where the host waits for the proof, or where
-    /// it arrived over a transaction with no proof and that is not checked).
+    /// payment; `underReceivedRule`, or `underReceivedRule:<txid>` for that
+    /// payment alone, where the host waits for the proof, or where it arrived
+    /// over a transaction with no proof and that is not checked).
     /// Any other is refused by name, nothing written. Empty: the
     /// offer alone, as before.
     pub async fn create_action_offering(

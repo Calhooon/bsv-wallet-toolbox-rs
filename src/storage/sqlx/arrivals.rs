@@ -2,7 +2,8 @@
 //! proof, or over proven ones alone. Kept in `action_records.over_unproven`
 //! (migration 010) and asked by `received_rule.rs`: no record is "not known",
 //! and such a payment is held as one over an unproven parent is: before its
-//! proof its coin is spent only by an action that names the rule.
+//! proof its coin is spent only by an action that names the rule
+//! for it.
 //!
 //! The receive door writes it with a row that waits for its proof. One an
 //! earlier version or a sync wrote, or whose proof was taken away, has none:
