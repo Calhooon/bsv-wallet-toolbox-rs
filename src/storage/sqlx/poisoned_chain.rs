@@ -319,8 +319,7 @@ impl StorageSqlx {
     /// `completed` one, in walk order (depth 1 first). The root itself is not
     /// included. Read-only.
     pub async fn poisoned_descendants(&self, root_txid: &str) -> Result<Vec<PoisonedTx>> {
-        let mut conn = self.pool().acquire().await?;
-        Ok(chain_on(&mut conn, root_txid).await?.built)
+        poisoned_descendants_on(&mut *self.pool().acquire().await?, root_txid).await
     }
 
     /// The unproven (or failed) transactions of this wallet whose outputs
@@ -863,6 +862,14 @@ impl Chain {
             })
             .collect()
     }
+}
+
+/// [`StorageSqlx::poisoned_descendants`], read on `conn`.
+pub(super) async fn poisoned_descendants_on(
+    conn: &mut SqliteConnection,
+    root_txid: &str,
+) -> Result<Vec<PoisonedTx>> {
+    Ok(chain_on(conn, root_txid).await?.built)
 }
 
 /// [`Chain`] of `root_txid`, read on `conn`.
