@@ -17,6 +17,7 @@ use bsv_rs::wallet::{
 };
 
 use crate::error::{Error, Result};
+use crate::services::post_answer::{Pushed, Said};
 use crate::services::WalletServices;
 use crate::storage::entities::*;
 
@@ -1888,6 +1889,32 @@ pub trait MonitorStorage: WalletStorageProvider {
     ) -> Result<bool> {
         let _ = provider;
         self.mark_transaction_rejected(txid, double_spend).await
+    }
+
+    /// A status that `provider` (a broadcast-memory provider name) pushed of
+    /// `txid`, whole: its word, its reason text, its code and the
+    /// transactions it named (`ArcadeStatusEvent::said`). A host that feeds a
+    /// stream or a webhook by itself passes every word, those that apply
+    /// nothing too. Answers what the method it stands for answers.
+    ///
+    /// A word that the network holds the transaction is
+    /// [`MonitorStorage::mark_transaction_seen_on_network_by`], a refusal
+    /// [`MonitorStorage::mark_transaction_rejected_by`], and any other
+    /// applies nothing: the default calls those two. `StorageSqlx` also
+    /// keeps the word on the record of what each service said of the payment
+    /// (#1094), where `provider` is on it.
+    async fn hear_pushed_word(&self, txid: &str, provider: &str, said: &Said) -> Result<bool> {
+        match said.pushed() {
+            Pushed::Take => {
+                self.mark_transaction_seen_on_network_by(txid, provider)
+                    .await
+            }
+            Pushed::Refusal { conflict } => {
+                self.mark_transaction_rejected_by(txid, provider, conflict)
+                    .await
+            }
+            Pushed::Nothing => Ok(false),
+        }
     }
 
     /// Queue `competitors`, the transactions a broadcaster's word names as

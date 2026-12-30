@@ -271,6 +271,25 @@ impl Said {
         refuses && stated && !self.text.as_deref().is_some_and(tells_of_a_timeout)
     }
 
+    /// What a store does with a status that a broadcaster pushed. A refusal
+    /// with 476 is not final yet: the transaction stays for the next post.
+    pub(crate) fn pushed(&self) -> Pushed {
+        match self.word {
+            Some(
+                StatusWord::SeenOnNetwork
+                | StatusWord::SeenMultipleNodes
+                | StatusWord::InABlock
+                | StatusWord::Mined
+                | StatusWord::Immutable,
+            ) => Pushed::Take,
+            Some(StatusWord::DoubleSpend) => Pushed::Refusal { conflict: true },
+            Some(StatusWord::Rejected) if self.code != Some(476) => Pushed::Refusal {
+                conflict: self.code == Some(466) || !self.competing_txs.is_empty(),
+            },
+            _ => Pushed::Nothing,
+        }
+    }
+
     /// An explorer's word, with its node's text and code where it gave them.
     pub(crate) fn of_explorer(
         word: Option<StatusWord>,
@@ -311,6 +330,20 @@ fn bounded(text: &str) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+/// What a pushed status is for the store that hears it ([`Said::pushed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pushed {
+    /// The network holds the transaction, or a block does.
+    Take,
+    /// A broadcaster's refusal: a hint, which writes no status.
+    Refusal {
+        /// Another transaction spends a coin of it.
+        conflict: bool,
+    },
+    /// It applies nothing.
+    Nothing,
 }
 
 #[cfg(test)]

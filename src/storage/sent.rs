@@ -209,26 +209,25 @@ impl HeardWord {
     }
 
     /// What `instance` answered to a question by the payment's id.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its caller is #1094's next slice, the ask by the id"
-        )
-    )]
     pub(crate) fn of_question(
         instance: &str,
         txid: &str,
         answer: &ByIdAnswer,
         at: DateTime<Utc>,
     ) -> Self {
-        let service = service(instance);
-        let (kind, written) = match answer {
-            ByIdAnswer::DoesNotHaveIt => (HeardKind::NotHere, Written::default()),
-            ByIdAnswer::CannotSay => (HeardKind::Unclear, Written::default()),
-            ByIdAnswer::Says(said) => (kind_of(service.1, said, false), said.into()),
+        let kind = match answer {
+            ByIdAnswer::DoesNotHaveIt => HeardKind::NotHere,
+            ByIdAnswer::CannotSay => HeardKind::Unclear,
+            ByIdAnswer::Says(said) => return Self::of_status(instance, txid, said, at),
         };
-        Self::new(txid, kind, written, at)
+        Self::new(txid, kind, Written::default(), at)
+    }
+
+    /// The word `said` by `instance` about a transaction that it was not just
+    /// sent: pushed, or read by the id.
+    pub(crate) fn of_status(instance: &str, txid: &str, said: &Said, at: DateTime<Utc>) -> Self {
+        let kind = kind_of(service(instance).1, said, false);
+        Self::new(txid, kind, said.into(), at)
     }
 
     /// The one place that lets a service's text and its rivals through, of a

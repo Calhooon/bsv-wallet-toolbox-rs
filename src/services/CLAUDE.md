@@ -879,6 +879,6 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   the reporting plane; proofs record `mined` for `network` (counts for every provider).
 - A double-spend word heard in a post's answer or a status read is `doubleSpend` in the memory,
   neither `rejected` nor a take: the broadcaster keeps both transactions. The ancestor goes back
-  into the package beside it. The same word pushed by an event stream still records `rejected`
-  (`mark_transaction_rejected_by`), and replaces the row.
+  into the package beside it. The same word pushed by an event stream is `doubleSpend` too
+  (`MonitorStorage::hear_pushed_word`); a `REJECTED` is `rejected`, with code 466 too.
 - No memory attached = full package, static order: nothing changes for existing callers.

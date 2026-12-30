@@ -17,6 +17,13 @@
 //! the first to report takes it away. A service with no answer when its post
 //! is over stays out until the next start, which writes that it was posted to.
 //!
+//! TWO WORDS HEARD OUTSIDE A POST join them, each of a service that is on
+//! record already, and neither touches `out` or `postedAt`: one pushed by a
+//! broadcaster's stream ([`pushed`]), and what a service answered the proof
+//! pass, asked by the id ([`asked`]). Neither moves the stamp of the request's
+//! row (`post_record::hear_on`), so another store has them with the next write
+//! that does.
+//!
 //! None of its field names is one that `abort_action::history_has_acceptance`
 //! walks. A sync carries the request's history whole: the newer copy stands,
 //! and two stores' records are not merged.
@@ -122,27 +129,88 @@ pub(super) fn report(
             continue;
         };
         posted_to(service, started);
-        let word = HeardWord::of_post(result, txid, now);
-        let kept = json!(word);
-        // What stands there and is no take, whatever it is, is not kept as one.
-        let taken = service.get("lastTake").and_then(kind_of_word);
-        let taken = taken.map_or(0, HeardKind::takes);
-        if word.kind.takes() >= taken.max(1) {
-            service["lastTake"] = kept.clone();
-        } else if taken == 0 {
-            remove(service, "lastTake");
-        }
-        if word.is_refusal() && service.get("firstRefusal").and_then(kind_of_word).is_none() {
-            service["firstRefusal"] = kept.clone();
-        }
-        service["last"] = kept;
+        say(service, &HeardWord::of_post(result, txid, now));
     }
     keep(history, services);
 }
 
-/// The kind of a word on record; none where the word does not read.
-fn kind_of_word(word: &Value) -> Option<HeardKind> {
-    HeardWord::deserialize(word).ok().map(|word| word.kind)
+/// `word` is the last answer of `service`, its last take where it says as
+/// much as the one there, and its first refusal where there is none.
+fn say(service: &mut Value, word: &HeardWord) {
+    let kept = json!(word);
+    // What stands there and is no take, whatever it is, is not kept as one.
+    let taken = word_at(service, "lastTake").map_or(0, |word| word.kind.takes());
+    if word.kind.takes() >= taken.max(1) {
+        service["lastTake"] = kept.clone();
+    } else if taken == 0 {
+        remove(service, "lastTake");
+    }
+    if word.is_refusal() && word_at(service, "firstRefusal").is_none() {
+        service["firstRefusal"] = kept.clone();
+    }
+    service["last"] = kept;
+}
+
+/// The word under `key`; none where there is none, or it does not read.
+fn word_at(service: &Value, key: &str) -> Option<HeardWord> {
+    HeardWord::deserialize(service.get(key)?).ok()
+}
+
+/// `history` with `word`, which `provider` pushed; `None` where it changes
+/// nothing: the service is not on record, or it said the same last. A stream
+/// says it all again each time it connects.
+pub(super) fn pushed(history: &str, provider: &str, word: &HeardWord) -> Option<String> {
+    hear(history, provider, word, |last| !same(last, word))
+}
+
+/// `history` with `word`, which `instance` answered to a question by the id
+/// that was asked at `asked`; `None` where it changes nothing. "I do not have
+/// it" is kept, and what it says once it has it again; any other answer is no
+/// news. One heard after the question was asked is newer, and it stands.
+pub(super) fn asked(
+    history: &str,
+    instance: &str,
+    word: &HeardWord,
+    asked: DateTime<Utc>,
+) -> Option<String> {
+    let not_here = |word: &HeardWord| word.kind == HeardKind::NotHere;
+    hear(history, instance, word, |last| {
+        let gone = last.is_some_and(not_here);
+        last.is_none_or(|last| last.at <= asked) && not_here(word) != gone
+    })
+}
+
+/// `history` with `word` of the service `name`, where the service is on
+/// record and the word `is_news` beside its last one.
+fn hear(
+    history: &str,
+    name: &str,
+    word: &HeardWord,
+    is_news: impl FnOnce(Option<&HeardWord>) -> bool,
+) -> Option<String> {
+    // Most requests of a store have no record: no parse for them.
+    if !history.contains(HEARD) {
+        return None;
+    }
+    let mut history: Map<String, Value> = serde_json::from_str(history).ok()?;
+    let service = history.get_mut(HEARD)?;
+    let service = service.get_mut(shown_name(name).as_ref())?;
+    if !service.is_object() || !is_news(word_at(service, "last").as_ref()) {
+        return None;
+    }
+    say(service, word);
+    Some(Value::Object(history).to_string())
+}
+
+/// Does `word` say what `last` did, whenever each was heard?
+fn same(last: Option<&HeardWord>, word: &HeardWord) -> bool {
+    last.is_some_and(|last| {
+        let last = HeardWord {
+            at: word.at,
+            ..last.clone()
+        };
+        last == *word
+    })
 }
 
 /// The post did not go to `name`: it is out to it no more, and a service

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bsv_wallet_toolbox_rs::services::cadence::OfferPace;
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::services::post_answer::{Said, StatusWord};
 use bsv_wallet_toolbox_rs::storage::{HeaderTrackerState, PurgeParams};
 use bsv_wallet_toolbox_rs::{
     ArcadeMonitorConfig, Monitor, MonitorOptions, MonitorStorage, StorageSqlx, TaskConfig,
@@ -106,6 +107,11 @@ async fn every_call(
         purge_completed: true,
         purge_failed: false,
     };
+    let said = Said {
+        word: Some(StatusWord::Rejected),
+        code: Some(465),
+        ..Said::default()
+    };
     let age = Duration::from_secs(61);
     let mut missed = Vec::new();
     let mut called = call_each! { mgr, active, backup, missed;
@@ -134,6 +140,7 @@ async fn every_call(
         mark_transaction_seen_on_network_by(txid, "a_provider");
         mark_transaction_rejected(txid, true);
         mark_transaction_rejected_by(txid, "a_provider", true);
+        hear_pushed_word(txid, "a_provider", &said);
         queue_competitor_proof_asks(txid, &competitors[..]);
         ingest_push_proof(txid, &[1u8, 2, 3][..], 800_000, hash);
         ask_for_proof_next(txid);
