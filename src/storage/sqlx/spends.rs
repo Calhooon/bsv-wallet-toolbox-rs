@@ -26,6 +26,11 @@ use crate::storage::sqlx::stored_rows::{fits, get, whole};
 /// A coin: its transaction's txid in lower case, and its output's number.
 pub(crate) type Outpoint = (String, u32);
 
+/// The txid every coinbase names in the place of a coin's: of no transaction,
+/// so what names it spends nothing, and two coinbases share no coin.
+pub(crate) const NO_TRANSACTION: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// A transaction of a [`Line`].
 #[derive(Debug, Clone)]
 pub(crate) struct Member {
@@ -250,7 +255,7 @@ pub(crate) const TOUCHED: &str = "\
 /// one names no source.
 pub(crate) fn coins_of(tx: &bsv_rs::transaction::Transaction) -> Result<Option<String>> {
     let coins = super::competitor_proof::inputs_of(tx);
-    Ok((coins.len() == tx.inputs().len())
+    Ok(super::competitor_proof::names_every_source(tx)
         .then(|| serde_json::to_string(&coins))
         .transpose()?)
 }
