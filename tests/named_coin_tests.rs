@@ -13,16 +13,19 @@ mod standing;
 
 use bsv_rs::transaction::{Beef, MerklePath};
 use bsv_rs::wallet::*;
-use bsv_wallet_toolbox_rs::WalletStorageWriter;
+use bsv_wallet_toolbox_rs::{MonitorStorage, WalletStorageWriter};
 use common::{anyone_lock, anyone_unlock};
 use spenders::*;
 use standing::*;
 
-/// The calls that name a coin: never sent, made and not signed, sent.
-const CALLS: [(&str, bool, bool); 3] = [
-    ("noSend", true, true),
-    ("not signed", false, false),
-    ("by default", false, true),
+/// The calls that name a coin: never sent, made and not signed, sent later,
+/// and sent at once, as a call that says nothing of it is. Each by `noSend`,
+/// `signAndProcess` and `acceptDelayedBroadcast`.
+const CALLS: [(&str, bool, bool, Option<bool>); 4] = [
+    ("noSend", true, true, None),
+    ("not signed", false, false, None),
+    ("delayed", false, true, Some(true)),
+    ("by default", false, true, None),
 ];
 
 /// Every row of the store that a call writes.
@@ -40,11 +43,24 @@ async fn written(scene: &Scene) -> (i64, i64, i64, i64) {
 /// What `createAction` answers of the coin `vout` of `txid`, whose maker
 /// `beef` brings, in each of [`CALLS`].
 async fn naming(scene: &Scene, txid: &str, vout: u32, beef: Option<&Beef>) -> Vec<String> {
+    naming_to_pay(scene, txid, vout, beef, 300).await
+}
+
+/// [`naming`] by an action that pays `satoshis`: above what the coin holds,
+/// the wallet's change pays the rest.
+async fn naming_to_pay(
+    scene: &Scene,
+    txid: &str,
+    vout: u32,
+    beef: Option<&Beef>,
+    satoshis: u64,
+) -> Vec<String> {
     let mut said = Vec::new();
-    for (call, no_send, sign) in CALLS {
-        let mut args = payment_of(300, no_send, sign);
+    for (call, no_send, sign, delayed) in CALLS {
+        let mut args = payment_of(satoshis, no_send, sign);
         args.input_beef = beef.map(|beef| beef.clone().to_binary().unwrap());
         let options = args.options.as_mut().unwrap();
+        options.accept_delayed_broadcast = delayed;
         options.trust_self = Some(TrustSelf::Known);
         args.inputs = Some(vec![CreateActionInput {
             outpoint: Outpoint::new(txid.parse().unwrap(), vout),
@@ -62,6 +78,9 @@ async fn naming(scene: &Scene, txid: &str, vout: u32, beef: Option<&Beef>) -> Ve
                     (None, txid) => txid.unwrap().to_string(),
                 };
                 // Or the next call would find the coin spent.
+                if call == "by default" {
+                    scene.nobody_has(&reference).await;
+                }
                 try_abort(&scene.w, &reference).await.unwrap();
                 "given".to_string()
             }
@@ -81,6 +100,62 @@ fn all_say(said: &[String], word: &str) {
         said.iter().all(|said| said.contains(word)),
         "{word}: {said:#?}"
     );
+}
+
+fn all_given(said: &[String]) {
+    assert!(said.iter().all(|said| said == "given"), "{said:#?}");
+}
+
+/// Given to each call that posts nothing itself. One that posts at once is
+/// refused at the start of its post, by the rule of every post: its bundle
+/// carries whole a payment that reads `failed` here.
+fn all_given_but_the_post(said: &[String]) {
+    let (post, given) = said.split_last().unwrap();
+    all_given(given);
+    assert!(post.contains(ENDED), "{post}");
+}
+
+/// The proof of the payment `at` is checked, and not as deep as the store asks:
+/// kept for later.
+async fn proof_kept_for_later(scene: &Scene, at: usize) {
+    let gate = MonitorStorage::set_max_acceptable_proof_height(&scene.store, HEIGHT);
+    gate.await.unwrap();
+    let (height, block) = (HEIGHT + 70, "cc".repeat(32));
+    let path = MerklePath::from_coinbase_txid(scene.paid[at].txid(), height);
+    let path = path.to_binary().unwrap();
+    let txid = scene.txid(at);
+    let kept = scene
+        .store
+        .ingest_merkle_proof(&txid, &path, height, &block, None);
+    let kept = format!("{:?}", kept.await.unwrap());
+    assert!(kept.starts_with("DeferredAbove"), "{kept}");
+}
+
+/// The store holds a checked proof of the payment `at`, and no row of it.
+async fn proven_with_no_row(scene: &Scene, at: usize) {
+    let height = HEIGHT + 80;
+    let path = MerklePath::from_coinbase_txid(scene.paid[at].txid(), height);
+    let txid = scene.txid(at);
+    // A block of one transaction: its root is the transaction's own hash.
+    sqlx::query(
+        "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+         VALUES (?1, ?2, 0, ?3, ?1, ?4, ?5)",
+    )
+    .bind(&txid)
+    .bind(height)
+    .bind("cc".repeat(32))
+    .bind(path.to_binary().unwrap())
+    .bind(scene.paid[at].to_binary())
+    .execute(scene.store.writer())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO proof_root_checks (txid, height, merkle_root) VALUES (?1, ?2, ?1)")
+        .bind(&txid)
+        .bind(height)
+        .execute(scene.store.writer())
+        .await
+        .unwrap();
+    assert!(!scene.holds(at).await);
 }
 
 const WAITS: &str = "spends an input that another transaction of the wallet spends";
@@ -206,4 +281,56 @@ async fn a_coin_of_what_stands_on_an_ended_payment_is_refused_with_a_row_or_with
     all_say(&outside, WAITS);
     all_say(&on_it, WAITS);
     all_say(&basket, WAITS);
+}
+
+/// A payment that ended beside another of its coin, and whose proof the store
+/// checked since, one it keeps until it is as deep as it asks: its output is
+/// given from the check on, with no wait for the depth.
+#[tokio::test]
+async fn a_coin_of_an_ended_payment_is_given_once_a_proof_of_it_is_checked() {
+    let mut scene = Scene::new().await;
+    let ended = scene.received(&[1], &[]).await;
+    scene.received(&[1], &[]).await;
+    scene.ends(ended).await;
+    let (txid, beef) = (scene.txid(ended), scene.bundle(ended));
+    println!("ended, no proof of it checked");
+    let before = naming(&scene, &txid, 1, Some(&beef)).await;
+    proof_kept_for_later(&scene, ended).await;
+    assert_eq!(word(&scene.store, &txid).await, "failed");
+    println!("ended, its proof checked and kept for later");
+    let checked = naming(&scene, &txid, 1, Some(&beef)).await;
+    println!("a coin of one built on it, which the call brings");
+    let child = scene.made(&[], &[ended]);
+    let (child, beef) = (scene.txid(child), scene.bundle(child));
+    let below = naming(&scene, &child, 1, Some(&beef)).await;
+    all_say(&before, ENDED);
+    all_given_but_the_post(&checked);
+    all_given_but_the_post(&below);
+}
+
+/// A transaction the store holds a checked proof of and no row, brought by a
+/// bundle that knows nothing of the proof and carries what it was built on: it
+/// needs nothing of that one, which ended here, or waits.
+#[tokio::test]
+async fn a_coin_whose_maker_is_proven_here_is_given_whatever_it_was_built_on() {
+    for ended in [true, false] {
+        let mut scene = a_pair().await;
+        if ended {
+            scene.ends(1).await;
+        }
+        let maker = scene.made(&[], &[1]);
+        let (txid, beef) = (scene.txid(maker), scene.bundle(maker));
+        println!("no proof of it, what it is built on ended: {ended}");
+        let before = naming(&scene, &txid, 1, Some(&beef)).await;
+        proven_with_no_row(&scene, maker).await;
+        println!("a checked proof of it");
+        let proven = naming(&scene, &txid, 1, Some(&beef)).await;
+        if ended {
+            all_say(&before, ENDED);
+            all_given_but_the_post(&proven);
+        } else {
+            all_say(&before, WAITS);
+            all_given(&proven);
+        }
+    }
 }
