@@ -12,16 +12,21 @@
 //! - the pick and the must-spend list, of each coin's own bundle
 //!   (`change_coin_gap`), once an assembly was refused: a coin is offered and
 //!   left out whether or not a record withholds it (`contested_change`);
-//! - `signAction` and a `sendWith` that queues, of the bundle the action was
-//!   stored with ([`refuse_over_failed_on`]);
+//! - `signAction` and every action a `sendWith` names, of the bundle the action
+//!   was stored with ([`refuse_over_failed_on`]);
 //! - the status review, of an action no broadcaster was given
 //!   ([`StorageSqlx::end_unsent_over_failed`]).
+//!
+//! `createAction` asks twice, and needs both. Asked ahead of the write lock, a
+//! refusal waits for no writer and the pick may take another coin; asked again
+//! under it, a payment that failed between the two is not signed over.
 //!
 //! A post asks the same of what its bytes carry, in the write of its start
 //! (`post_record`).
 //!
 //! It reads the word `failed` alone. A proof outranks it: what is proven needs
-//! none of its ancestors, so they are not in the bundle. No other word does,
+//! none of its ancestors, so a bundle written before the proof came is cut at
+//! it ([`cut_at_proofs`]) before anything is refused. No other word does,
 //! and none stands for it: neither a broadcaster's nor a request's.
 
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -184,8 +189,8 @@ pub(super) async fn refuse_over_failed_on(
 /// An action that waits to be signed or sent, as the review reads it.
 type Waiting = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// The actions of this wallet that wait to be signed or sent. One a caller
-/// holds with `noSend` is not among them: its host sends it or aborts it.
+/// The actions of this wallet that wait to be signed or sent. One signed with
+/// `noSend` is not among them: its host sends it or aborts it.
 const WAITING_SQL: &str = "\
     SELECT transaction_id FROM transactions \
     WHERE status IN ('unsigned', 'unprocessed', 'sending') AND is_outgoing = 1 \

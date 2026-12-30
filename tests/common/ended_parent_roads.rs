@@ -16,6 +16,7 @@ use bsv_rs::script::Script;
 use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput};
 use bsv_rs::wallet::*;
 use bsv_rs::Txid;
+use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet};
 
 use sqlx::Connection;
@@ -41,7 +42,7 @@ pub const KEPT: i64 = 6;
 pub const KEEP: &str =
     "INSERT INTO output_baskets (basket_id, user_id, name) VALUES (9, 1, 'kept'); \
      UPDATE outputs SET change = 0, basket_id = 9, purpose = '', provided_by = 'you' \
-     WHERE output_id = 6;";
+     WHERE output_id = (SELECT CASE WHEN MAX(output_id) = 8 THEN 6 ELSE 10 END FROM outputs);";
 
 /// The records of P's second coin cannot be written.
 pub const FAULT: &str = "CREATE TRIGGER planted BEFORE INSERT ON monitor_events \
@@ -72,6 +73,12 @@ pub struct Run {
     pub w: W,
     /// What the caller carries beside a coin it names.
     pub bundle: Option<Vec<u8>>,
+    /// How many payments the scene was made with: FUND, P, C and G, and D where
+    /// the chain is of three.
+    pub made: i64,
+    /// Of the last payment of the chain, C or D: the coin kept in a basket, and
+    /// its larger coin of change.
+    pub last: [i64; 2],
 }
 
 /// What a caller was handed.
@@ -103,7 +110,11 @@ pub fn plain(satoshis: u64) -> CreateActionArgs {
 
 impl Run {
     pub async fn over(store: StorageSqlx) -> Self {
-        let w: W = Wallet::new(Some(root()), store.clone(), unspent())
+        Self::over_with(store, unspent()).await
+    }
+
+    pub async fn over_with(store: StorageSqlx, services: MockWalletServices) -> Self {
+        let w: W = Wallet::new(Some(root()), store.clone(), services)
             .await
             .unwrap();
         store.set_chain_tracker(Arc::new(Headers)).await;
@@ -114,10 +125,13 @@ impl Run {
             store,
             w,
             bundle: None,
+            made: 4,
+            last: [KEPT, OF_C],
         }
     }
 
-    /// Each transaction's txid and its name: FUND, P, C and G, then T1, T2, ...
+    /// Each transaction's txid and its name: FUND, P, C and G (and D), then T1,
+    /// T2, ...
     async fn names(&self) -> BTreeMap<String, String> {
         let rows: Vec<Option<String>> =
             sqlx::query_scalar("SELECT txid FROM transactions ORDER BY transaction_id")
@@ -126,7 +140,8 @@ impl Run {
                 .unwrap();
         let name = |at: usize| match at {
             0..=3 => ["FUND", "P", "C", "G"][at].to_string(),
-            _ => format!("T{}", at - 3),
+            4 if self.made == 5 => "D".to_string(),
+            _ => format!("T{}", at as i64 + 1 - self.made),
         };
         let named = rows.into_iter().enumerate();
         named
@@ -307,9 +322,10 @@ impl Run {
 
     /// The abort of the newest action.
     pub async fn abort_last(&self) -> String {
-        let last = "SELECT reference FROM transactions WHERE transaction_id > 4 \
+        let last = "SELECT reference FROM transactions WHERE transaction_id > ? \
                     ORDER BY transaction_id DESC LIMIT 1";
         let last: Option<String> = sqlx::query_scalar(last)
+            .bind(self.made)
             .fetch_optional(self.store.pool())
             .await
             .unwrap();
@@ -322,16 +338,20 @@ impl Run {
     /// Each action of this version: its word, its request's, and the coins it
     /// holds, each by its maker's name and its output.
     pub async fn stands(&self) -> String {
-        let names = "CASE maker.transaction_id WHEN 1 THEN 'FUND' WHEN 2 THEN 'P' WHEN 3 THEN 'C' \
-                     WHEN 4 THEN 'G' ELSE 'T' || (maker.transaction_id - 4) END";
+        let made = self.made;
+        let d = if made == 5 { "WHEN 5 THEN 'D' " } else { "" };
+        let names = format!(
+            "CASE maker.transaction_id WHEN 1 THEN 'FUND' WHEN 2 THEN 'P' WHEN 3 THEN 'C' \
+                     WHEN 4 THEN 'G' {d}ELSE 'T' || (maker.transaction_id - {made}) END"
+        );
         let sql = format!(
-            "SELECT 'T' || (t.transaction_id - 4) || ' ' || t.status || '/' || \
+            "SELECT 'T' || (t.transaction_id - {made}) || ' ' || t.status || '/' || \
              COALESCE((SELECT r.status FROM proven_tx_reqs r WHERE r.txid = t.txid), 'none') \
              || ' holds ' || COALESCE((SELECT group_concat(coin, ' ') FROM \
                (SELECT {names} || '.' || o.vout AS coin FROM outputs o \
                 JOIN transactions maker ON maker.transaction_id = o.transaction_id \
                 WHERE o.spent_by = t.transaction_id ORDER BY o.output_id)), 'nothing') \
-             FROM transactions t WHERE t.transaction_id > 4 ORDER BY t.transaction_id"
+             FROM transactions t WHERE t.transaction_id > {made} ORDER BY t.transaction_id"
         );
         let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_all(self.store.pool())
@@ -409,7 +429,7 @@ impl Run {
             "SELECT txid, vout, satoshis, locking_script, derivation_prefix, derivation_suffix \
              FROM outputs WHERE output_id = ?",
         )
-        .bind(KEPT)
+        .bind(self.last[0])
         .fetch_one(self.store.pool())
         .await
         .unwrap();
@@ -504,7 +524,10 @@ impl Run {
             "delayed" => self.create(args(satoshis, false, true, true)).await,
             "must spend noSend" | "must spend" => {
                 let args = args(satoshis, road.ends_with("noSend"), true, false);
-                self.offering(args, &[KEPT, OF_C, OF_G], &[OF_C]).await
+                {
+                    let [kept, of] = self.last;
+                    self.offering(args, &[kept, of, OF_G], &[of]).await
+                }
             }
             _ => unreachable!("{road}"),
         };
@@ -635,4 +658,32 @@ pub fn same(rows: &[String], review: &str, expected: &str) {
 pub fn of(sql: &str) -> String {
     let txid = |id| format!("(SELECT txid FROM transactions WHERE transaction_id = {id})");
     sql.replace("{P}", &txid(2)).replace("{C}", &txid(3))
+}
+
+/// The chain of three while P stands: D, posted, spends both of C's coins, and
+/// what an action would spend is D's change.
+pub async fn three_standing() -> (File, Run) {
+    let (file, mut run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    let args = args(SMALL, false, true, false);
+    let d = run.offering(args, &[KEPT, OF_C], &[KEPT, OF_C]).await;
+    assert!(d.txid.is_some(), "{}", d.answer);
+    run.made = 5;
+    run.last = [10, 11];
+    run.calls();
+    (file, run)
+}
+
+/// The chain of three where P reads `failed`, no record is there and `sql` is
+/// run over the store, opened again.
+pub async fn scene_of_three(sql: &str) -> (File, Run) {
+    let (file, standing) = three_standing().await;
+    let (made, last) = (standing.made, standing.last);
+    close(standing.store).await;
+    let failed = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2; \
+                  DELETE FROM monitor_events WHERE event = 'inputHeldByAnother';";
+    write_in(&file, &format!("{failed}{sql}")).await;
+    let mut run = Run::over(file.opened().await).await;
+    (run.made, run.last) = (made, last);
+    (file, run)
 }
