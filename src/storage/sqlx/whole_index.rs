@@ -125,7 +125,7 @@ fn next_sql(table: &str, id: &str) -> String {
     )
 }
 
-pub(super) async fn set_on(conn: &mut SqliteConnection, key: &str, value: i64) -> Result<()> {
+async fn set_on(conn: &mut SqliteConnection, key: &str, value: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO monitor_state (key, value) VALUES (?, ?) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",

@@ -5,30 +5,38 @@
 //! stand (`contested_change`). An earlier one recorded those alone whose coin
 //! the store holds a row of, or none, and counts and offers both. So the first
 //! opening reads the index of inputs (`tx_inputs`) through for each coin that
-//! more than one transaction names, and records those of them that stand. A
-//! mark (`monitor_state`) says that this is done, and every later opening
-//! reads the mark alone. Of the bytes an earlier version writes after that, an
+//! more than one transaction names, and for each that an action not signed yet
+//! holds by its row and another names, and records those of them that stand. A
+//! mark says that this is done, and every later opening reads the mark alone.
+//! It is a row of `monitor_events`, beside the records it speaks of: whatever
+//! empties that table takes it too (an earlier version's `destroy` leaves
+//! `monitor_state` and the index). Of the bytes an earlier version writes after that, an
 //! opening records the pairs as it indexes them (`unread_bytes::read_on`).
 //! Where the whole index is read in again the mark is taken away.
 //!
 //! NOT FOUND: a pair an earlier version made since the mark by bringing back a
-//! payment that had failed, whose bytes were indexed before.
+//! payment that had failed, whose bytes were indexed before. The write that
+//! brings it back is that version's, which leaves no record and moves nothing
+//! an opening reads but the row's stamp. This version records it once either
+//! of the two is written again, or where `StorageSqlx::index_inputs_again` is
+//! called, which takes the mark away.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::SqliteConnection;
 
+use super::super::contested_change;
 use super::super::spends::{who_spends, Outpoint, Spender, NO_TRANSACTION};
 use super::super::stored_rows::{fits, get, Unreadable};
-use super::super::{contested_change, whole_index};
 use super::{commit, Result, StorageSqlx};
 
-/// The `monitor_state` key that is there once the index was read through.
-const LOOKED_FOR: &str = "shared_coins_recorded";
+/// The `monitor_events` name of the row that is there once the index was read
+/// through. Neither purge deletes it.
+pub(in crate::storage::sqlx) const LOOKED_FOR: &str = "sharedCoinsRecorded";
 
 /// Whether the index is still to be read through: it holds something, and no
 /// mark says that it was.
-const TO_LOOK_FOR: &str = "SELECT NOT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?) \
+const TO_LOOK_FOR: &str = "SELECT NOT EXISTS (SELECT 1 FROM monitor_events WHERE event = ?) \
     AND EXISTS (SELECT 1 FROM tx_inputs)";
 
 /// The coins more than one transaction names, in the order of the index's own
@@ -37,11 +45,22 @@ const NAMED_TWICE: &str = "SELECT source_txid, source_vout FROM tx_inputs \
     WHERE vin IS NOT NULL AND source_txid NOT IN ('', ?) \
     GROUP BY source_txid, source_vout HAVING COUNT(*) > 1";
 
+/// The actions with no bytes that stand and hold, by its row, a coin a
+/// transaction names: each with its user and the coin. What such a one spends
+/// is in no index.
+const HELD_UNSIGNED: &str = "\
+    SELECT DISTINCT t.transaction_id, t.user_id, i.source_txid, i.source_vout FROM transactions t \
+      CROSS JOIN outputs o ON o.spent_by = t.transaction_id \
+      CROSS JOIN transactions maker ON maker.transaction_id = o.transaction_id \
+      CROSS JOIN tx_inputs i ON i.source_txid = lower(maker.txid) AND i.source_vout = o.vout \
+    WHERE t.status IN ('unsigned', 'unprocessed') AND COALESCE(length(t.raw_tx), 0) = 0 \
+      AND t.proven_tx_id IS NULL AND i.vin IS NOT NULL";
+
 /// The index is to be read through again at this opening.
 pub(in crate::storage::sqlx) async fn look_for_shared_coins_again_on(
     conn: &mut SqliteConnection,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+    sqlx::query("DELETE FROM monitor_events WHERE event = ?")
         .bind(LOOKED_FOR)
         .execute(conn)
         .await?;
@@ -92,7 +111,8 @@ impl StorageSqlx {
         if none && !left.is_empty() {
             return Ok(());
         }
-        match self.write_the_shared(left).await {
+        // The mark alone waits for no other writer.
+        match self.write_the_shared(left, !none).await {
             // With no pair nothing is withheld that should be: a store that
             // cannot be written now is read through again at the next opening.
             Err(why) if none => {
@@ -104,8 +124,13 @@ impl StorageSqlx {
     }
 
     /// The write: what is shared is read again under its lock.
-    async fn write_the_shared(&self, left: &mut Unreadable) -> Result<()> {
+    async fn write_the_shared(&self, left: &mut Unreadable, waits: bool) -> Result<()> {
         let mut writer = self.impatient_writer().await?;
+        if !waits {
+            sqlx::query("PRAGMA busy_timeout = 0")
+                .execute(&mut *writer)
+                .await?;
+        }
         let mut write = self.begin_at_opening(&mut writer).await?;
         *left = Unreadable::default();
         let now = chrono::Utc::now();
@@ -113,7 +138,13 @@ impl StorageSqlx {
             contested_change::record_shared_on(&mut write, user_id, spending, now).await?;
         }
         if left.is_empty() {
-            whole_index::set_on(&mut write, LOOKED_FOR, 1).await?;
+            sqlx::query(
+                "INSERT INTO monitor_events (event, created_at, updated_at) VALUES (?1, ?2, ?2)",
+            )
+            .bind(LOOKED_FOR)
+            .bind(now)
+            .execute(&mut *write)
+            .await?;
         }
         commit(write).await
     }
@@ -136,10 +167,30 @@ async fn shared_on(
             Err(why) => left.leave(format!("a coin of the index of inputs is left: {why}")),
         }
     }
-    let mut shared = BTreeMap::new();
+    let mut shared: BTreeMap<i64, Vec<(i64, Outpoint)>> = BTreeMap::new();
+    let held = sqlx::query(HELD_UNSIGNED).fetch_all(&mut *conn).await?;
+    let mut held_by: BTreeMap<(i64, Outpoint), i64> = BTreeMap::new();
+    for row in &held {
+        let read = |row| -> Result<(i64, Outpoint, i64)> {
+            Ok((
+                get(row, "user_id")?,
+                coin_of(row)?,
+                get(row, "transaction_id")?,
+            ))
+        };
+        match read(row) {
+            Ok((user_id, coin, by)) => {
+                coins.push(coin.clone());
+                held_by.insert((user_id, coin), by);
+            }
+            Err(why) => left.leave(format!("a coin an action holds is left: {why}")),
+        }
+    }
     if coins.is_empty() {
         return Ok(shared);
     }
+    coins.sort_unstable();
+    coins.dedup();
     let users: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM users ORDER BY user_id")
         .fetch_all(&mut *conn)
         .await?;
@@ -148,14 +199,18 @@ async fn shared_on(
         match who_spends(conn, user_id, &coins, None).await {
             Ok(spenders) => {
                 for (coin, spenders) in coins.iter().zip(spenders) {
-                    spending.extend(pairs(coin, &spenders));
+                    let held = held_by.get(&(user_id, coin.clone()));
+                    spending.extend(pairs(coin, &spenders, held));
                 }
             }
             // One row on the way of one coin: the others are asked one by one.
             Err(_) => {
                 for coin in &coins {
                     match who_spends(conn, user_id, std::slice::from_ref(coin), None).await {
-                        Ok(mut spenders) => spending.extend(pairs(coin, &spenders.remove(0))),
+                        Ok(mut spenders) => {
+                            let held = held_by.get(&(user_id, coin.clone()));
+                            spending.extend(pairs(coin, &spenders.remove(0), held));
+                        }
                         Err(why) => {
                             let (txid, vout) = coin;
                             left.leave(format!("the coin {txid}.{vout} is left: {why}"));
@@ -177,12 +232,15 @@ fn coin_of(row: &sqlx::sqlite::SqliteRow) -> Result<Outpoint> {
     Ok((txid, vout))
 }
 
-/// Each of the `spenders` with the `coin`, where it is more than one.
-fn pairs(coin: &Outpoint, spenders: &[Spender]) -> Vec<(i64, Outpoint)> {
-    let shared = spenders.iter().filter(|_| spenders.len() > 1);
-    shared
-        .map(|spender| (spender.transaction_id, coin.clone()))
-        .collect()
+/// Each of the `spenders` with the `coin`, and the action not signed that
+/// holds it, where they are more than one.
+fn pairs(coin: &Outpoint, spenders: &[Spender], held: Option<&i64>) -> Vec<(i64, Outpoint)> {
+    let spenders = spenders.iter().map(|spender| spender.transaction_id);
+    let all: BTreeSet<i64> = spenders.chain(held.copied()).collect();
+    if all.len() < 2 {
+        return Vec::new();
+    }
+    all.into_iter().map(|by| (by, coin.clone())).collect()
 }
 
 #[cfg(test)]

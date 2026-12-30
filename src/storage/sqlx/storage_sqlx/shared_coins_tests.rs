@@ -98,7 +98,7 @@ impl Left {
         let ids = "SELECT DISTINCT json_extract(details, '$.transactionId') FROM monitor_events \
                    WHERE event = 'inputHeldByAnother' ORDER BY 1";
         let ids = sqlx::query_scalar(ids).fetch_all(self.store.pool());
-        let mark = "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?)";
+        let mark = "SELECT EXISTS (SELECT 1 FROM monitor_events WHERE event = ?)";
         let mark = sqlx::query_scalar(mark).bind(LOOKED_FOR);
         let mark = mark.fetch_one(self.store.pool());
         (ids.await.unwrap(), mark.await.unwrap())
@@ -222,4 +222,137 @@ async fn what_an_earlier_version_stores_later_is_looked_at() {
         .await;
     left.opened().await;
     assert_eq!(left.recorded().await, (vec![one, other], true));
+}
+
+/// An earlier version's `destroy` empties `monitor_events` and leaves
+/// `monitor_state` and the index: the mark goes with the records it speaks of,
+/// and the next opening looks again.
+#[tokio::test]
+async fn the_mark_goes_with_the_records_it_speaks_of() {
+    let left = left().await;
+    let (one, _) = left.paid(&[coin(1)], 1_000, "unproven").await;
+    let (other, _) = left.paid(&[coin(1)], 1_001, "unproven").await;
+    left.opened().await;
+    left.run("DELETE FROM monitor_events").await;
+    left.opened().await;
+    assert_eq!(left.recorded().await, (vec![one, other], true));
+}
+
+/// An action an earlier version started and did not sign holds its coin by the
+/// coin's row alone; a received payment spends that coin by its bytes.
+#[tokio::test]
+async fn an_action_not_signed_beside_a_received_payment_is_a_pair() {
+    let left = left().await;
+    let (_, txid) = left.paid(&[coin(1)], 1_000, "unproven").await;
+    let (paid, _) = left.paid(&[(txid, 0)], 1_001, "unproven").await;
+    left.run(
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, \
+         lock_time, description) SELECT user_id, 'unsigned', 'ours', 1, 0, 1, 0, 'started' FROM users",
+    )
+    .await;
+    left.run(
+        "UPDATE outputs SET spendable = 0, spent_by = (SELECT transaction_id FROM transactions \
+         WHERE reference = 'ours') WHERE satoshis = 1000",
+    )
+    .await;
+    left.opened().await;
+    assert_eq!(left.recorded().await, (vec![paid, paid + 1], true));
+}
+
+/// Beside a locked store an opening waits once where there is a pair to
+/// record, and not at all where there is none or the mark is there.
+#[tokio::test]
+async fn beside_a_locked_store_the_look_waits_only_for_a_pair() {
+    for (pair, marked) in [(false, false), (true, false), (true, true)] {
+        let left = left().await;
+        left.paid(&[coin(1)], 1_000, "unproven").await;
+        if pair {
+            left.paid(&[coin(1)], 1_001, "unproven").await;
+        }
+        if marked {
+            left.store.record_shared_coins().await;
+        }
+        let url = format!("sqlite:{}", left.path);
+        let mut writer = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        let begin = sqlx::query("BEGIN IMMEDIATE").execute(&mut writer);
+        begin.await.unwrap();
+        let from = std::time::Instant::now();
+        left.store.record_shared_coins().await;
+        let waited = from.elapsed().as_millis();
+        println!("a pair {pair}, the mark {marked}: {waited} ms");
+        let waits = pair && !marked;
+        assert_eq!(waited >= 200, waits, "{waited} ms");
+        assert!(waited < 450, "once: {waited} ms");
+        assert_eq!(left.recorded().await.1, marked);
+        writer.close().await.unwrap();
+    }
+}
+
+/// The transactions withheld.
+async fn withheld(left: &Left) -> Vec<i64> {
+    let mut conn = left.store.pool().acquire().await.unwrap();
+    let makers =
+        crate::storage::sqlx::contested_change::withheld_makers_on(&mut conn, left.user_id);
+    let makers = makers.await.unwrap().map(|(makers, _)| makers);
+    makers.unwrap_or_default().into_keys().collect()
+}
+
+/// No bytes that can be mined spend a coin beside a coin of what spends it: the
+/// child waits, and the parent, though it came later, is offered.
+#[tokio::test]
+async fn a_child_that_spends_the_coin_its_parent_spends_waits_alone() {
+    let left = left().await;
+    let parent = spending(&[coin(1)], 1_000).id();
+    let ours = [coin(1), (parent, 0)];
+    let (child, _) = left.paid(&ours, 1_001, "unproven").await;
+    left.paid(&[coin(1)], 1_000, "unproven").await;
+    left.opened().await;
+    assert_eq!(withheld(&left).await, [child]);
+}
+
+/// A coin recorded by its place, before the store held its row, and by its row
+/// since is one coin.
+#[tokio::test]
+async fn a_coin_recorded_by_its_place_and_by_its_row_is_one() {
+    let left = left().await;
+    let (_, txid) = left.paid(&[coin(1)], 1_000, "unproven").await;
+    left.paid(&[(txid.clone(), 0)], 1_001, "unproven").await;
+    let (later, _) = left.paid(&[(txid, 0)], 1_002, "unproven").await;
+    left.opened().await;
+    assert_eq!(withheld(&left).await, [later]);
+    left.run(
+        "UPDATE monitor_events SET details = (SELECT json_object('transactionId', \
+           json_extract(details, '$.transactionId'), 'coin', json_array(txid, 0)) \
+           FROM outputs WHERE satoshis = 1000) \
+         WHERE event_id = (SELECT MIN(event_id) FROM monitor_events \
+           WHERE event = 'inputHeldByAnother')",
+    )
+    .await;
+    let mut conn = left.store.pool().acquire().await.unwrap();
+    let judged =
+        crate::storage::sqlx::contested_change::coins_recorded(&mut conn, left.user_id).await;
+    assert_eq!(judged, 1);
+    drop(conn);
+    assert_eq!(withheld(&left).await, [later]);
+}
+
+/// The time of a first word is kept whatever the case of the letters of the
+/// txid a row was written with.
+#[tokio::test]
+async fn a_first_word_is_kept_of_a_txid_in_capitals() {
+    let left = left().await;
+    let (_, txid) = left.paid(&[coin(1)], 1_000, "unproven").await;
+    left.paid(&[coin(1)], 1_001, "unproven").await;
+    left.opened().await;
+    left.run("UPDATE transactions SET txid = upper(txid)").await;
+    for word in ["seen", "unknown"] {
+        let heard = left.store.record_broadcast_seen(&txid, "a node", word);
+        heard.await.unwrap();
+    }
+    let kept = "SELECT key FROM monitor_state WHERE key LIKE 'first_node_word:%'";
+    let kept: Vec<String> = sqlx::query_scalar(kept)
+        .fetch_all(left.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(kept, [format!("first_node_word:{txid}")]);
 }

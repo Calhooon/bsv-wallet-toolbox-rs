@@ -24,7 +24,7 @@ use super::StorageSqlx;
 use crate::error::Result;
 use crate::storage::sqlx::amounts::IS_COIN;
 use crate::storage::sqlx::contested_change::{
-    said_on, withheld_from_on, ReadFrom, Written, ANY_RECORD,
+    said_on, withheld_from_on, Makers, ReadFrom, Written, ANY_RECORD,
 };
 
 /// How long a read waits for the writer. The tests say what is kept once the
@@ -120,11 +120,13 @@ pub(super) async fn tell_changes(
     Ok(())
 }
 
-/// The change of one user withheld at one moment of the store.
+/// What is withheld from one user at one moment of the store.
 #[derive(Default)]
-pub(super) struct Withheld {
-    /// Its outputs, by number.
+pub(in crate::storage::sqlx) struct Withheld {
+    /// The outputs, by number.
     pub ids: Vec<i64>,
+    /// The transactions, each with who holds the coin it lost.
+    pub makers: Makers,
     /// How many of them a listing would count, by basket.
     counted: HashMap<Option<i64>, u32>,
     /// What it was read from; `None` where the store held no record.
@@ -133,9 +135,14 @@ pub(super) struct Withheld {
 
 impl Withheld {
     async fn read_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Self> {
-        let (ids, from) = withheld_from_on(conn, user_id).await?;
+        let Some(held_back) = withheld_from_on(conn, user_id).await? else {
+            return Ok(Self::default());
+        };
+        let (ids, makers) = (held_back.coins, held_back.makers);
+        let from = Some(held_back.from);
         if ids.is_empty() {
             return Ok(Self {
+                makers,
                 from,
                 ..Self::default()
             });
@@ -151,6 +158,7 @@ impl Withheld {
         .await?;
         Ok(Self {
             ids,
+            makers,
             counted: counted.into_iter().collect(),
             from,
         })
@@ -191,8 +199,11 @@ pub(super) struct Kept {
 }
 
 impl StorageSqlx {
-    /// The change of `user_id` withheld now.
-    pub(super) async fn withheld_change_of(&self, user_id: i64) -> Result<Arc<Withheld>> {
+    /// What is withheld from `user_id` now.
+    pub(in crate::storage::sqlx) async fn withheld_change_of(
+        &self,
+        user_id: i64,
+    ) -> Result<Arc<Withheld>> {
         let mut slot = self.withheld.lock().await;
         if slot.is_none() {
             let any: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {ANY_RECORD}")))
