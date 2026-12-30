@@ -453,6 +453,7 @@ async fn create_answers_a_fault_for_a_named_coin_with_a_bundled_root() {
 
 /// The parent's own row reads `failed` while the bundle proves it: with the
 /// headers silent that row is reached only because the proof was not read.
+/// Refuted, the coin stands on the failed payment and is left out of the pick.
 #[tokio::test]
 async fn create_answers_a_fault_for_a_bundled_root_over_a_failed_row() {
     let (_dir, wallet) = wallet().await;
@@ -473,5 +474,5 @@ async fn create_answers_a_fault_for_a_bundled_root_over_a_failed_row() {
     let bsv_rs::Error::WalletRefusal { message, .. } = &error else {
         panic!("expected a refusal, got {error:?}");
     };
-    assert!(message.starts_with(&format!("Failed ancestor: {parent} ")));
+    assert!(message.starts_with("Insufficient funds: "), "{message}");
 }

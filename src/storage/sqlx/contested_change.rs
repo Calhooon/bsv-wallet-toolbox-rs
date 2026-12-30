@@ -319,6 +319,52 @@ pub(crate) async fn withheld_from_on(
     Ok((withheld, Some(read_from)))
 }
 
+/// The free change of `user_id` built on the payments `failed`, by txid, each
+/// `failed` in this wallet: what a pick leaves out with the coin it met, so
+/// that it does not meet the rest one by one. No further than a transaction
+/// that is `completed` or that a proof the store holds shows, so a coin it
+/// leaves in may stand on one, and the pick asks each it takes.
+pub(crate) async fn free_change_over(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    failed: &BTreeSet<String>,
+) -> Result<Vec<i64>> {
+    let failed: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.transaction_id FROM json_each(?1) f \
+         CROSS JOIN transactions t ON t.txid IN (f.value, upper(f.value)) \
+         WHERE +t.user_id = ?2 AND t.status = 'failed'",
+    )
+    .bind(serde_json::to_string(failed)?)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let line = spends::built_on(conn, &failed).await?;
+    let members: Vec<i64> = line.members.keys().copied().collect();
+    let proven: HashSet<i64> = sqlx::query_scalar(
+        "SELECT t.transaction_id FROM json_each(?) m \
+         CROSS JOIN transactions t ON t.transaction_id = m.value \
+         CROSS JOIN proven_txs p ON p.txid = lower(t.txid)",
+    )
+    .bind(serde_json::to_string(&members)?)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let open = |id: i64| {
+        let word = line.members.get(&id).map(|m| m.status.as_str());
+        word != Some("completed") && !proven.contains(&id)
+    };
+    let made_by: BTreeSet<i64> = line
+        .built_on(failed.iter().copied(), open)
+        .into_iter()
+        .collect();
+    Ok(sqlx::query_scalar(FREE_CHANGE_SQL)
+        .bind(user_id)
+        .bind(serde_json::to_string(&made_by)?)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
 /// The condition, over `outputs o`, that leaves `withheld` out: no text at
 /// all where nothing is, so an ordinary wallet's queries are as they were.
 pub(crate) fn leaving_out(withheld: &[i64]) -> String {
