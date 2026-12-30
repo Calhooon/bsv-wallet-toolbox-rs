@@ -15,7 +15,7 @@ use crate::storage::sqlx::stored_rows::{self, fits, get};
 use bsv_rs::transaction::beef_stream::Hash32;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
-use sqlx::sqlite::SqliteConnection;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use std::collections::HashSet;
 
 // #295: the reference's managed-change filters, its WHERE at ts-stack edf6e03
@@ -151,6 +151,47 @@ impl<'a> ChangePick<'a> {
             #[cfg(any(test, feature = "bench-support"))]
             Self::Allocate => ReceivedRule::default(),
             Self::DryRun { rule, .. } | Self::Within { rule, .. } => *rule,
+        }
+    }
+
+    /// The clause "the pick may take the coin `o`" and its binds; `None`
+    /// where it may take none.
+    pub(super) fn offers(&self) -> Option<(String, Vec<i64>)> {
+        match self {
+            #[cfg(any(test, feature = "bench-support"))]
+            Self::Allocate => Some((String::new(), Vec::new())),
+            Self::DryRun {
+                offer: Some(offer), ..
+            } if offer.is_empty() => None,
+            Self::DryRun {
+                reserved,
+                skip,
+                offer,
+                ..
+            } => {
+                let mut unavailable = reserved.unavailable();
+                unavailable.extend_from_slice(skip);
+                let mut clause = String::new();
+                if !unavailable.is_empty() {
+                    clause = format!(
+                        "AND o.output_id NOT IN ({})",
+                        placeholders(unavailable.len())
+                    );
+                }
+                if let Some(offer) = offer {
+                    clause.push_str(&format!(
+                        " AND o.output_id IN ({})",
+                        placeholders(offer.len())
+                    ));
+                    unavailable.extend_from_slice(offer);
+                }
+                Some((clause, unavailable))
+            }
+            Self::Within { allowed, .. } if allowed.is_empty() => None,
+            Self::Within { allowed, .. } => Some((
+                format!("AND o.output_id IN ({})", placeholders(allowed.len())),
+                allowed.to_vec(),
+            )),
         }
     }
 }
@@ -354,7 +395,7 @@ pub(super) async fn allocate_change_input_by(
 ) -> Result<Option<AllocatedChangeInput>> {
     let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
     let rule = pick.rule();
-    let (received, received_last) = (rule.offered_clause(), rule.received_last());
+    let received_last = rule.received_last();
     let covered = rule.covered_clause(covered);
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
@@ -365,41 +406,8 @@ pub(super) async fn allocate_change_input_by(
     let mut not_withheld: Option<String> = None;
     let row = loop {
         let withheld_clause = not_withheld.as_deref().unwrap_or("");
-        let (pick_clause, pick_ids): (String, Vec<i64>) = match pick {
-            #[cfg(any(test, feature = "bench-support"))]
-            ChangePick::Allocate => (String::new(), Vec::new()),
-            ChangePick::DryRun {
-                offer: Some(offer), ..
-            } if offer.is_empty() => return Ok(None),
-            ChangePick::DryRun {
-                reserved,
-                skip,
-                offer,
-                ..
-            } => {
-                let mut unavailable = reserved.unavailable();
-                unavailable.extend_from_slice(skip);
-                let mut clause = String::new();
-                if !unavailable.is_empty() {
-                    clause = format!(
-                        "AND o.output_id NOT IN ({})",
-                        placeholders(unavailable.len())
-                    );
-                }
-                if let Some(offer) = offer {
-                    clause.push_str(&format!(
-                        " AND o.output_id IN ({})",
-                        placeholders(offer.len())
-                    ));
-                    unavailable.extend_from_slice(offer);
-                }
-                (clause, unavailable)
-            }
-            ChangePick::Within { allowed, .. } if allowed.is_empty() => return Ok(None),
-            ChangePick::Within { allowed, .. } => (
-                format!("AND o.output_id IN ({})", placeholders(allowed.len())),
-                allowed.to_vec(),
-            ),
+        let Some((pick_clause, pick_ids)) = pick.offers() else {
+            return Ok(None);
         };
 
         // Try to find an output with at least target_satoshis. The target and
@@ -407,21 +415,10 @@ pub(super) async fn allocate_change_input_by(
         // IS_COIN), so their difference and its `ABS` are held.
         let sql = format!(
             r#"
-            SELECT o.output_id, o.satoshis, o.txid, o.vout, o.locking_script,
-                   o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
+            SELECT {COIN_COLUMNS},
                    {RECEIVED_BELOW_PROOF} AS received,
                    {ANY_RECORD} AS may_withhold
-            FROM outputs o
-            JOIN transactions t ON o.transaction_id = t.transaction_id
-            WHERE o.user_id = ?
-              AND o.basket_id = ?
-              AND o.change = 1
-              AND o.spendable = 1
-              AND o.spent_by IS NULL
-              AND t.status IN ('completed', 'unproven')
-              {MANAGED_CHANGE_CLAUSE}
-              AND {IS_COIN}
-              {received}
+            {}
               {covered}
               {withheld_clause}
               {pick_clause}
@@ -431,7 +428,8 @@ pub(super) async fn allocate_change_input_by(
                 ABS(o.satoshis - ?) ASC,
                 o.output_id ASC
             LIMIT 1
-            "#
+            "#,
+            free_change(rule)
         );
 
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -467,48 +465,84 @@ pub(super) async fn allocate_change_input_by(
         }
     };
 
-    if let Some(row) = row {
-        let output_id: i64 = get(&row, "output_id")?;
-        let txid: String = get(&row, "txid")?;
-        let vout = stored_rows::vout(&row)?;
-        let satoshis = amounts::of_row(format_args!("output {txid}.{vout}"), &row)?;
-        let mut locking_script: Option<Vec<u8>> = get(&row, "locking_script")?;
-        let derivation_prefix: Option<String> = get(&row, "derivation_prefix")?;
-        let derivation_suffix: Option<String> = get(&row, "derivation_suffix")?;
-        let sender_identity_key: Option<String> = get(&row, "sender_identity_key")?;
-        let received: bool = get(&row, "received")?;
+    match row {
+        Some(row) => take_coin(conn, transaction_id, &row, pick, scripts)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
 
-        if let ChangePick::DryRun { .. } = pick {
-            // Reserved above; a dry run marks nothing, and nothing is signed
-            // against its scripts: none is read back.
-        } else {
-            locking_script = Some(coin_script(conn, output_id, locking_script, scripts).await?);
-            // Mark as allocated (spent_by this transaction)
-            let now = Utc::now();
-            sqlx::query(
+/// What [`take_coin`] reads of a coin `o`, beside whether it is `received`.
+pub(super) const COIN_COLUMNS: &str = "o.output_id, o.satoshis, o.txid, o.vout, o.locking_script, \
+     o.derivation_prefix, o.derivation_suffix, o.sender_identity_key";
+
+/// The coins of the user and the basket bound first that the action's rule
+/// offers and nothing spends.
+pub(super) fn free_change(rule: ReceivedRule) -> String {
+    let received = rule.offered_clause();
+    format!(
+        r"FROM outputs o
+            JOIN transactions t ON o.transaction_id = t.transaction_id
+            WHERE o.user_id = ?
+              AND o.basket_id = ?
+              AND o.change = 1
+              AND o.spendable = 1
+              AND o.spent_by IS NULL
+              AND t.status IN ('completed', 'unproven')
+              {MANAGED_CHANGE_CLAUSE}
+              AND {IS_COIN}
+              {received}"
+    )
+}
+
+/// The coin of `row`, picked: marked spent by `transaction_id`, or, in a dry
+/// run, which has reserved it, marked in no way.
+pub(super) async fn take_coin(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    row: &SqliteRow,
+    pick: &ChangePick<'_>,
+    scripts: &mut KeptScripts,
+) -> Result<AllocatedChangeInput> {
+    let output_id: i64 = get(row, "output_id")?;
+    let txid: String = get(row, "txid")?;
+    let vout = stored_rows::vout(row)?;
+    let satoshis = amounts::of_row(format_args!("output {txid}.{vout}"), row)?;
+    let mut locking_script: Option<Vec<u8>> = get(row, "locking_script")?;
+    let derivation_prefix: Option<String> = get(row, "derivation_prefix")?;
+    let derivation_suffix: Option<String> = get(row, "derivation_suffix")?;
+    let sender_identity_key: Option<String> = get(row, "sender_identity_key")?;
+    let received: bool = get(row, "received")?;
+
+    if let ChangePick::DryRun { .. } = pick {
+        // Reserved above; a dry run marks nothing, and nothing is signed
+        // against its scripts: none is read back.
+    } else {
+        locking_script = Some(coin_script(conn, output_id, locking_script, scripts).await?);
+        // Mark as allocated (spent_by this transaction)
+        let now = Utc::now();
+        sqlx::query(
             "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
         )
-            .bind(transaction_id)
-            .bind(now)
-            .bind(output_id)
-            .execute(&mut *conn)
-            .await?;
-        }
-
-        Ok(Some(AllocatedChangeInput {
-            output_id,
-            satoshis,
-            txid,
-            vout,
-            locking_script: locking_script.unwrap_or_default(),
-            derivation_prefix,
-            derivation_suffix,
-            sender_identity_key,
-            received,
-        }))
-    } else {
-        Ok(None)
+        .bind(transaction_id)
+        .bind(now)
+        .bind(output_id)
+        .execute(&mut *conn)
+        .await?;
     }
+
+    Ok(AllocatedChangeInput {
+        output_id,
+        satoshis,
+        txid,
+        vout,
+        locking_script: locking_script.unwrap_or_default(),
+        derivation_prefix,
+        derivation_suffix,
+        sender_identity_key,
+        received,
+    })
 }
 
 /// The script a picked coin is signed against, read back where its row holds
