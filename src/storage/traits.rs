@@ -747,9 +747,9 @@ pub trait WalletStorageReader: Send + Sync {
     /// by the answer's reference. `None` where that is no payment the wallet
     /// made, a received one among them. ONLY [`crate::storage::SentMay::PayAgain`]
     /// says that a second payment is safe, and only a checked proof of another
-    /// transaction that spends a coin of the payment, as deep as the store
-    /// asks, has it answered. It reads only, asks no service and decides
-    /// nothing: where it answers that the abort is open, `abortAction`
+    /// transaction, as deep as the store asks, that spends a coin of the
+    /// payment or of one it is built on has it answered. It reads only, asks
+    /// no service and decides nothing: where it answers that the abort is open, `abortAction`
     /// asks again in its own write. A storage that keeps no such record
     /// answers `InvalidOperation`, and so does a remote store
     /// (`StorageClient`): the storage wire has no method for it, and none is

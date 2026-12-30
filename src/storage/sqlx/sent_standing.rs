@@ -7,11 +7,11 @@
 //! WHAT THE PERSON MAY DO is asked, not worked out here. Of a live payment it
 //! is the abort's own decision (`abort_action::abort_verdict_on`), which says
 //! beside a refusal what closed it; who that is is worked out here, for the
-//! reader alone (`held::closed_by_on`). Of an ended one a second
-//! payment is safe on one ground alone: a checked proof beats it as the store
-//! reads now (`held::beaten_for_good_on`). One the wallet never signed is no
-//! other: whether its caller named an input, and so can complete it alone, is
-//! not on record.
+//! reader alone (`held::closed_by_on`). Of an ended one a second payment is
+//! safe on one ground alone: a checked proof beats it as the store reads now
+//! (`held::beaten_for_good_on`). That the wallet never signed it is no such
+//! ground: whether its caller named an input, and so can complete it alone,
+//! is not on record.
 
 use sqlx::SqliteConnection;
 

@@ -146,8 +146,8 @@ pub enum SentMay {
     /// may pay its payee twice.
     DoNotPayAgain,
     /// It is over and can never be mined: a checked proof of another
-    /// transaction, as deep as the store asks, spends a coin of it. Nothing
-    /// else is answered so.
+    /// transaction, as deep as the store asks, spends a coin of it or of a
+    /// payment it is built on. Nothing else is answered so.
     PayAgain,
 }
 
