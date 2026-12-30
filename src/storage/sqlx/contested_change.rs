@@ -150,7 +150,8 @@ impl WithheldOnce {
     /// payment ended, or waits, which it does too where what it is built on
     /// does. One the store holds nothing of is asked about by what it is built
     /// on itself, as `brought`, the caller's bundle, has it, no further than
-    /// one that is proven there.
+    /// one that is proven there. One whose proof the store checked, with a row
+    /// or with none, needs nothing of what it was built on, and bars nothing.
     pub async fn bars(
         &mut self,
         conn: &mut SqliteConnection,
@@ -161,21 +162,30 @@ impl WithheldOnce {
         use crate::txid_text::BeefText;
         self.read(conn, user_id).await?;
         let withheld = self.judged.as_ref().map(|judged| &judged.withheld);
+        let ask = format!(
+            "SELECT t.transaction_id, t.status = 'failed', {} FROM (SELECT ?1 AS txid) asked \
+             LEFT JOIN transactions t \
+               ON t.txid IN (asked.txid, upper(asked.txid)) AND +t.user_id = ?2",
+            super::beaten::proof_checked("asked.txid")
+        );
         let mut seen: HashSet<String> = HashSet::new();
         let mut next = vec![txid.to_ascii_lowercase()];
         while let Some(txid) = next.pop() {
             if seen.contains(&txid) {
                 continue;
             }
-            let rows: Vec<(i64, bool)> = sqlx::query_as(
-                "SELECT transaction_id, status = 'failed' FROM transactions \
-                 WHERE txid IN (+?1, upper(+?1)) AND +user_id = ?2",
-            )
-            .bind(&txid)
-            .bind(user_id)
-            .fetch_all(&mut *conn)
-            .await?;
-            if rows.is_empty() {
+            type Row = (Option<i64>, Option<bool>, bool);
+            let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(ask.as_str()))
+                .bind(&txid)
+                .bind(user_id)
+                .fetch_all(&mut *conn)
+                .await?;
+            let checked = rows.iter().any(|(_, _, checked)| *checked);
+            let rows = rows.into_iter();
+            let rows: Vec<(i64, bool)> = rows.filter_map(|(id, e, _)| Some((id?, e?))).collect();
+            if checked {
+                // Mined: whatever a row of it, or of what it is built on, says.
+            } else if rows.is_empty() {
                 let held = brought.and_then(|beef| beef.find_txid_text(&txid));
                 let unproven = held.filter(|held| held.bump_index().is_none());
                 let inputs = unproven.and_then(|held| held.tx()).map(inputs_of);
