@@ -19,33 +19,26 @@
 //!   otherwise `serviceError` (no instance answered, or some said no and
 //!   some did not answer).
 //!
+//! What the post was answered is not yet the call's answer: THE ANSWER FOLLOWS
+//! THE STORE ([`as_the_store_holds`]). Whatever road the call took, the payment
+//! is answered as taken when, and only when, the store holds it as taken once
+//! the call's last write is over.
+//!
 //! The wallet raises the review-actions refusal from these two fields.
 
 // The refusal predicate stays beside the door (`internalize_action.rs`),
 // where the architecture ratchet counts its two text sites.
 use super::internalize_action::is_refusal;
+use super::StorageSqlx;
 use crate::services::PostBeefResult;
 use crate::storage::broadcast::named_double_spend;
 use crate::storage::traits::{ReviewActionResult, ReviewActionResultStatus, SendWithResult};
+use crate::storage::ReceivedAnswer;
+use crate::Result;
 
-/// The door's post of a held presentation, classified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DoorAnswer {
-    /// An instance took it, or a status source holds it.
-    Taken,
-    /// Taken by nobody: the review status and any competitors named.
-    Held {
-        status: ReviewActionResultStatus,
-        competitors: Vec<String>,
-    },
-    /// A competitor's checked proof stands against it (reading 11's second
-    /// case, reading 7's answer): `doubleSpend` naming the competitor (none
-    /// when the store keeps the proof's verdict alone), the send result
-    /// `failed`.
-    Refuted { competitor: Option<String> },
-}
-
-impl DoorAnswer {
+/// How the door writes its answer; [`crate::storage::StorageInternalizeActionResult::answer`]
+/// reads it back.
+impl ReceivedAnswer {
     /// No instance answered (the post faulted, or no services to post to).
     pub(crate) fn no_answer() -> Self {
         Self::Held {
@@ -54,43 +47,90 @@ impl DoorAnswer {
         }
     }
 
+    /// The checked proof of another transaction stands against the payment:
+    /// `competitor`, none where the store keeps the proof's verdict alone.
+    pub(crate) fn refuted(competitor: Option<String>) -> Self {
+        Self::Failed {
+            status: ReviewActionResultStatus::DoubleSpend,
+            competitors: competitor.into_iter().collect(),
+        }
+    }
+
     /// The storage result's two fields: `None` for a take, else the send
-    /// result `sending` and the review result for `txid`.
+    /// result, `sending` or `failed`, and the review result for `txid`.
     pub(crate) fn results(
         &self,
         txid: &str,
     ) -> (Option<Vec<SendWithResult>>, Option<Vec<ReviewActionResult>>) {
-        match self {
-            Self::Taken => (None, None),
+        let (word, status, competitors) = match self {
+            Self::Taken => return (None, None),
             Self::Held {
                 status,
                 competitors,
-            } => (
-                Some(vec![SendWithResult {
-                    txid: txid.to_string(),
-                    status: "sending".to_string(),
-                }]),
-                Some(vec![ReviewActionResult {
-                    txid: txid.to_string(),
-                    status: *status,
-                    competing_txs: (!competitors.is_empty()).then(|| competitors.clone()),
-                    competing_beef: None,
-                }]),
-            ),
-            Self::Refuted { competitor } => (
-                Some(vec![SendWithResult {
-                    txid: txid.to_string(),
-                    status: "failed".to_string(),
-                }]),
-                Some(vec![ReviewActionResult {
-                    txid: txid.to_string(),
-                    status: ReviewActionResultStatus::DoubleSpend,
-                    competing_txs: competitor.clone().map(|c| vec![c]),
-                    competing_beef: None,
-                }]),
-            ),
-        }
+            } => ("sending", status, competitors),
+            Self::Failed {
+                status,
+                competitors,
+            } => ("failed", status, competitors),
+        };
+        (
+            Some(vec![SendWithResult {
+                txid: txid.to_string(),
+                status: word.to_string(),
+            }]),
+            Some(vec![ReviewActionResult {
+                txid: txid.to_string(),
+                status: *status,
+                competing_txs: (!competitors.is_empty()).then(|| competitors.clone()),
+                competing_beef: None,
+            }]),
+        )
     }
+}
+
+/// THE CALL'S ANSWER about the received payment `txid`, the row
+/// `transaction_id`, once its last write is over: `heard`, what the road was
+/// answered, held to what the store then holds. Taken there, it is taken. Not
+/// taken there, it is held on what was heard; where that was a take, on the
+/// double spend of the transactions whose checked proof has beaten the
+/// payment, by their names, and on a service fault where there is none.
+///
+/// A read that fails is no word of the store's, and only that word is a yes:
+/// the payment is held.
+pub(super) async fn as_the_store_holds(
+    storage: &StorageSqlx,
+    transaction_id: i64,
+    txid: &str,
+    heard: ReceivedAnswer,
+) -> ReceivedAnswer {
+    let said = async {
+        let mut conn = storage.pool().acquire().await?;
+        if super::received_standing::is_taken_on(&mut conn, transaction_id).await? {
+            return Ok(ReceivedAnswer::Taken);
+        }
+        if heard != ReceivedAnswer::Taken {
+            return Ok(heard);
+        }
+        let competitors = super::beaten::beaten_by_on(&mut conn, txid).await?;
+        Ok(if competitors.is_empty() {
+            ReceivedAnswer::no_answer()
+        } else {
+            ReceivedAnswer::Held {
+                status: ReviewActionResultStatus::DoubleSpend,
+                competitors,
+            }
+        })
+    };
+    let said: Result<ReceivedAnswer> = said.await;
+    said.unwrap_or_else(|e| {
+        tracing::warn!(
+            txid = %txid,
+            error = %e,
+            marker = "received_state_not_read",
+            "internalize: what the store holds of the payment could not be read: it is answered as held"
+        );
+        ReceivedAnswer::no_answer()
+    })
 }
 
 /// One instance's answer to the door's post.
@@ -253,6 +293,7 @@ pub(crate) fn named_competitors(results: &[PostBeefResult]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::StorageInternalizeActionResult;
 
     /// One instance's word on one txid: `status`, a double-spend word
     /// naming `competitor` when given, a service error for `serviceError`.
@@ -327,12 +368,59 @@ mod tests {
 
     #[test]
     fn a_held_answer_is_sending_never_failed() {
-        let (send, review) = DoorAnswer::no_answer().results("ab");
+        let (send, review) = ReceivedAnswer::no_answer().results("ab");
         assert_eq!(send.unwrap()[0].status, "sending");
         assert_eq!(
             review.unwrap()[0].status,
             ReviewActionResultStatus::ServiceError
         );
-        assert_eq!(DoorAnswer::Taken.results("ab").0.map(|v| v.len()), None);
+        assert_eq!(ReceivedAnswer::Taken.results("ab").0.map(|v| v.len()), None);
+    }
+
+    /// Every answer the door can write, for every txid: read back by the call
+    /// a host reads, here and after the storage wire's JSON.
+    #[test]
+    fn what_the_door_writes_is_read_back_whole() {
+        use ReviewActionResultStatus::*;
+        let named = |n: usize| -> Vec<String> { (0..n).map(|i| format!("{i:064x}")).collect() };
+        let mut answers = vec![ReceivedAnswer::Taken, ReceivedAnswer::no_answer()];
+        for status in [Success, DoubleSpend, ServiceError, InvalidTx] {
+            for n in 0..4 {
+                let competitors = named(n);
+                answers.push(ReceivedAnswer::Held {
+                    status,
+                    competitors: competitors.clone(),
+                });
+                answers.push(ReceivedAnswer::Failed {
+                    status,
+                    competitors,
+                });
+            }
+        }
+        for competitor in [None, Some("cc".repeat(32)), Some(String::new())] {
+            answers.push(ReceivedAnswer::refuted(competitor));
+        }
+        let txids = (0_u8..=255).map(|b| hex::encode([b; 32]));
+        let mut read = 0;
+        for txid in txids.chain([String::new(), "not a txid".to_string()]) {
+            for answer in &answers {
+                let (send_with_results, not_delayed_results) = answer.results(&txid);
+                let result = StorageInternalizeActionResult {
+                    base: bsv_rs::wallet::InternalizeActionResult { accepted: true },
+                    is_merge: false,
+                    txid: txid.clone(),
+                    satoshis: 0,
+                    send_with_results,
+                    not_delayed_results,
+                };
+                assert_eq!(result.answer(), *answer, "{txid}");
+                let wire = serde_json::to_string(&result).unwrap();
+                let decoded: StorageInternalizeActionResult = serde_json::from_str(&wire).unwrap();
+                assert_eq!(decoded.answer(), *answer, "{wire}");
+                read += 1;
+            }
+        }
+        println!("{read} answers read back");
+        assert_eq!(read, 258 * 37);
     }
 }

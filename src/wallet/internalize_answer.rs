@@ -4,8 +4,8 @@
 //!
 //! The storage result's `send_with_results` and `not_delayed_results`
 //! (the reference's `sendWithResults` and `notDelayedResults`) come back
-//! filled when no broadcaster took the transaction. Whenever a send result
-//! is not `unproven`, the wallet raises the review-actions refusal
+//! filled when no broadcaster took the transaction. Whenever they do not read
+//! as a take, the wallet raises the review-actions refusal
 //! (`Error::ReviewActions`, bsv-rs's `WalletReviewActions`, wire code 5)
 //! with the results and the txid, as the reference's
 //! `throwIfUnsuccessfulInternalizeAction` does (ts-stack@11faa7d1
@@ -16,10 +16,20 @@
 //! instance's words to [`MAX_INSTANCE_WORDS_BYTES`], the message to
 //! [`MAX_MESSAGE_BYTES`]. A host reads the class and the statuses, never
 //! the message.
+//!
+//! What a storage result says is read in one place, the call a host on the
+//! storage trait reads (`StorageInternalizeActionResult::answer`): the refusal
+//! is raised for everything it does not read as a take. The reference asks
+//! whether any send result is not `unproven`; the call also holds a result it
+//! cannot read (a word it does not know, one for another transaction, a review
+//! with no send result), and so does this refusal, which then says `sending`
+//! and leaves out the sentence that the payment is valid and held: its store
+//! did not say so. A payment its store answered `failed` is refused with the
+//! store's results as given, whatever its review says.
 
 use crate::storage::{
-    ReceivedTake, ReceivedWord, ReviewActionResult, ReviewActionResultStatus, SendWithResult,
-    StorageInternalizeActionResult,
+    ReceivedAnswer, ReceivedTake, ReceivedWord, ReviewActionResult, ReviewActionResultStatus,
+    SendWithResult, Sends, StorageInternalizeActionResult,
 };
 
 /// The bound on one instance's words in the refusal's message, in bytes.
@@ -84,10 +94,10 @@ pub(crate) fn send_result(r: &SendWithResult) -> bsv_rs::wallet::SendWithResult 
     use bsv_rs::wallet::SendWithResultStatus as Send;
     bsv_rs::wallet::SendWithResult {
         txid: txid_bytes(&r.txid),
-        status: match r.status.as_str() {
-            "unproven" => Send::Unproven,
-            "sending" => Send::Sending,
-            _ => Send::Failed,
+        status: match r.word() {
+            Sends::Unproven => Send::Unproven,
+            Sends::Sending => Send::Sending,
+            Sends::Failed | Sends::Unknown => Send::Failed,
         },
     }
 }
@@ -173,49 +183,47 @@ pub(crate) fn held_sentence(word: Option<ReceivedWord>, least: ReceivedTake) -> 
     )
 }
 
-/// Is the payment held: every send result that is not `unproven` is
-/// `sending`? One a competitor's checked proof beat reads `failed`.
-pub(crate) fn is_held(result: &StorageInternalizeActionResult) -> bool {
-    let mut sends = result.send_with_results.iter().flatten();
-    needs_review(result) && sends.all(|r| matches!(r.status.as_str(), "sending" | "unproven"))
-}
-
-/// Does the storage result need review: is any send result not
-/// `unproven`? The reference's `throwIfUnsuccessfulInternalizeAction` test,
-/// written once.
-pub(crate) fn needs_review(result: &StorageInternalizeActionResult) -> bool {
-    result
-        .send_with_results
-        .as_ref()
-        .is_some_and(|sends| sends.iter().any(|r| r.status != "unproven"))
-}
-
-/// The review-actions refusal for a storage result whose send results are
-/// not all `unproven`, else `None` (the call answers `accepted: true`);
-/// `held` is [`held_sentence`] for a payment that is held.
-pub(crate) fn held_refusal(
+/// The review-actions refusal for a storage result that reads as `answer`,
+/// `None` where that is a take (the call answers `accepted: true`); `told` is
+/// [`held_sentence`] for a payment its store says is held. The results are the
+/// store's as given; of a payment that is held the send result is one,
+/// `sending`, whatever word its store wrote, and the review a service fault
+/// where the store gave none.
+pub(crate) fn refusal_of(
     result: &StorageInternalizeActionResult,
-    held: Option<String>,
+    answer: &ReceivedAnswer,
+    told: Option<String>,
     words: &[String],
 ) -> Option<bsv_rs::wallet::ReviewActionsRefusal> {
-    if !needs_review(result) {
-        return None;
-    }
-    let sends = result.send_with_results.as_ref()?;
-    let mut refusal = bsv_rs::wallet::ReviewActionsRefusal::with_members(
-        result
-            .not_delayed_results
-            .iter()
-            .flatten()
-            .map(review_result)
-            .collect(),
-        sends.iter().map(send_result).collect(),
-        Some(txid_bytes(&result.txid)),
-        None,
-        None,
-    );
-    if let Some(held) = held {
-        refusal.message = format!("{} {held}", refusal.message);
+    use bsv_rs::wallet::SendWithResultStatus as Send;
+    let txid = txid_bytes(&result.txid);
+    let reviews = result.not_delayed_results.iter().flatten();
+    let mut reviews: Vec<_> = reviews.map(review_result).collect();
+    let sends = match answer {
+        ReceivedAnswer::Taken => return None,
+        ReceivedAnswer::Held { status, .. } => {
+            if reviews.is_empty() {
+                reviews.push(review_result(&ReviewActionResult {
+                    txid: result.txid.clone(),
+                    status: *status,
+                    competing_txs: None,
+                    competing_beef: None,
+                }));
+            }
+            vec![bsv_rs::wallet::SendWithResult {
+                txid,
+                status: Send::Sending,
+            }]
+        }
+        ReceivedAnswer::Failed { .. } => {
+            let sends = result.send_with_results.iter().flatten();
+            sends.map(send_result).collect()
+        }
+    };
+    let mut refusal =
+        bsv_rs::wallet::ReviewActionsRefusal::with_members(reviews, sends, Some(txid), None, None);
+    if let Some(told) = told {
+        refusal.message = format!("{} {told}", refusal.message);
     }
     refusal.message = message(&refusal.message, words);
     Some(refusal)
