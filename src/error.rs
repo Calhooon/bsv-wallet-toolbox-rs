@@ -180,8 +180,8 @@ pub enum Error {
     },
 
     /// `createAction` named a coin of a received payment whose proof is not
-    /// checked and that no node holds yet, or, the action naming no rule
-    /// (`underReceivedRule`), that arrived over a transaction with no proof.
+    /// checked and that no node holds yet, or, the action not naming
+    /// the rule for it (`underReceivedRule`), that arrived over a transaction with no proof.
     /// The payment is valid, and its coin can be spent once a node holds it, or
     /// once its proof is checked: ask again then. Nothing was written. The Display begins exactly `Payment held: `, then the
     /// payment's txid; the boundary carries `WalletRefusalClass::InvalidOperation`.
@@ -195,7 +195,7 @@ pub enum Error {
         txid: String,
         /// The word it stands on: below a node's, or a node's where its proof
         /// is waited for: it arrived over a transaction with no proof and the
-        /// action names no rule, the store holds the checked proof of another
+        /// action does not name the rule for it, the store holds the checked proof of another
         /// transaction that spends a coin it spends, or it is a confiscation
         /// transaction whose proof was taken back.
         word: crate::storage::ReceivedWord,

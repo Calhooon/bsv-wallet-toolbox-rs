@@ -11,10 +11,12 @@ use super::traits::{ReviewActionResultStatus, SendWithResult, StorageInternalize
 /// `sending`, in no balance and no list, and not offered. No value takes one
 /// on a broadcaster's own receipt of its bytes.
 ///
-/// An action that names the rule (the label `underReceivedRule`) may spend the
-/// coin once a node holds the payment, whatever the value. One that arrived
-/// over a transaction with no proof is spent by no action that names no rule
-/// before its own proof is checked, and the coin of a confiscation transaction
+/// An action that names the rule for the payment may spend the coin once a node
+/// holds it, whatever the value: by the label `underReceivedRule`, for every
+/// payment, or by `underReceivedRule:<txid>`, one label a payment, for those
+/// alone and the wallet's own change that stands on no other below its proof.
+/// One that arrived over a transaction with no proof is spent by no action that
+/// does not name the rule for it before its own proof is checked, and the coin of a confiscation transaction
 /// by none at all before that. The word and the value are asked when a coin is
 /// named or picked: a prepared action is sent as it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -76,9 +78,12 @@ pub struct ReceivedStanding {
     /// store holds the checked proof of another transaction that spends a
     /// coin it spends.
     pub taken_on: ReceivedTake,
-    /// Its coin, for an action that names no rule.
+    /// Its coin, for an action whose word does not cover this payment: it names
+    /// no rule, or names it for other payments alone.
     pub plain: ReceivedSpend,
-    /// Its coin, for an action that names the rule (`underReceivedRule`).
+    /// Its coin, for an action that names the rule for this payment: labelled
+    /// `underReceivedRule`, or `underReceivedRule:<txid>` with this one's txid.
+    /// The two are given the payment's own coin alike.
     pub named: ReceivedSpend,
 }
 
@@ -103,15 +108,16 @@ pub struct ReceivedSpend {
 #[non_exhaustive]
 pub enum ReceivedWait {
     /// The host's setting ([`ReceivedTake`]) alone: it asks for the checked
-    /// proof, and an action that names the rule does not wait for it.
+    /// proof, and an action that names the rule for the payment does not wait
+    /// for it.
     Setting,
     /// It is held and not counted yet, which the wallet's own pick passes
     /// over; an action that names the coin may spend it
     /// ([`ReceivedStanding::pick_waits`]).
     NotCounted,
-    /// It arrived over a transaction with no proof: for an action that names
-    /// no rule it waits for its own checked proof, whatever the setting. One
-    /// that names the rule spends it once a node holds it. Said also, and to
+    /// It arrived over a transaction with no proof: for an action that does not
+    /// name the rule for it, it waits for its own checked proof, whatever the
+    /// setting. One that does spends it once a node holds it. Said also, and to
     /// both, of a confiscation transaction whose proof was taken back.
     OverUnproven,
     /// The store cannot tell how it arrived, and it waits the same way.
@@ -153,7 +159,8 @@ pub struct ReceivedPayment {
 
 impl ReceivedStanding {
     /// Why the wallet's own pick does not offer the coin to an action, one
-    /// that names the rule or one that names none; `None`: it is offered. The
+    /// that names the rule for this payment ([`Self::named`]) or one that does
+    /// not ([`Self::plain`]); `None`: it is offered. The
     /// pick takes only what is counted, so beside [`ReceivedSpend::waits`],
     /// which answers for an action that names the coin, this one has
     /// [`ReceivedWait::NotCounted`].
