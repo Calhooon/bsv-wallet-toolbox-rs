@@ -476,10 +476,18 @@ impl Run {
 
     /// C is mined, its proof this store's own and checked.
     pub async fn c_is_mined(&self) {
-        let c = "SELECT txid FROM transactions WHERE transaction_id = 3";
-        let c = sqlx::query_scalar(c).fetch_one(self.store.pool());
-        let c: String = c.await.unwrap();
-        mined_at(&self.store, &c, HEIGHT + 3).await;
+        self.is_mined(3).await;
+    }
+
+    pub async fn p_is_mined(&self) {
+        self.is_mined(2).await;
+    }
+
+    async fn is_mined(&self, id: u32) {
+        let txid = "SELECT txid FROM transactions WHERE transaction_id = ?";
+        let txid = sqlx::query_scalar(txid).bind(id);
+        let txid: String = txid.fetch_one(self.store.pool()).await.unwrap();
+        mined_at(&self.store, &txid, HEIGHT + id).await;
     }
 
     /// ONE ROAD WHOLE: the action of `satoshis`, what follows it on that road,

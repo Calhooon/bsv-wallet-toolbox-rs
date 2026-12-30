@@ -268,10 +268,12 @@ const LEFT_OVER_C: &str = "
     - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds G.0 | no call
 ";
 
-/// The same where C reads `completed` with no proof held: what is built on it
-/// is neither signed nor sent, and no road ends it. It holds its coins until
-/// C's proof is here, or until its host aborts it.
-const LEFT_BELOW_A_COMPLETED: &str = "
+/// The same where P is `failed` and not over: chain evidence of it or of C, a
+/// request of it that still waits, C `completed` with no proof held, or a row
+/// that does not read. What is built on C is neither signed nor sent, and the
+/// review leaves it. It holds its coins until P is back, or over, or until its
+/// host aborts it.
+const LEFT_AS_IT_IS: &str = "
     delayed: left | T1 sending/unsent holds C.1 C.2 G.0 | no call
     - review: {review} | T1 sending/unsent holds C.1 C.2 G.0 | no call
     - next: {short} | T1 sending/unsent holds C.1 C.2 G.0 | no call
@@ -364,6 +366,12 @@ async fn not_recorded(sql: &str, review: &str) {
     left_over_c(sql, review, LEFT_OVER_C).await;
 }
 
+/// The same where P is `failed` and not over.
+async fn not_over(sql: &str, review: &str) {
+    paid_from_g(sql, review).await;
+    left_over_c(sql, review, LEFT_AS_IT_IS).await;
+}
+
 async fn paid_from_g(sql: &str, review: &str) {
     picked(sql, SMALL, 0, review, FROM_G).await;
     picked(sql, LARGE, 0, review, SHORT).await;
@@ -379,7 +387,7 @@ async fn where_the_records_cannot_be_written_every_road_pays_from_the_good_coin(
 
 #[tokio::test]
 async fn where_a_row_does_not_read_every_road_pays_from_the_good_coin() {
-    not_recorded(UNREAD, NOT_READ).await;
+    not_over(UNREAD, NOT_READ).await;
 }
 
 /// The pass that left the payment is over: no later action of the process
@@ -442,7 +450,7 @@ async fn nothing_stands_on_an_ended_payment_with_no_request() {
 #[tokio::test]
 async fn nothing_stands_on_an_ended_payment_whose_request_has_not_ended() {
     let sql = of("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = {P}");
-    not_recorded(&sql, "reviewed").await;
+    not_over(&sql, "reviewed").await;
 }
 
 /// Only P's request says that it ended: what is built on C is posted.
@@ -465,20 +473,19 @@ async fn where_the_request_alone_has_ended_what_is_built_on_it_is_posted() {
 async fn nothing_stands_on_an_ended_payment_with_a_mined_word() {
     let sql = of("UPDATE broadcast_seen SET status = 'mined' \
                   WHERE provider = 'arc' AND txid = {P}");
-    not_recorded(&sql, "reviewed").await;
+    not_over(&sql, "reviewed").await;
 }
 
 #[tokio::test]
 async fn nothing_stands_on_an_ended_payment_under_one_with_a_mined_word() {
     let sql = of("UPDATE broadcast_seen SET status = 'mined' WHERE txid = {C}");
-    not_recorded(&sql, "reviewed").await;
+    not_over(&sql, "reviewed").await;
 }
 
 #[tokio::test]
 async fn nothing_stands_on_an_ended_payment_under_a_completed_one() {
     let sql = "UPDATE transactions SET status = 'completed' WHERE transaction_id = 3";
-    paid_from_g(sql, "reviewed").await;
-    left_over_c(sql, "reviewed", LEFT_BELOW_A_COMPLETED).await;
+    not_over(sql, "reviewed").await;
 }
 
 #[tokio::test]
@@ -491,7 +498,7 @@ async fn nothing_stands_on_an_ended_payment_whose_spend_the_index_of_inputs_alon
 async fn nothing_stands_on_an_ended_payment_the_chain_was_seen_to_hold() {
     let sql = of("INSERT INTO broadcast_seen (txid, provider, status) \
                   VALUES ({P}, 'chain', 'seen')");
-    not_recorded(&sql, "reviewed").await;
+    not_over(&sql, "reviewed").await;
 }
 
 /// The fault goes: the next action writes both records, whether or not one an
