@@ -1,9 +1,8 @@
-use super::beef_graph::{
-    describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
-};
+use super::beef_graph::{describe_invalid_beef, needed_by_roots, prune_beef_to_roots};
 use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{one_coin_once, read_once, tracker_fault, CoinSpends, ReadOnce};
 use super::beef_walk::{walk_noting_unread, Unread};
+use super::gathered::Gathered;
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
@@ -205,10 +204,9 @@ pub(super) async fn assemble_beef(
         }
     }
 
+    let mut queued: HashSet<String> = pending_txids.iter().map(|(t, _)| t.clone()).collect();
     for input in change_inputs {
-        if !processed_txids.contains(&input.txid)
-            && !pending_txids.iter().any(|(t, _)| t == &input.txid)
-        {
+        if queued.insert(input.txid.clone()) {
             pending_txids.push((input.txid.clone(), 0));
         }
     }
@@ -217,8 +215,8 @@ pub(super) async fn assemble_beef(
         return Ok(None);
     }
 
-    // Create BEEF structure (V2 format)
-    let mut beef = Beef::new();
+    // What the BEEF will hold (V2 format), merged once, after the walk.
+    let mut gathered = Gathered::of(Beef::new());
     // The roots of the caller's own BUMPs: proofs of a BEEF the wallet did
     // not sign, which need headers (T2, #511).
     let mut caller_roots: HashSet<(u32, String)> = HashSet::new();
@@ -237,6 +235,7 @@ pub(super) async fn assemble_beef(
                         let (kept, from_storage) =
                             resolve_known_txid_only_entries(&mut *conn, user_beef, &roots).await?;
                         user_beef = kept;
+                        user_beef.sort_txs();
                         // The walk supplies each from storage; a root is
                         // already queued at depth 0.
                         for txid in from_storage {
@@ -248,7 +247,7 @@ pub(super) async fn assemble_beef(
                     // P0-1d: a proven transaction the BEEF carries as a
                     // sibling hash is linked here; the walk never revisits
                     // a txid the caller's BEEF supplied.
-                    merge_beef_linked(&mut beef, &user_beef)?;
+                    gathered.merge(&user_beef)?;
                     caller_roots.extend(user_beef.bumps().iter().filter_map(|bump| {
                         let root = bump.compute_root(None).ok()?;
                         Some((bump.block_height, root.to_string()))
@@ -275,18 +274,19 @@ pub(super) async fn assemble_beef(
     // Delegate the BFS ancestor walk to the shared core function. No
     // storage: the walk asks no provider and finds no tracker of its own.
     let mut unread = Unread::new();
-    walk_noting_unread(
+    let walked = walk_noting_unread(
         &mut *conn,
         writer,
-        &mut beef,
+        &mut gathered,
         &mut pending_txids,
         &mut processed_txids,
         None,
         chain_tracker.or(read_check_tracker),
         Some(&mut unread),
     )
-    .await
-    .map_err(|refusal| fault_for_refusal(refusal, &beef, &unread, &root_txids))?;
+    .await;
+    let mut beef = gathered.build()?;
+    walked.map_err(|refusal| fault_for_refusal(refusal, &beef, &unread, &root_txids))?;
 
     // One root transaction plus only its recursive proof dependencies: drop
     // everything a merged BEEF dragged along that no root reaches through an
@@ -665,10 +665,11 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
 /// `None` where it lacks something whatever the headers say.
 fn fault_for_unread(beef: &Beef, unread: &Unread, roots: &[String]) -> Option<Error> {
     let (_, fault) = unread.first()?;
-    let mut whole = beef.clone();
+    let mut whole = Gathered::of(beef.clone());
     for (bundle, _) in unread {
-        merge_beef_linked(&mut whole, bundle).ok()?;
+        whole.merge(bundle).ok()?;
     }
+    let mut whole = whole.build().ok()?;
     let holds = |root: &String| whole.find_txid_text(root).is_some();
     if !roots.iter().all(holds) {
         return None;
@@ -733,13 +734,13 @@ pub(super) async fn change_coin_gap(
     let roots = [txid.to_string()];
     let gap = |missing, fault| Ok(Some(CoinGap { missing, fault }));
     let mut unread = Unread::new();
-    let mut beef = Beef::new();
+    let mut gathered = Gathered::of(Beef::new());
     let mut pending = vec![(txid.to_string(), 0)];
     let mut processed = HashSet::new();
     let walked = walk_noting_unread(
         &mut *conn,
         writer,
-        &mut beef,
+        &mut gathered,
         &mut pending,
         &mut processed,
         None,
@@ -747,6 +748,7 @@ pub(super) async fn change_coin_gap(
         Some(&mut unread),
     )
     .await;
+    let mut beef = gathered.build()?;
     match walked {
         Ok(()) => {}
         // The coin's own transaction is not stored.

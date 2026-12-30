@@ -10,6 +10,7 @@ mod beef_storage;
 mod beef_walk;
 mod broadcast;
 mod change;
+mod gathered;
 mod inputs;
 mod must_spend;
 mod one_spender;

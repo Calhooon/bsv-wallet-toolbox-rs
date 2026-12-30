@@ -1,9 +1,10 @@
 use super::beef_storage::parse_input_txids;
+use super::gathered::{carried_by, flag_leaves};
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Validate a stored BEEF's merkle proofs against ChainTracker.
 ///
@@ -111,21 +112,33 @@ pub(in crate::storage::sqlx) fn merge_proof_for(
 /// gave it is taken off (BRC-237, `crate::proof_leaf::unlink_unprovable`).
 pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
     crate::proof_leaf::unlink_unprovable(beef);
-    let unlinked: Vec<Txid> = beef
+    let unlinked: HashSet<Txid> = beef
         .txs()
         .iter()
         .filter(|tx| tx.bump_index().is_none())
         .filter(|tx| tx.raw_tx().is_none_or(crate::proof_leaf::path_can_prove))
         .map(|tx| tx.txid())
         .collect();
+    // One look at each path, whatever the count of the entries: the last that
+    // carries each of them.
+    let mut last: HashMap<Txid, usize> = HashMap::new();
+    for (i, bump) in beef.bumps().iter().enumerate() {
+        last.extend(
+            carried_by(bump)
+                .filter(|t| unlinked.contains(t))
+                .map(|t| (t, i)),
+        );
+    }
+    let mut of_path: HashMap<usize, HashSet<Txid>> = HashMap::new();
+    for (txid, i) in last {
+        of_path.entry(i).or_default().insert(txid);
+    }
     let mut linked = false;
-    for txid in unlinked {
-        if let Some(bump_idx) = beef.bumps().iter().rposition(|b| b.contains(txid)) {
-            let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(txid));
-            if beef.set_bump_index(txid, Some(bump_idx)).is_ok() {
-                linked = true;
-            }
+    for (i, txids) in of_path {
+        for txid in &txids {
+            linked |= beef.set_bump_index(*txid, Some(i)).is_ok();
         }
+        let _ = beef.edit_bump(i, |bump| flag_leaves(bump, txids));
     }
     if linked {
         // A transaction that became proven moves ahead of its children.

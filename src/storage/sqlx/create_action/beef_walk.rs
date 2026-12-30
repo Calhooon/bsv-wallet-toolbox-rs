@@ -1,12 +1,10 @@
-use super::beef_graph::{
-    compact_stored_beef, merge_beef_linked, merge_proof_for, prune_beef_to_roots,
-    validate_stored_beef,
-};
+use super::beef_graph::{compact_stored_beef, prune_beef_to_roots, validate_stored_beef};
 use super::beef_storage::{get_stored_beef, get_tx_with_proof, parse_input_txids};
 use super::broadcast::{
     fetch_held_ancestors_proof, local_record_age_secs, try_network_fallback,
     MIN_AGE_FOR_PROOF_LOOKUP_SECS,
 };
+use super::gathered::Gathered;
 use super::proof_asks::WalkAsks;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
@@ -125,27 +123,33 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     storage: Option<&StorageSqlx>,
     chain_tracker: Option<&dyn ChainTracker>,
 ) -> Result<()> {
-    walk_noting_unread(
+    let mut gathered = Gathered::of(std::mem::take(beef));
+    let walked = walk_noting_unread(
         conn,
         writer,
-        beef,
+        &mut gathered,
         pending_txids,
         processed_txids,
         storage,
         chain_tracker,
         None,
     )
-    .await
+    .await;
+    *beef = gathered.build()?;
+    walked
 }
 
 /// `beef_bfs_walk`, the bundles it left out for want of the tracker's answer
 /// kept in `unread`: createAction reads there whether what it lacks is the
 /// answer or the ancestor (`beef::fault_for_unread`).
+///
+/// What the walk meets is gathered, and merged once by its caller, after it
+/// (`gathered.rs`): its work grows with the coins and the proofs it carries.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn walk_noting_unread(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
-    beef: &mut Beef,
+    gathered: &mut Gathered,
     pending_txids: &mut Vec<(String, usize)>,
     processed_txids: &mut HashSet<String>,
     storage: Option<&StorageSqlx>,
@@ -166,6 +170,7 @@ pub(super) async fn walk_noting_unread(
     let read_check_tracker: Option<&dyn ChainTracker> =
         chain_tracker.or(storage_tracker.as_deref());
 
+    let mut queued: HashSet<String> = pending_txids.iter().map(|(t, _)| t.clone()).collect();
     while let Some((txid, depth)) = pending_txids.first().cloned() {
         pending_txids.remove(0);
 
@@ -195,15 +200,15 @@ pub(super) async fn walk_noting_unread(
         // Not for a transaction of exactly 64 bytes (BRC-237,
         // `crate::proof_leaf`): no path proves it, so it is never linked
         // here and takes the legs below, as an unproven one does.
-        if let Some(bump_idx) = beef
-            .bumps()
-            .iter()
-            .rposition(|b| crate::txid_text::path_contains(b, &txid))
-        {
-            // Decide from a copy: no borrow of `beef` may live across the await.
-            let existing = beef
-                .find_txid_text(&txid)
-                .map(|e| (e.bump_index().is_some(), e.raw_tx().map(<[u8]>::to_vec)));
+        //
+        // Asked of the one map from a txid to the last path that carries it
+        // (`gathered.rs`): no path is searched.
+        let id = crate::txid_text::txid_of(&txid);
+        if let Some((id, bump_idx)) = id.and_then(|id| Some((id, gathered.path_of(id)?))) {
+            // Decide from a copy: no borrow of `gathered` may live across the await.
+            let existing = gathered
+                .find(id)
+                .map(|held| (held.proven, held.raw.map(<[u8]>::to_vec)));
             let linked_already = existing.as_ref().is_some_and(|(linked, _)| *linked);
             let raw = match existing {
                 Some((_, raw)) => raw,
@@ -212,18 +217,16 @@ pub(super) async fn walk_noting_unread(
                     .map(|data| data.raw_tx),
             };
             if raw.as_deref().is_none_or(crate::proof_leaf::path_can_prove) {
-                if let Some(id) = crate::txid_text::txid_of(&txid) {
-                    let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(id));
-                }
+                gathered.flag(bump_idx, id);
                 if let (false, Some(raw)) = (linked_already, raw) {
-                    beef.merge_raw_tx(raw, Some(bump_idx))?;
+                    gathered.add_raw(raw, Some(bump_idx))?;
                 }
                 continue;
             }
         }
 
         // Check if already in BEEF (from user inputBEEF or previously merged)
-        if beef.find_txid_text(&txid).is_some() {
+        if id.is_some_and(|id| gathered.find(id).is_some()) {
             continue;
         }
 
@@ -304,7 +307,7 @@ pub(super) async fn walk_noting_unread(
                 };
 
                 if stored_beef_valid {
-                    merge_beef_linked(beef, &stored_beef)?;
+                    gathered.merge(&stored_beef)?;
 
                     for beef_tx in stored_beef.txs() {
                         processed_txids.insert(beef_tx.txid().to_string());
@@ -313,7 +316,7 @@ pub(super) async fn walk_noting_unread(
                     // Only a structurally complete stored graph can end the
                     // walk. An unsourced stored body is discarded above and
                     // its raw subject takes the recursive input path below.
-                    if beef.find_txid_text(&txid).is_some() {
+                    if id.is_some_and(|id| gathered.find(id).is_some()) {
                         continue;
                     }
                 }
@@ -381,7 +384,10 @@ pub(super) async fn walk_noting_unread(
                         } else {
                             // P0-1d: merged with this txid's own leaf
                             // flagged, so the link survives the bytes.
-                            let bump_index = merge_proof_for(beef, merkle_path, &txid);
+                            let bump_index = match id {
+                                Some(id) => gathered.add_proof(merkle_path, id)?,
+                                None => None,
+                            };
                             if bump_index.is_none() {
                                 tracing::warn!(
                                     txid = %txid,
@@ -413,7 +419,8 @@ pub(super) async fn walk_noting_unread(
                     "the stored bytes of {txid} are not a transaction: {e}"
                 ))
             };
-            beef.merge_raw_tx(tx_data.raw_tx.clone(), bump_index)
+            gathered
+                .add_raw(tx_data.raw_tx.clone(), bump_index)
                 .map_err(|e| not_a_transaction(e.to_string()))?;
 
             // If no merkle proof, we need to recurse to this transaction's inputs
@@ -424,9 +431,8 @@ pub(super) async fn walk_noting_unread(
                 let input_txids = parse_input_txids(&tx_data.raw_tx)
                     .map_err(|e| not_a_transaction(e.to_string()))?;
                 for input_txid in input_txids {
-                    if !processed_txids.contains(&input_txid)
-                        && !pending_txids.iter().any(|(t, _)| t == &input_txid)
-                    {
+                    // One queued before is waiting, or was walked.
+                    if !processed_txids.contains(&input_txid) && queued.insert(input_txid.clone()) {
                         pending_txids.push((input_txid, depth.saturating_add(1)));
                     }
                 }
