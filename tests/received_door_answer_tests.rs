@@ -179,7 +179,6 @@ fn cell(road: Road, least: ReceivedTake) -> (Fields, Stands) {
         ATakeThatWasNotWritten | AgainATakeThatWasNotWritten => {
             (waits, Some((Held, NoBroadcaster)))
         }
-        ANodesWordCameFirstBesideARival if by_proof_alone => (waits, Some((Held, Node))),
         ANodesWordCameFirstBesideARival => (SendingBeside, Some((Held, Node))),
         OverATakenOneBesideARival => (SendingBeside, Some((Held, NoBroadcaster))),
         // A block holds it, so a node does; the rival's proof stands, and the

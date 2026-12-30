@@ -210,14 +210,11 @@ async fn cell(pays: Pays, depth: Depth, when: When, least: ReceivedTake) {
         When::BeforeThePayment => {
             let args = w.paid.unmined.clone();
             let answer = w.wallet.internalize_action(args, Some(ORIGIN)).await;
-            let unchecked = (Pays::Others, Depth::Below, ReceivedTake::Node);
             let said = match depth {
                 Depth::At => "review [DoubleSpend] [Failed]",
-                // A proof above the depth, of a payment that beats nothing in
-                // the store, was not checked: it is when it is met again. Until
-                // then the wallet's own payment is offered and this one waits.
-                _ if (pays, depth, least) == unchecked => "review [DoubleSpend] [Sending]",
-                Depth::Below => "review [ServiceError] [Sending]",
+                // Q is the one offered, and this one waits beside it, whether
+                // or not a node has it and Q's proof was checked.
+                Depth::Below => "review [DoubleSpend] [Sending]",
             };
             assert_eq!(common::read_answer(answer), said, "{cell}");
             if (pays, depth) == (Pays::Others, Depth::Below) {

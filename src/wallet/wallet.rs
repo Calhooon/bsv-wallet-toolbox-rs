@@ -874,11 +874,12 @@ where
                 let word = standing.map(|standing| standing.word);
                 let least = standing.map_or_else(Default::default, |s| s.taken_on);
                 let waits = standing.and_then(|standing| standing.plain.waits);
-                let beside = waits == Some(ReceivedWait::Withheld)
-                    && matches!(&answer, ReceivedAnswer::Held { competitors, .. } if !competitors.is_empty());
-                Some(super::internalize_answer::held_sentence(
-                    word, least, beside,
-                ))
+                Some(match waits {
+                    Some(ReceivedWait::Withheld) => {
+                        super::internalize_answer::withheld_sentence(&answer)
+                    }
+                    _ => super::internalize_answer::held_sentence(word, least),
+                })
             } else {
                 None
             };

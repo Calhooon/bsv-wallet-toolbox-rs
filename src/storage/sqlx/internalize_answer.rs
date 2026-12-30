@@ -28,6 +28,7 @@
 
 // The refusal predicate stays beside the door (`internalize_action.rs`),
 // where the architecture ratchet counts its two text sites.
+use super::contested_change::WaitsFor;
 use super::internalize_action::is_refusal;
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
@@ -95,9 +96,12 @@ impl ReceivedAnswer {
 /// double spend of the transactions whose checked proof has beaten the
 /// payment, by their names, and on a service fault where there is none.
 ///
-/// One the store withholds (`contested_change`) is not taken: it is held on
-/// the double spend of the transaction that is offered in its place, by its
-/// name. It is taken once that one ends or its own proof is checked.
+/// One the store withholds (`contested_change`) is not taken: where another
+/// transaction holds a coin it, or what it is built on, spends, it is held on
+/// that double spend, by the other's txid, or by none of one that is not
+/// signed. So is one no node has yet that nobody answered for, since a node's
+/// word would not take it. It is taken once the other ends or its own proof is
+/// checked. Under one that ended it is held on a service fault.
 ///
 /// A read that fails is no word of the store's, and only that word is a yes:
 /// the payment is held.
@@ -119,14 +123,25 @@ pub(super) async fn as_the_store_holds(
         if taken && withheld.is_none() {
             return Ok(ReceivedAnswer::Taken);
         }
-        if !taken && heard != ReceivedAnswer::Taken {
+        let nobody_said = heard == ReceivedAnswer::no_answer();
+        let beside = match withheld {
+            Some(WaitsFor::Another(txid)) => Some(txid),
+            Some(WaitsFor::AnEnded) | None => None,
+        };
+        if !taken && heard != ReceivedAnswer::Taken && !(nobody_said && beside.is_some()) {
             return Ok(heard);
         }
         let mut competitors = super::beaten::beaten_by_on(&mut conn, txid).await?;
         if competitors.is_empty() {
-            competitors.extend(withheld.cloned().flatten());
+            competitors.extend(beside.cloned().flatten());
         }
-        Ok(held_for(competitors))
+        if competitors.is_empty() && beside.is_none() {
+            return Ok(ReceivedAnswer::no_answer());
+        }
+        Ok(ReceivedAnswer::Held {
+            status: ReviewActionResultStatus::DoubleSpend,
+            competitors,
+        })
     };
     let said: Result<ReceivedAnswer> = said.await;
     said.unwrap_or_else(|e| {
@@ -138,18 +153,6 @@ pub(super) async fn as_the_store_holds(
         );
         ReceivedAnswer::no_answer()
     })
-}
-
-/// Held on the double spend of `competitors`, or where none is named on a
-/// service fault.
-fn held_for(competitors: Vec<String>) -> ReceivedAnswer {
-    if competitors.is_empty() {
-        return ReceivedAnswer::no_answer();
-    }
-    ReceivedAnswer::Held {
-        status: ReviewActionResultStatus::DoubleSpend,
-        competitors,
-    }
 }
 
 /// One instance's answer to the door's post.

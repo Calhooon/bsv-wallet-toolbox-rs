@@ -223,15 +223,17 @@ pub enum ReceivedAnswer {
     Taken,
     /// It is not counted (`sending`). Beside another transaction of the wallet
     /// that spends a coin it spends and is offered in its place it is held on
-    /// `DoubleSpend`, by that one's txid, though a node has it: it is taken
-    /// once that one ends or its own proof is checked. As this crate's store answers it, it is
-    /// valid and kept, and a later word takes it with nothing asked of the
+    /// `DoubleSpend`, though a node has it, by that one's txid, or by none
+    /// where that one is an action not signed yet: it is taken once that one
+    /// ends or its own proof is checked. As this crate's store answers it, it
+    /// is valid and kept, and a later word takes it with nothing asked of the
     /// payer. An answer the call cannot read is held too.
     Held {
         /// What the broadcasters said, as the answer's review has it;
         /// `ServiceError` where the answer carries no review of the payment.
         status: ReviewActionResultStatus,
-        /// The transactions named as spending a coin it spends, by txid.
+        /// The transactions named as spending a coin it spends, by txid; none
+        /// on a `DoubleSpend` beside an action that is not signed yet.
         competitors: Vec<String>,
     },
     /// The store answered that it failed (`failed`): it is not counted, and

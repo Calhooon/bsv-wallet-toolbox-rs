@@ -365,6 +365,51 @@ async fn the_later_payment_is_held_by_name_and_taken_when_the_pair_is_decided() 
     }
 }
 
+/// Beside an action of the wallet's own that is not signed yet the payment is
+/// held on the double spend too, a node having it or not, with no txid, since
+/// there is none; and by its txid once it is signed. At neither does the wallet
+/// say that a node's word will take it.
+#[tokio::test]
+async fn a_payment_beside_an_own_action_is_held_by_its_txid_or_by_none_before_it_is_signed() {
+    for a_node_has_it in [false, true] {
+        let mut scene = Scene::new().await;
+        let own = scene.starts_own(1, 1_000).await.unwrap();
+        let at = scene.received(&[1], &[]).await;
+        if a_node_has_it {
+            scene.node_word(at, 1).await;
+        }
+        let beside = |competitors| ReceivedAnswer::Held {
+            status: ReviewActionResultStatus::DoubleSpend,
+            competitors,
+        };
+        assert_eq!(scene.answer(at).await, beside(vec![]), "{a_node_has_it}");
+        says_what_it_waits_for(&scene, at, None).await;
+        let signed = scene.signs_own(&own, true).await;
+        assert_eq!(scene.answer(at).await, beside(vec![signed.clone()]));
+        says_what_it_waits_for(&scene, at, Some(&signed)).await;
+    }
+}
+
+/// What the wallet's door says of the payment `at`, held beside `by`.
+async fn says_what_it_waits_for(scene: &Scene, at: usize, by: Option<&str>) {
+    let refused = scene
+        .w
+        .internalize_action(scene.presentation(at, None), APP);
+    let refused = refused.await.unwrap_err();
+    let told = refused.to_string();
+    println!("{told}");
+    assert!(told.contains("is counted in its place"), "{told}");
+    assert!(!told.contains("once a node holds it"), "{told}");
+    let bsv_rs::Error::WalletReviewActions(refusal) = refused else {
+        panic!("{refused:?}");
+    };
+    let said = &refusal.review_action_results[0];
+    let double_spend = bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend;
+    assert_eq!(said.status, double_spend);
+    let named = said.competing_txs.as_ref().map(|by| by[0].to_string());
+    assert_eq!(named.as_deref(), by);
+}
+
 /// The same of a payment new to the door, which a node is heard to have in
 /// that call.
 #[tokio::test]

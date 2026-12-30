@@ -99,10 +99,18 @@ struct Coin {
 /// recorded by its place before the store held its row is one with it.
 type Coins = BTreeMap<(Option<Outpoint>, Option<i64>), Coin>;
 
-/// The withheld transactions, by row, each with the txid of the one that holds
-/// the coin it, or what it is built on, lost: `None` where that one is not
-/// signed, and under one that ended.
-pub(crate) type Makers = BTreeMap<i64, Option<String>>;
+/// The withheld transactions, by row, each with what it waits for.
+pub(crate) type Makers = BTreeMap<i64, WaitsFor>;
+
+/// What a withheld transaction waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WaitsFor {
+    /// The one that holds the coin it, or what it is built on, lost: its txid,
+    /// `None` of one that is not signed.
+    Another(Option<String>),
+    /// One it is built on, which ended.
+    AnEnded,
+}
 
 /// Whether the store holds any record: one seek of the event's index.
 pub(crate) const ANY_RECORD: &str =
@@ -389,7 +397,10 @@ pub(crate) async fn withheld_makers_on(
     Ok(judged.map(|judged| {
         let txid = |id: &i64| judged.line.members.get(id).and_then(|m| m.txid.clone());
         let withheld = judged.withheld.iter();
-        let withheld = withheld.map(|(id, holder)| (*id, holder.as_ref().and_then(txid)));
+        let withheld = withheld.map(|(id, holder)| match holder {
+            Some(holder) => (*id, WaitsFor::Another(txid(holder))),
+            None => (*id, WaitsFor::AnEnded),
+        });
         (
             withheld.collect(),
             ReadFrom::of(&judged.line, &judged.coins),
