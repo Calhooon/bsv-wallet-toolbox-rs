@@ -84,19 +84,19 @@ pub(super) async fn allocate_named_change_input(
 }
 
 /// One named coin and the rules it is read under.
-struct NamedCoin {
+struct NamedCoin<'a> {
     index: usize,
     output_id: i64,
     user_id: i64,
     basket_id: i64,
-    rule: ReceivedRule,
+    rule: ReceivedRule<'a>,
 }
 
-impl NamedCoin {
+impl NamedCoin<'_> {
     /// The coin's row, its parent's status and whether it is managed change
     /// of the default basket (#295's clause) that this action's received rule
     /// offers.
-    fn sql(rule: ReceivedRule) -> String {
+    fn sql(rule: ReceivedRule<'_>) -> String {
         let received = rule.offered_clause();
         format!(
             r"
@@ -116,9 +116,9 @@ impl NamedCoin {
     /// Reads the coin, refusing by name one that is not this user's, not
     /// wallet-managed change of the default basket, spent or reserved, a
     /// received coin whose transaction no node holds yet, or that waits for
-    /// its proof, the action naming no rule (`Error::PaymentHeld`), one whose
+    /// its proof, the action not naming the rule for it (`Error::PaymentHeld`), one whose
     /// transaction is not `completed`, or change that stands on one, when the
-    /// action does not name the rule, one whose transaction is neither `completed` nor `unproven` (nor a held
+    /// action does not name the rule for each payment under it, one whose transaction is neither `completed` nor `unproven` (nor a held
     /// receipt a node holds), or withheld change (the pick's own set).
     async fn read(
         &self,
@@ -155,20 +155,21 @@ impl NamedCoin {
         let below_proof = received && (status == "unproven" || status == "sending");
         let of = get(&row, "transaction_id")?;
         if below_proof {
-            refuse_unreachable(conn, of, &txid, self.rule.named).await?;
+            refuse_unreachable(conn, of, &txid, self.rule.named.covers(&txid)).await?;
         }
-        if let Err(why) = self.rule.ask_on(conn, of).await? {
+        if let Err(why) = self.rule.ask_on(conn, of, &txid).await? {
             return Err(refusal(index, outpoint, why));
         }
         // A coin of the wallet's own that waits, at the settings that ask it.
-        let waits = !received && !self.rule.named && !self.rule.is_default();
+        let waits = !received && !self.rule.spends_on_a_nodes_word();
         if waits && !get::<bool>(&row, "offered")? {
             return Err(refusal(
                 index,
                 outpoint,
                 format!(
                     "stands on a received coin not yet proven, its own transaction {status}, \
-                     not completed; the action does not name underReceivedRule"
+                     not completed; {}",
+                    self.rule.not_named()
                 ),
             ));
         }

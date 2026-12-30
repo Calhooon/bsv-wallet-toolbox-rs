@@ -1,7 +1,7 @@
 //! THE READ TELLS THE TRUTH: what `received_standing` and `received_payments`
 //! say of a received coin, beside what an action that reaches for it is given.
 //! Every setting, by every scene a payment can stand in, by every road to its
-//! coin, with the label and without: the read says "offered" where the coin is
+//! coin, with the label, in each of its forms, and without: the read says "offered" where the coin is
 //! spent, and "waits", with the reason, where it is refused. Real SQLite, a
 //! mock broadcaster; nothing is sent.
 
@@ -28,7 +28,7 @@ use common::{
     args, derived_key, p2pkh_bytes, payment, proven_beef_paying, spend_beef_apart, World, ORIGIN,
     RULE, WORTH,
 };
-use roads::{insertion, naming, over_an_unproven_parent, Did, Road, OUT, ROADS};
+use roads::{insertion, naming, over_an_unproven_parent, Did, Road, NAMED, OUT, ROADS};
 use scenes::{Word, NODE};
 
 /// Where the payment stands, and how it came to.
@@ -212,15 +212,16 @@ fn refusal(why: ReceivedWait) -> Did {
     }
 }
 
-/// Every cell of `least`: 13 scenes by 5 roads by the label or none.
+/// Every cell of `least`: 13 scenes by 5 roads by the plain label, the one for
+/// this payment, the one for another, or none.
 async fn the_read_beside_the_doors(least: ReceivedTake) {
     let mut differ = Vec::new();
     let mut cells = 0;
     for scene in SCENES {
         for road in ROADS {
-            for labels in [&[][..], &[RULE]] {
+            for names in NAMED {
                 let w = scene.world(least, road == Road::Inputs).await;
-                let name = format!("{least:?} {scene:?} {road:?} named={}", !labels.is_empty());
+                let name = format!("{least:?} {scene:?} {road:?} named={names:?}");
                 let standing = w.standing().await;
                 let auth = w.auth().await;
                 let all = w.store().received_payments(&auth).await.unwrap();
@@ -231,7 +232,7 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
                 assert_eq!(listed[0].satoshis, scene.worth(), "{name}");
 
                 // The allocator's signature names no rule.
-                let named = !labels.is_empty() && road != Road::Allocator;
+                let named = names.covers() && road != Road::Allocator;
                 let spend = if named {
                     standing.named
                 } else {
@@ -242,7 +243,7 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
                 } else {
                     spend.waits
                 };
-                let did = w.does(road, labels).await;
+                let did = w.does_naming(road, names).await;
                 let is_true = match (&did, says) {
                     (Did::Spent { .. }, None) => true,
                     (Did::NotOffered, Some(_)) => road.picks(),
@@ -280,7 +281,7 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
         }
     }
     println!("CELLS {least:?}: {cells} compared, {} differ", differ.len());
-    assert_eq!(cells, 130);
+    assert_eq!(cells, 260);
     assert!(differ.is_empty(), "{differ:#?}");
 }
 

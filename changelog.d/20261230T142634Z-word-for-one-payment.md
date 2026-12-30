@@ -1,0 +1,9 @@
+### Added
+
+- A host can give the word for ONE received payment. An action labelled `underReceivedRule:<txid>`, one label a payment, may spend the coins of the payments it names before their proofs are checked, once a node holds them, and the wallet's own change where every received payment below its proof that it is built on is named. Nothing else below a proof is opened by it: what stands on a payment not named waits as it does for an action with no label.
+  - The plain label `underReceivedRule` is the word for the whole action, as it was; beside the new form it decides. No label answers as it did, at every value of `WalletOptions::received_take`. At `ReceivedTake::Node` the one kind the new form reaches is a payment that arrived over a transaction with no proof, which waits there today.
+  - The same answer on every road: the wallet's pick, the must-spend list of `create_action_offering` and a coin named in `inputs`. A coin the word does not cover is refused by name: `the action names underReceivedRule for other payments`, or `Error::PaymentHeld` where the payment arrived over a transaction with no proof.
+  - The txid is read in either case. One the store holds no received payment of names nothing and refuses nothing.
+  - REFUSED: `createAction` with a label that begins `underReceivedRule:` and is followed by anything but a txid of 64 hexadecimal digits answers `Error::ValidationError` with the label in its text (`WalletRefusalClass::InvalidParameter`), and nothing is written. Before, such a label was stored as any other.
+  - `ReceivedStanding::named` and `pick_waits(true)` answer for an action whose word covers the payment, by either form; `plain` and `pick_waits(false)` for one whose word does not, though it names others.
+  - Recorded as before: an action given a received coin below its proof carries the plain label too, written by the wallet, whichever form its caller used, so `listActions` finds it by one label.
