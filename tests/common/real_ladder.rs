@@ -12,6 +12,7 @@
 
 #![allow(dead_code)]
 
+use crate::with_and_without;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
@@ -225,6 +226,7 @@ pub async fn payment_in(
     let identity = root.public_key().to_hex();
     store.migrate("ladder", &identity).await.unwrap();
     store.make_available().await.unwrap();
+    with_and_without::on(store.writer()).await;
     store
         .set_chain_tracker(Arc::new(MockChainTracker::always_valid(800_000)))
         .await;
@@ -353,7 +355,9 @@ impl Payment {
             reference: self.txid.clone(),
         };
         use bsv_wallet_toolbox_rs::Error::SdkError;
-        let answer = match self.store.abort_action(&self.auth, args).await {
+        let answer = self.store.abort_action(&self.auth, args).await;
+        with_and_without::heard(&answer);
+        let answer = match answer {
             Ok(done) if done.aborted => "aborted",
             Ok(_) => "left",
             Err(SdkError(bsv_rs::Error::AbortAccepted(_))) => "refused",

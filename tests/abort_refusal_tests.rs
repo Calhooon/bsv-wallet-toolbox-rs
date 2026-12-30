@@ -2,8 +2,12 @@
 
 #![cfg(feature = "sqlite")]
 
+#[path = "common/with_and_without.rs"]
+mod with_and_without;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use with_and_without::{scenes, the_same_each_time};
 
 use async_trait::async_trait;
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
@@ -52,6 +56,7 @@ impl Seeded {
             .await
             .unwrap();
         storage.make_available().await.unwrap();
+        with_and_without::on(storage.writer()).await;
         let identity = "a".repeat(66);
         let (user, _) = storage.find_or_insert_user(&identity).await.unwrap();
         let now = chrono::Utc::now();
@@ -131,14 +136,17 @@ impl Seeded {
     }
 
     async fn abort(&self) -> bsv_wallet_toolbox_rs::Result<bsv_rs::wallet::AbortActionResult> {
-        self.storage
+        let answer = self
+            .storage
             .abort_action(
                 &self.auth,
                 AbortActionArgs {
                     reference: "abort-ref".to_string(),
                 },
             )
-            .await
+            .await;
+        with_and_without::heard(&answer);
+        answer
     }
 
     fn assert_no_chain_calls(&self) {
@@ -463,4 +471,27 @@ async fn a_failed_request_with_a_stored_proof_refuses_the_abort_and_the_retire()
     );
     assert_eq!(s.snapshot().await, before);
     s.assert_no_chain_calls();
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("abort_refusal_tests.rs"),
+        scenes![
+            abort_unproven_without_chain_evidence_is_refused_without_writes_or_calls,
+            abort_sending_with_a_request_acceptance_is_refused_without_writes_or_calls,
+            abort_sending_when_every_named_instance_refused_uses_no_chain_calls,
+            retire_undeliverable_with_an_accepting_word_is_refused_without_writes_or_calls,
+            abort_sending_refuses_each_accepting_memory_word_despite_another_refusal,
+            abort_sending_refuses_each_request_status_past_the_post,
+            abort_sending_refuses_acceptance_kept_in_request_history_after_a_refusal,
+            abort_sending_refuses_each_tracker_word_past_built,
+            abort_pending_status_labels_do_not_hide_an_accepting_word,
+            abort_sending_with_no_acceptance_ignores_words_inside_error_text,
+            an_unfail_request_refuses_the_abort_and_the_retire,
+            a_failed_request_with_a_stored_proof_refuses_the_abort_and_the_retire
+        ],
+    );
 }

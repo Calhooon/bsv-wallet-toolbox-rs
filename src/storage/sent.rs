@@ -68,6 +68,12 @@ pub(crate) fn shown_name(name: &str) -> &str {
     service(name).0
 }
 
+/// Is `name` an explorer's? It is sent the transactions a post names, each
+/// alone, and none its bundle only carries.
+pub(crate) fn is_explorer(name: &str) -> bool {
+    service(name).1 == PostInstanceKind::Explorer
+}
+
 /// The kinds of a word a service said of a payment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

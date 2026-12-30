@@ -18,6 +18,8 @@ mod real_ladder;
 mod seed;
 #[path = "common/standing.rs"]
 mod standing;
+use standing::with_and_without;
+use with_and_without::{scenes, the_same_each_time};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -491,4 +493,22 @@ async fn a_payment_held_through_its_child_is_refused_by_the_abort_and_the_retire
         }
     }
     real_ladder::all_as_told(&wrong);
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("held_descendant_tests.rs"),
+        scenes![
+            a_held_child_stands_whatever_road_ended_its_parent,
+            no_answer_of_a_status_source_moves_a_held_child,
+            a_checked_proof_at_the_depth_ends_a_held_child,
+            a_proof_short_of_the_depth_is_evidence_once_it_is_deep_enough,
+            beside_a_held_child_what_nobody_holds_ends_and_the_next_pass_writes_nothing,
+            a_proof_of_the_held_child_or_of_its_parent_raises_the_parent,
+            a_payment_held_through_its_child_is_refused_by_the_abort_and_the_retire
+        ],
+    );
 }

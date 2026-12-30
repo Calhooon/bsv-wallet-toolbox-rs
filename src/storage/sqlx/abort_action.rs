@@ -840,7 +840,12 @@ async fn schedule_lost(storage: &StorageSqlx, lost: &[(i64, Lost)]) {
 // =============================================================================
 
 #[cfg(test)]
+#[path = "../../../tests/common/with_and_without.rs"]
+mod with_and_without;
+
+#[cfg(test)]
 mod tests {
+    use super::with_and_without::{scenes, the_same_each_time};
     use super::*;
     use crate::services::broadcast_memory::{
         BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_MINED,
@@ -869,6 +874,17 @@ mod tests {
         }
     }
 
+    /// The abort, its answer kept for the comparison at the end.
+    async fn abort_action_internal(
+        storage: &StorageSqlx,
+        user_id: i64,
+        args: AbortActionArgs,
+    ) -> Result<AbortActionResult> {
+        let answer = super::abort_action_internal(storage, user_id, args).await;
+        with_and_without::heard(&answer);
+        answer
+    }
+
     /// Helper to create test storage
     async fn setup_test_storage() -> (StorageSqlx, i64, AuthId) {
         let storage = StorageSqlx::in_memory().await.unwrap();
@@ -877,6 +893,7 @@ mod tests {
             .await
             .unwrap();
         storage.make_available().await.unwrap();
+        with_and_without::on(storage.writer()).await;
 
         let identity_key = "a".repeat(66);
         let (user, _) = storage.find_or_insert_user(&identity_key).await.unwrap();
@@ -2083,5 +2100,38 @@ mod tests {
         assert!(!is_potential_txid(
             "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdeg"
         ));
+    }
+
+    /// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+    /// every scene here, with it, without it and with one that says all.
+    #[test]
+    fn the_abort_answers_the_same_with_and_without_the_record() {
+        the_same_each_time(
+            include_str!("abort_action.rs"),
+            scenes![
+                test_abort_unsigned_transaction_success,
+                test_abort_completed_transaction_fails,
+                test_abort_nonexistent_reference_fails,
+                test_abort_under_another_number_fails,
+                test_outputs_released_after_abort,
+                test_abort_unprocessed_transaction_success,
+                test_abort_incoming_transaction_fails,
+                test_abort_incoming_transaction_by_txid_fails,
+                test_abort_failed_transaction_fails,
+                test_abort_by_txid_success,
+                test_abort_nosend_transaction_success,
+                test_abort_sending_with_an_accepting_broadcaster_is_refused,
+                test_abort_sending_without_acceptance_releases_inputs_and_retires_descendants,
+                test_abort_unproven_with_chain_seen_row_is_refused,
+                test_abort_unproven_with_a_mined_row_from_any_provider_is_refused,
+                test_abort_sending_with_a_proven_descendant_is_refused,
+                test_a_broadcaster_status_never_counts_as_chain_evidence_however_often_refreshed,
+                test_abort_unfail_transaction_success,
+                test_abort_nonexistent_txid_fails,
+                test_abort_by_txid_under_another_number_fails,
+                test_abort_unproven_transaction_by_txid_is_always_refused,
+                test_abort_funds_available_after_abort
+            ],
+        );
     }
 }
