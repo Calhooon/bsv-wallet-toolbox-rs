@@ -77,6 +77,15 @@
 //! this process's, one store a file a process; after a kill only DIRTY is
 //! left, which the next solo post settles.
 //!
+//! A BROADCASTER IS A NAME, as its words give it. An untagged build from
+//! before `2420f3db` kept a post of a service that erred under one name
+//! (`WhatsOnChain`) and its answer under another (`WoC`). There a holding word
+//! under either name holds, whatever stands under the other, so two names are
+//! never freer than one. They can be less free: under one name a later solo
+//! post that was refused lets the word go. The record does not say that such a
+//! post came: a refusal reported with no guard can leave the same words, times
+//! and DIRTY (`post_record_names_tests.rs`).
+//!
 //! FOR A READER ALONE, two times are kept beside them: when the last start
 //! was written, and when each word was. By DIRTY (`PostRecord::unreported`)
 //! and these a host tells the words of the last post from those of one
@@ -201,7 +210,7 @@ struct Word {
 }
 
 /// What a request's history holds under [`POSTS`].
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Posts {
     /// A post was written as leaving and no solo post has reported since.
     dirty: bool,
@@ -874,11 +883,15 @@ impl super::StorageSqlx {
 }
 
 #[cfg(test)]
+#[path = "post_record_names_tests.rs"]
+pub(super) mod names_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// An entry as a broadcaster's own provider writes it for `status`.
-    fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
+    pub(super) fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
         PostTxResultForTxid {
             txid: txid.to_string(),
             status: status.to_string(),
@@ -903,7 +916,7 @@ mod tests {
         }
     }
 
-    fn word(entries: Vec<PostTxResultForTxid>) -> PostBeefResult {
+    pub(super) fn word(entries: Vec<PostTxResultForTxid>) -> PostBeefResult {
         PostBeefResult {
             answers: Default::default(),
             name: "arcade".to_string(),

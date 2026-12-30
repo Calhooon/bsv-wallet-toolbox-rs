@@ -6,6 +6,7 @@
 
 use super::verdict_check::agree;
 use super::*;
+use crate::storage::sqlx::post_record::names_tests::{history_after, Answer, Event, NAMES};
 use crate::storage::WalletStorageWriter;
 use sqlx::{Column, Row, ValueRef};
 
@@ -168,6 +169,103 @@ async fn rows(store: &StorageSqlx) -> Vec<String> {
     kept
 }
 
+/// The request of the action `held` with `history`; the verdict.
+async fn told_with(scene: &Scene, history: &str) -> String {
+    sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+        .bind(history)
+        .bind("04".repeat(32))
+        .execute(scene.store.writer())
+        .await
+        .unwrap();
+    let asked = abort_verdict(&scene.store, scene.user_id, "held").await;
+    said(&asked.unwrap())
+}
+
+/// A fault under a service's older name stands beside its later refusal, by
+/// the last post, out alone: one name opens the abort, two refuse it. Another
+/// history, whose refusal came with no guard, leaves the same record and is
+/// refused under one name.
+#[tokio::test]
+async fn a_fault_under_a_services_older_name_stays_beside_its_later_refusal() {
+    use Answer::{Refused, Silent};
+    let scene = scene().await;
+    for (older, name) in NAMES {
+        let let_go = |older| {
+            history_after(&[
+                (0, Event::Start),
+                (1, Event::Solo(&[(older, Silent)])),
+                (10, Event::Start),
+                (11, Event::Solo(&[(name, Refused)])),
+            ])
+        };
+        // The clock goes back a while after the start at 10, and on again.
+        let never_let_go = |older| {
+            history_after(&[
+                (10, Event::Start),
+                (1, Event::Solo(&[(older, Silent)])),
+                (11, Event::Beside(&[(name, Refused)])),
+            ])
+        };
+        assert_eq!(let_go(older), never_let_go(older));
+        assert_eq!(told_with(&scene, &let_go(name)).await, "sent");
+        for history in [let_go(older), never_let_go(name)] {
+            let told = told_with(&scene, &history).await;
+            assert!(told.contains("with no answer on record"), "{name}: {told}");
+        }
+    }
+}
+
+/// A HISTORY KEPT UNDER TWO NAMES OF ONE SERVICE OPENS NO ABORT THAT THE SAME
+/// HISTORY UNDER ONE NAME REFUSES: the clock goes back, a host reports with no
+/// guard, and such a report comes after a post that did not ask the service.
+#[tokio::test]
+async fn an_abort_one_name_refuses_is_refused_under_two() {
+    use Answer::{Refused, Silent};
+    let scene = scene().await;
+    let mut wrong = Vec::new();
+    for (older, name) in NAMES {
+        for one_name in [true, false] {
+            let older = if one_name { name } else { older };
+            let histories: [(&str, &[(i64, Event<'_>)]); 3] = [
+                (
+                    "the clock went back ahead of the last post, which was silent",
+                    &[
+                        (60, Event::Start),
+                        (61, Event::Solo(&[(name, Refused)])),
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                    ],
+                ),
+                (
+                    "the last post was silent, then a host reported a refusal",
+                    &[
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                        (2, Event::Beside(&[(name, Refused)])),
+                    ],
+                ),
+                (
+                    "the last post did not ask it, then a host reported a refusal",
+                    &[
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                        (10, Event::Start),
+                        (11, Event::Solo(&[("ArcadeV2", Refused)])),
+                        (12, Event::Beside(&[(name, Refused)])),
+                    ],
+                ),
+            ];
+            for (case, events) in histories {
+                let told = told_with(&scene, &history_after(events)).await;
+                if !told.contains("with no answer on record") {
+                    wrong.push(format!("{older}, {name}, {case}: {told}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What `verdict` says, in a word or the refusal's text.
 fn said(verdict: &AbortVerdict) -> String {
     match verdict {
@@ -197,6 +295,42 @@ async fn the_verdict_asked_without_the_abort_is_the_aborts_own_answer() {
     assert!(matches!(nothing, Error::NotFound { .. }), "{nothing:?}");
 }
 
+/// A store holds two rows of one payment, with another built on each: the
+/// refusal names the same one of the two each time it is asked.
+#[tokio::test]
+async fn a_payment_of_two_rows_is_refused_in_the_same_words_each_time() {
+    let Scene { store, user_id, .. } = &scene().await;
+    let id = "(SELECT transaction_id FROM transactions WHERE reference = ";
+    for sql in [
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, \
+         lock_time, description, txid, created_at, updated_at) \
+         SELECT user_id, status, 'its other row', 1, 1000, 1, 0, description, txid, created_at, \
+         updated_at FROM transactions WHERE reference = 'nosend'"
+            .to_string(),
+        format!("UPDATE outputs SET spent_by = {id}'held') WHERE transaction_id = {id}'nosend')"),
+        format!(
+            "UPDATE outputs SET transaction_id = {id}'its other row'), spent_by = {id}'refused') \
+             WHERE transaction_id = {id}'spent')"
+        ),
+        format!(
+            "UPDATE proven_tx_reqs SET history = '{HELD}' WHERE txid = '{}'",
+            "03".repeat(32)
+        ),
+    ] {
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(store.writer());
+        assert_eq!(done.await.unwrap().rows_affected(), 1);
+    }
+    let mut told = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        told.insert(said(
+            &abort_verdict(store, *user_id, "nosend").await.unwrap(),
+        ));
+    }
+    assert_eq!(told.len(), 1, "{told:#?}");
+    let through = format!("transaction {}, built on it", "04".repeat(32));
+    assert!(told.first().unwrap().contains(&through), "{told:?}");
+}
+
 /// The check at each abort tells two answers apart.
 #[test]
 fn an_answer_that_is_not_the_verdict_fails_the_check() {
@@ -208,6 +342,7 @@ fn an_answer_that_is_not_the_verdict_fails_the_check() {
     assert!(agree(&open(), &aborted()));
     assert!(agree(&refused("held"), &Err(refusal("held"))));
     assert!(agree(&open(), &Err(busy())));
+    assert!(agree(&refused("held"), &Err(busy())));
     assert!(!agree(&open(), &Err(refusal("held"))));
     assert!(!agree(&refused("held"), &Err(refusal("taken"))));
     assert!(!agree(&refused("held"), &aborted()));
