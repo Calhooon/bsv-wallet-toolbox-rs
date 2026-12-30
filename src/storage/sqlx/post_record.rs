@@ -205,7 +205,7 @@ struct Word {
 }
 
 /// What a request's history holds under [`POSTS`].
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Posts {
     /// A post was written as leaving and no solo post has reported since.
     dirty: bool,
@@ -916,11 +916,15 @@ impl super::StorageSqlx {
 }
 
 #[cfg(test)]
+#[path = "post_record_names_tests.rs"]
+pub(super) mod names_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// An entry as a broadcaster's own provider writes it for `status`.
-    fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
+    pub(super) fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
         PostTxResultForTxid {
             txid: txid.to_string(),
             status: status.to_string(),
@@ -945,7 +949,7 @@ mod tests {
         }
     }
 
-    fn word(entries: Vec<PostTxResultForTxid>) -> PostBeefResult {
+    pub(super) fn word(entries: Vec<PostTxResultForTxid>) -> PostBeefResult {
         PostBeefResult {
             answers: Default::default(),
             name: "arcade".to_string(),
@@ -1126,56 +1130,6 @@ mod tests {
                 assert_eq!((posts.dirty, kept), (dirty, holding.clone()), "{sequence}");
             }
         }
-    }
-
-    /// A SERVICE THAT CHANGED ITS NAME IS NEVER FREER THAN ONE THAT DID NOT:
-    /// over every order of three posts, each out alone or two beside each
-    /// other, the name changed ahead of any of them, a record of two names
-    /// that keeps nothing keeps nothing under one name too.
-    #[test]
-    fn two_names_of_one_service_are_never_freer_than_one() {
-        let ours = "aa".repeat(32);
-        // Of each of the two services: not asked, refused, silent.
-        let answered = |name: &str, answer: usize| {
-            let entries = [vec![entry(&ours, "465")], vec![]];
-            (answer > 0).then(|| PostBeefResult {
-                name: name.to_string(),
-                ..word(entries[answer - 1].clone())
-            })
-        };
-        let free = |posts: Posts| {
-            let dirty = posts.dirty;
-            let words = posts.one_a_service();
-            !dirty && !words.is_empty() && words.values().all(|word| word.keeps_nothing)
-        };
-        let (mut both, mut closed) = (0, 0);
-        for sequence in 0..18usize.pow(3) * 4 {
-            let (order, changed) = (sequence / 4, sequence % 4);
-            let (mut one, mut two) = (Posts::default(), Posts::default());
-            for step in 0..3 {
-                let post = order / 18usize.pow(step) % 18;
-                let (solo, woc, arcade) = (post < 9, post % 3, post / 3 % 3);
-                let older = usize::try_from(step).unwrap() < changed;
-                for (posts, name) in [
-                    (&mut one, "WoC"),
-                    (&mut two, if older { "WhatsOnChain" } else { "WoC" }),
-                ] {
-                    (posts.dirty, posts.started) = (true, Some(Utc::now()));
-                    let words = [answered(name, woc), answered("ArcadeV2", arcade)];
-                    let words: Vec<_> = words.into_iter().flatten().collect();
-                    for _ in 0..if solo { 1 } else { 2 } {
-                        posts.hear(&ours, &words, solo);
-                    }
-                }
-            }
-            let (one, two) = (free(one), free(two));
-            assert!(one || !two, "{sequence}");
-            both += usize::from(one && two);
-            closed += usize::from(one && !two);
-        }
-        // Closed: a post after the refusal did not ask the service again.
-        println!("{both} free under both, {closed} under one name alone");
-        assert!(both > closed, "{both}, {closed}");
     }
 
     /// The mark and the words are read back as they were written.

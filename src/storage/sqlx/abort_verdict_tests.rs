@@ -6,6 +6,7 @@
 
 use super::verdict_check::agree;
 use super::*;
+use crate::storage::sqlx::post_record::names_tests::{history_after, Answer, Event, NAMES};
 use crate::storage::WalletStorageWriter;
 use sqlx::{Column, Row, ValueRef};
 
@@ -168,9 +169,8 @@ async fn rows(store: &StorageSqlx) -> Vec<String> {
     kept
 }
 
-/// The request of the action `held` with `posts` in its history; the verdict.
-async fn told_with(scene: &Scene, posts: serde_json::Value) -> String {
-    let history = serde_json::json!({ "posts": posts }).to_string();
+/// The request of the action `held` with `history`; the verdict.
+async fn told_with(scene: &Scene, history: &str) -> String {
     sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
         .bind(history)
         .bind("04".repeat(32))
@@ -236,7 +236,8 @@ async fn a_fault_under_a_services_older_name_ends_with_its_later_answer() {
                 unanswered,
             ),
         ] {
-            let told = told_with(&scene, posts).await;
+            let history = serde_json::json!({ "posts": posts }).to_string();
+            let told = told_with(&scene, &history).await;
             if !told.contains(answers) {
                 wrong.push(format!("{older}, {name}, {case}: {told}"));
             }
@@ -249,9 +250,61 @@ async fn a_fault_under_a_services_older_name_ends_with_its_later_answer() {
             one: {"answer": "503", "keepsNothing": false, "recordedAt": "2026-12-29T10:00:00Z"},
             other: {"answer": "465", "keepsNothing": true, "recordedAt": "2026-12-29T12:00:00Z"},
         }});
-        let told = told_with(&scene, posts).await;
+        let history = serde_json::json!({ "posts": posts }).to_string();
+        let told = told_with(&scene, &history).await;
         if !told.contains("answered '503'") {
             wrong.push(format!("{one}, {other}: {told}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A HISTORY KEPT UNDER TWO NAMES OF ONE SERVICE OPENS NO ABORT THAT THE SAME
+/// HISTORY UNDER ONE NAME REFUSES: the clock goes back, a host reports with no
+/// guard, and such a report comes after a post that did not ask the service.
+#[tokio::test]
+async fn an_abort_one_name_refuses_is_refused_under_two() {
+    use Answer::{Refused, Silent};
+    let scene = scene().await;
+    let mut wrong = Vec::new();
+    for (older, name) in NAMES {
+        for one_name in [true, false] {
+            let older = if one_name { name } else { older };
+            let histories: [(&str, &[(i64, Event<'_>)]); 3] = [
+                (
+                    "the clock went back ahead of the last post, which was silent",
+                    &[
+                        (60, Event::Start),
+                        (61, Event::Solo(&[(name, Refused)])),
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                    ],
+                ),
+                (
+                    "the last post was silent, then a host reported a refusal",
+                    &[
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                        (2, Event::Beside(&[(name, Refused)])),
+                    ],
+                ),
+                (
+                    "the last post did not ask it, then a host reported a refusal",
+                    &[
+                        (0, Event::Start),
+                        (1, Event::Solo(&[(older, Silent)])),
+                        (10, Event::Start),
+                        (11, Event::Solo(&[("ArcadeV2", Refused)])),
+                        (12, Event::Beside(&[(name, Refused)])),
+                    ],
+                ),
+            ];
+            for (case, events) in histories {
+                let told = told_with(&scene, &history_after(events)).await;
+                if !told.contains("with no answer on record") {
+                    wrong.push(format!("{older}, {name}, {case}: {told}"));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
