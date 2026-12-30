@@ -124,6 +124,8 @@ pub async fn internalize_action_internal(
         .inputs
         .iter()
         .map(|i| (display_hex(&i.prev), i.vout))
+        // A coinbase spends no coin.
+        .filter(|(source, _)| source != super::spends::NO_TRANSACTION)
         .collect();
     let raw_tx = body.raw;
     let over_unproven = incoming.over_unproven;
@@ -860,7 +862,8 @@ pub async fn internalize_action_internal(
     let answer = if existing_tx.is_some_and(|own| own.is_outgoing) {
         heard
     } else {
-        internalize_answer::as_the_store_holds(storage, transaction_id, &txid, heard).await
+        internalize_answer::as_the_store_holds(storage, (user_id, transaction_id), &txid, heard)
+            .await
     };
     let (send_with_results, not_delayed_results) = answer.results(&txid);
 
