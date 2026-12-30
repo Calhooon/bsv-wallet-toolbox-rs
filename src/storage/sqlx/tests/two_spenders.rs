@@ -1,14 +1,17 @@
 //! Two unproven spenders of one coin, where the store holds one of them or
 //! both: the create door refuses an action that names a coin of each, in every
-//! order of the caller's bundle, nothing written; one that names neither is
-//! made over one of them, or is short of funds;
-//! a post of two such stored actions goes out and each reads what the
-//! broadcaster says of it.
+//! order of the caller's bundle, and one of which the call names or brings one
+//! and the pick adds the other, nothing written; one that names and brings
+//! neither is answered as if they shared nothing (`stored_spenders.rs`); a post
+//! of two such stored actions goes out and each reads what the broadcaster
+//! says of it.
 
 use super::*;
 use crate::services::mock::MockResponse;
 use crate::services::PostBeefResult;
+use crate::storage::sqlx::create_action::create_action_at_door_internal;
 use crate::storage::sqlx::internalize_action::a8_beef_bytes_tests::Path;
+use crate::storage::CreateActionDoor;
 
 /// Two spends of the coin `coins` names for each: one coin, or two.
 fn rivals(one_coin: bool) -> ([Transaction; 2], Beef, MockChainTracker) {
@@ -140,58 +143,139 @@ async fn an_action_that_names_two_spenders_of_one_coin_is_refused_whoever_holds_
     assert!(taken.is_empty(), "{taken:#?}");
 }
 
-/// The store holds both, each with a coin of the wallet's change, and the call
-/// names neither and brings no bundle: what one of them covers is made over
-/// one, and what only the two would cover is a shortfall of what can be spent
-/// together, nothing written.
-#[tokio::test]
-async fn an_action_that_names_neither_of_two_stored_spenders_is_made_over_one() {
-    for (one_coin, satoshis) in [(true, 1_000), (true, 10_000), (false, 10_000)] {
-        let (storage, user_id) = store().await;
-        let (two, proof, tracker) = rivals(one_coin);
-        for tx in &two {
-            hold(&storage, user_id, tx, &proof).await;
-        }
-        let basket = storage.find_or_create_default_basket(user_id).await;
+/// The coins of the store are the wallet's change, for the pick to take.
+async fn as_change(storage: &StorageSqlx, user_id: i64, of: &[&Transaction]) {
+    let basket = storage.find_or_create_default_basket(user_id).await;
+    let basket = basket.unwrap().basket_id;
+    for tx in of {
         sqlx::query(
             "UPDATE outputs SET type = 'P2PKH', change = 1, provided_by = 'storage', \
              purpose = 'receive', derivation_prefix = 'cA==', derivation_suffix = 'cw==', \
-             basket_id = ?",
+             basket_id = ? WHERE txid = ?",
         )
-        .bind(basket.unwrap().basket_id)
+        .bind(basket)
+        .bind(tx.id())
         .execute(storage.writer())
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT OR REPLACE INTO broadcast_seen (txid, provider, status, seen_at) \
-             SELECT txid, 'a node', 'seen', CURRENT_TIMESTAMP FROM transactions",
-        )
-        .execute(storage.writer())
-        .await
-        .unwrap();
-        let before = rows(&storage).await;
-        let args = json!({
-            "description": "a plain payment",
-            "outputs": [{ "lockingScript": "51", "satoshis": satoshis,
-                "outputDescription": "the recipient" }],
-        });
-        let args = serde_json::from_value(args).unwrap();
-        let made = create_action_internal(&storage, Some(&tracker), user_id, args).await;
-        let wrote = rows(&storage).await - before;
-        let case = format!("one coin {one_coin}, {satoshis}: {wrote} rows");
-        match made {
-            Ok(made) => {
-                assert!(satoshis == 1_000 || !one_coin, "{case}");
-                assert_eq!(made.inputs.len(), if one_coin { 1 } else { 2 }, "{case}");
-                assert_eq!(made.inputs[0].source_txid, two[0].id(), "the older");
+    }
+}
+
+/// How a call of [`beside_a_pick`] has the first of the two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Has {
+    /// A coin of it in `inputs`, the store holding it.
+    Named,
+    /// The same, its bytes in the caller's bundle and no row of it.
+    Brought,
+    /// Its bytes in the caller's bundle, no input reaching it, and a row of it
+    /// beside its rival's.
+    Carried,
+    /// Neither: both are the store's alone.
+    Stored,
+}
+
+/// An action that has the first of the two as `has` says and is short, so the
+/// pick takes the second: the answer, and the rows it wrote.
+async fn beside_a_pick(has: Has, one_coin: bool, proven: bool) -> (crate::Result<usize>, i64) {
+    let (storage, user_id) = store().await;
+    let (two, proof, mut tracker) = rivals(one_coin);
+    let path = MerklePath::from_coinbase_txid(two[1].txid(), HEIGHT + 1);
+    tracker.add_root(HEIGHT + 1, path.compute_root(None).unwrap().to_string());
+    if has != Has::Brought {
+        hold(&storage, user_id, &two[0], &proof).await;
+    }
+    hold(&storage, user_id, &two[1], &proof).await;
+    if proven {
+        let mut kept = proof.clone();
+        let at = kept.merge_bump(path);
+        kept.merge_raw_tx(two[1].to_binary(), Some(at)).unwrap();
+        sqlx::query("UPDATE proven_tx_reqs SET input_beef = ? WHERE txid = ?")
+            .bind(kept.to_binary().unwrap())
+            .bind(two[1].id())
+            .execute(storage.writer())
+            .await
+            .unwrap();
+    }
+    let ours = [&two[1], &two[0]];
+    let of_the_pick = if has == Has::Stored { 2 } else { 1 };
+    as_change(&storage, user_id, &ours[..of_the_pick]).await;
+    let mut args = json!({
+        "description": "a payment of both",
+        "outputs": [{ "lockingScript": "51", "satoshis": 10_000,
+            "outputDescription": "the recipient" }],
+    });
+    if matches!(has, Has::Named | Has::Brought) {
+        args["inputs"] = json!([{ "outpoint": format!("{}.0", two[0].id()),
+            "inputDescription": "a coin", "unlockingScriptLength": 1 }]);
+    }
+    if has == Has::Carried {
+        args["outputs"][0]["satoshis"] = json!(5_000);
+    }
+    if matches!(has, Has::Brought | Has::Carried) {
+        let mut beef = proof.clone();
+        beef.merge_raw_tx(two[0].to_binary(), None).unwrap();
+        args["inputBEEF"] = json!(beef.to_binary().unwrap());
+    }
+    let before = rows(&storage).await;
+    let args = serde_json::from_value(args).unwrap();
+    let made = create_action_internal(&storage, Some(&tracker), user_id, args).await;
+    let wrote = rows(&storage).await - before;
+    (made.map(|made| made.inputs.len()), wrote)
+}
+
+/// One of the two is the call's, the other comes with the coin the pick adds,
+/// unproven or proven: refused, nothing written. Where both are the store's
+/// own nothing is refused, and neither is where they spend two coins.
+#[tokio::test]
+async fn a_spender_the_call_brings_or_names_is_refused_beside_one_the_pick_adds() {
+    for has in [Has::Named, Has::Brought, Has::Carried, Has::Stored] {
+        for one_coin in [true, false] {
+            for proven in [false, true] {
+                let (answer, wrote) = beside_a_pick(has, one_coin, proven).await;
+                let case = format!("{has:?}, one coin {one_coin}, proven {proven}: {answer:?}");
+                println!("CELL {case}, {wrote} rows");
+                if one_coin && has != Has::Stored {
+                    let why = SpendRefusal::OutputNotAvailable { vout: 0 };
+                    let refused =
+                        matches!(&answer, Err(Error::SpendRefused { why: w, .. }) if *w == why);
+                    assert!(refused && wrote == 0, "{case}");
+                } else {
+                    let inputs = if has == Has::Carried { 1 } else { 2 };
+                    assert_eq!(answer.ok(), Some(inputs), "{case}");
+                }
             }
-            Err(Error::InsufficientFunds { available, .. }) => {
-                assert!(one_coin && satoshis == 10_000, "{case}");
-                assert_eq!((available, wrote), (8_000, 0), "{case}");
-            }
-            Err(other) => panic!("{case}: {other:?}"),
         }
     }
+}
+
+/// The coins of the store a host says must be spent are rows of the store:
+/// two of them whose transactions spend one coin are not looked at.
+#[tokio::test]
+async fn two_stored_coins_that_must_be_spent_are_the_stores_own() {
+    let (storage, user_id) = store().await;
+    let (two, proof, tracker) = rivals(true);
+    for tx in &two {
+        hold(&storage, user_id, tx, &proof).await;
+    }
+    as_change(&storage, user_id, &[&two[0], &two[1]]).await;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT output_id FROM outputs ORDER BY output_id")
+        .fetch_all(storage.pool())
+        .await
+        .unwrap();
+    let args = serde_json::from_value(json!({
+        "description": "a plain payment",
+        "outputs": [{ "lockingScript": "51", "satoshis": 1_000,
+            "outputDescription": "the recipient" }],
+    }))
+    .unwrap();
+    let door = CreateActionDoor {
+        offer: Some(&ids),
+        must_spend: &ids,
+        sign_and_process: None,
+    };
+    let made = create_action_at_door_internal(&storage, Some(&tracker), user_id, args, door).await;
+    assert_eq!(made.unwrap().created.inputs.len(), 2);
 }
 
 /// The coin's maker in the caller's BEEF as a proven txid with no bytes: the
