@@ -1,24 +1,27 @@
 //! A bundle is assembled in work that grows with the count of its coins and
 //! proofs: four times the count is at most five times the work.
 //!
-//! WORK, NOT TIME. On macOS the meter is the count of CPU instructions the
+//! WORK, NOT TIME. The meters are the count of paths the assembly looks at
+//! (`gathered::look_at`) and, on macOS, the count of CPU instructions the
 //! process has retired, as the kernel keeps it: a busy machine takes longer
 //! over them and runs no more of them. Elsewhere that count is not to be had
-//! by every process, and the meter is the count of paths the assembly looks
-//! at (`gathered::look_at`), which no machine changes. Each reading is taken
-//! in a process of its own that runs one case and nothing else, so no other
-//! test is counted.
+//! by every process. Neither path is looked at by a pick of coins, so the
+//! statements that go over a whole basket are counted beside them
+//! (`change_coins::note_basket_read`). Each reading is taken in a process of
+//! its own that runs one case and nothing else, so no other test is counted;
+//! a meter that reads nothing fails the test.
 
 use super::super::*;
 use super::bundle_shapes::*;
 use super::split_txid_only_entries;
+use crate::storage::sqlx::create_action::change_coins::{BASKET_READS, BY_QUERY};
 use crate::storage::sqlx::create_action::gathered::one_at_a_time::{self, with_few};
 use crate::storage::sqlx::create_action::gathered::FEW;
 use bsv_rs::transaction::MockChainTracker;
 
 /// Instructions this process has retired (`rusage_info_v4.ri_instructions`).
 #[cfg(target_os = "macos")]
-fn work() -> u64 {
+fn instructions() -> u64 {
     extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
     }
@@ -29,17 +32,40 @@ fn work() -> u64 {
     info[2 + 29]
 }
 
-/// Paths looked at on this thread.
-#[cfg(not(target_os = "macos"))]
-fn work() -> u64 {
-    one_at_a_time::LOOKED_AT.get()
+/// What a case cost, or the meters as they stand.
+#[derive(Clone, Copy)]
+struct Work {
+    /// `None` where the system gives no such count.
+    instructions: Option<u64>,
+    /// Paths looked at on this thread.
+    paths: u64,
+    /// Statements on this thread that went over a whole basket.
+    basket_reads: u64,
+}
+
+impl Work {
+    fn now() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            instructions: Some(instructions()),
+            #[cfg(not(target_os = "macos"))]
+            instructions: None,
+            paths: one_at_a_time::LOOKED_AT.get(),
+            basket_reads: BASKET_READS.get(),
+        }
+    }
+
+    fn meters(self) -> impl Iterator<Item = (&'static str, u64)> {
+        let instructions = self.instructions.map(|count| ("instructions", count));
+        instructions.into_iter().chain([("paths", self.paths)])
+    }
 }
 
 const CASE: &str = "BUNDLE_WORK_CASE";
 
 /// The work of `case` over `n`, read in a process of its own that runs the
 /// test `name` of this module.
-fn read(name: &str, case: &str, n: usize) -> u64 {
+fn read(name: &str, case: &str, n: usize) -> Work {
     let (_, module) = module_path!().split_once("::").unwrap();
     let name = format!("{module}::{name}");
     let run = std::process::Command::new(std::env::current_exe().unwrap())
@@ -55,7 +81,13 @@ fn read(name: &str, case: &str, n: usize) -> u64 {
             String::from_utf8_lossy(&run.stderr)
         );
     };
-    found.parse().unwrap()
+    let mut counts = found.split(' ').map(|count| count.parse().ok());
+    let mut next = || counts.next().unwrap();
+    Work {
+        instructions: next(),
+        paths: next().unwrap(),
+        basket_reads: next().unwrap(),
+    }
 }
 
 /// In a process started by [`read`]: its case, and the work of it said.
@@ -65,21 +97,38 @@ fn asked() -> Option<(String, usize)> {
     Some((case.to_string(), n.parse().unwrap()))
 }
 
-fn say(from: u64) {
-    println!("WORK={};", work() - from);
+fn say(from: Work) {
+    let now = Work::now();
+    let instructions = now.instructions.zip(from.instructions);
+    println!(
+        "WORK={} {} {};",
+        instructions.map_or("none".into(), |(now, from)| (now - from).to_string()),
+        now.paths - from.paths,
+        now.basket_reads - from.basket_reads
+    );
 }
 
-fn at_most_five(name: &str, case: &str, n: usize) {
+/// Four times `n` is at most five times the work, by every meter. The two
+/// readings.
+fn at_most_five(name: &str, case: &str, n: usize) -> [Work; 2] {
     let (one, four) = (read(name, case, n), read(name, case, 4 * n));
-    let times = four as f64 / one as f64;
-    println!(
-        "{case}: {one} at {n}, {four} at {}: {times:.2} times",
-        4 * n
-    );
-    assert!(
-        times <= 5.0,
-        "{case}: {times:.2} times the work at four times {n}"
-    );
+    for ((meter, one), (_, four)) in one.meters().zip(four.meters()) {
+        assert!(
+            one > 0 && four > 0,
+            "{case}: the count of {meter} cannot be read: {one} at {n}, {four} at {}",
+            4 * n
+        );
+        let times = four as f64 / one as f64;
+        println!(
+            "{case}: {one} {meter} at {n}, {four} at {}: {times:.2} times",
+            4 * n
+        );
+        assert!(
+            times <= 5.0,
+            "{case}: {times:.2} times the {meter} at four times {n}"
+        );
+    }
+    [one, four]
 }
 
 fn shape(name: &str) -> Shape {
@@ -106,7 +155,7 @@ async fn create(n: usize, shape: Shape) {
     }))
     .unwrap();
     let every = MockChainTracker::always_valid(900_000);
-    let from = work();
+    let from = Work::now();
     let made = create_action_internal(&storage, Some(&every), user_id, args).await;
     say(from);
     assert_eq!(made.unwrap().inputs.len(), n, "every coin is spent");
@@ -118,7 +167,7 @@ fn function(case: &str, n: usize) {
     let (paths, entries, subject) = fan_in(n, shape(at), vec![stray()]);
     let mut beef = held(paths, entries);
     let roots = [text(&subject)];
-    let from = work();
+    let from = Work::now();
     if which == "prune" {
         prune_beef_to_roots(&mut beef, &roots).unwrap();
     } else {
@@ -134,8 +183,17 @@ async fn an_action_over_received_coins_is_linear_in_them() {
         return create(n, shape(&case)).await;
     }
     let name = "an_action_over_received_coins_is_linear_in_them";
-    at_most_five(name, "own", 250);
-    at_most_five(name, "one", 250);
+    for case in ["own", "one"] {
+        let reads = at_most_five(name, case, 250).map(|work| work.basket_reads);
+        println!("{case}: {reads:?} statements over the basket");
+        // Those of the first picks and one more, in each of the two passes.
+        let most = 2 * (BY_QUERY as u64 + 1);
+        assert!(reads[0] > 0, "{case}: no statement is counted");
+        assert!(
+            reads[1] <= most,
+            "{case}: {reads:?} statements over the basket, at most {most}"
+        );
+    }
 }
 
 #[test]
@@ -158,14 +216,17 @@ fn a_prune_of_a_thousand_proofs_of_one_block() {
         "prune-one",
         1_000,
     );
-    println!("prune-one: {work} at 1000");
-    // Unoptimized, the same work is some eighteen times the instructions.
-    let most = match (cfg!(target_os = "macos"), cfg!(debug_assertions)) {
-        (true, false) => 150_000_000,
-        (true, true) => 3_000_000_000,
-        (false, _) => 3_000,
-    };
-    assert!(work <= most, "{work}, at most {most}");
+    for (meter, count) in work.meters() {
+        let most = match (meter, cfg!(debug_assertions)) {
+            ("paths", _) => 3_000,
+            // Unoptimized, the same work is some eighteen times as many.
+            (_, true) => 3_000_000_000,
+            (_, false) => 150_000_000,
+        };
+        println!("prune-one: {count} {meter} at 1000");
+        assert!(count > 0, "the count of {meter} cannot be read");
+        assert!(count <= most, "{count} {meter}, at most {most}");
+    }
 }
 
 /// The count of paths tells the two ways apart: merged one at a time, four

@@ -438,6 +438,8 @@ pub(super) async fn allocate_change_input_by(
         for id in &pick_ids {
             query = query.bind(*id);
         }
+        #[cfg(test)]
+        super::change_coins::note_basket_read();
         let row = query
             .bind(target)
             .bind(target)

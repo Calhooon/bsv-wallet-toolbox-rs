@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashSet};
 
 /// The picks an action makes by query. A small action over a large basket
 /// never pays for reading the basket into memory.
-const BY_QUERY: usize = 16;
+pub(super) const BY_QUERY: usize = 16;
 
 /// Coins by amount, then id.
 type ByAmount = BTreeSet<(i64, i64)>;
@@ -160,6 +160,8 @@ impl OnOffer {
         for id in ids {
             query = query.bind(id);
         }
+        #[cfg(test)]
+        note_basket_read();
         let rows = query.fetch_all(&mut *conn).await?;
         let withheld = match rows.first() {
             Some(row) => withheld_now(conn, user_id, row).await?,
@@ -229,6 +231,18 @@ fn take_among<const N: usize>(mut sets: [&mut ByAmount; N], target: i64) -> Opti
     let coin = covering.or_else(|| sets.iter().find_map(|coins| short(coins)))?;
     sets.iter_mut().any(|coins| coins.remove(&coin));
     Some(coin)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The statements on this thread that went over a whole basket.
+    pub(super) static BASKET_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes one of them (`tests/bundle_work.rs`).
+#[cfg(test)]
+pub(super) fn note_basket_read() {
+    BASKET_READS.set(BASKET_READS.get() + 1);
 }
 
 #[cfg(test)]
