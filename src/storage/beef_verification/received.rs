@@ -4,6 +4,7 @@
 //! (`WalletStorageProvider::checks_received_beef_in_process`). It compiles
 //! in every feature set: a wallet on a storage client has no SQL store.
 
+use super::coin_spends::CoinSpends;
 use super::{a8_beef_bytes, proofs_tracker, read_once, stream_error, verify_spends, ReadOnce};
 use crate::services::WalletServices;
 use crate::{Error, Result, SpendVerifier};
@@ -16,7 +17,8 @@ use std::collections::HashSet;
 /// whole, in this order: the bytes and the subject, a 64-byte subject, the
 /// tracker (`proofs_tracker`: with no header source the door holds whatever
 /// the era), the structure and its roots, an entry carried by txid alone,
-/// each unproven input under the node's word. Nothing is written.
+/// each unproven input under the node's word, one coin spent once
+/// (`coin_spends`). Nothing is written.
 pub(crate) async fn check_received_beef(
     bytes: &[u8],
     tracker: Option<&dyn ChainTracker>,
@@ -52,6 +54,7 @@ pub(crate) async fn check_received_beef(
     let reading = read.as_ref().map(|(read, _)| read);
     let (roots, alone) = (&incoming.roots, incoming.by_txid_alone.as_ref());
     verify_spends(bytes, reading, roots, alone, tracker, network, verifier).await?;
+    incoming.spends.refuse_a_second_spender(|_| true)?;
     if let Some((read, subject_at)) = read {
         incoming.body = subject_at.and_then(|index| read.into_body(index));
     }
@@ -76,6 +79,8 @@ pub(crate) struct IncomingPayment {
     pub(crate) whole: Vec<Hash32>,
     /// The first entry carried by txid alone.
     pub(crate) by_txid_alone: Option<Hash32>,
+    /// What each entry that carries its bytes spends.
+    pub(crate) spends: CoinSpends,
     /// The subject has no BUMP, and nor has a transaction it spends from.
     pub(crate) over_unproven: bool,
     pub(crate) bump_claim: Option<BumpClaim>,
@@ -93,7 +98,9 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
     let mut whole = Vec::new();
     let mut proven = HashSet::new();
     let mut alone = None;
+    let mut spends = CoinSpends::default();
     while let Some(element) = stream.next_element().map_err(stream_error)? {
+        spends.read(&element);
         match element {
             Element::Bump(bump) => {
                 bumps.push((bump.offset, bump.wire_len));
@@ -123,6 +130,7 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
         .is_some_and(|body| over_unproven(subject_bump, body, &proven));
     let mut incoming = incoming_payment(bytes, subject, &bumps, roots, body, subject_bump)?;
     incoming.whole = whole;
+    incoming.spends = spends;
     incoming.by_txid_alone = alone;
     incoming.over_unproven = over;
     Ok(incoming)
@@ -170,6 +178,7 @@ fn incoming_payment(
         roots,
         whole: Vec::new(),
         by_txid_alone: None,
+        spends: CoinSpends::default(),
         over_unproven: false,
         bump_claim,
     })
@@ -202,6 +211,7 @@ pub(crate) fn read_incoming_once(
         _ => None,
     });
     incoming.whole = whole.collect();
+    read.elements.iter().for_each(|e| incoming.spends.read(e));
     let proven = read.elements.iter().filter_map(|element| match element {
         Element::Tx {
             txid,

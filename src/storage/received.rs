@@ -14,8 +14,9 @@ use super::traits::{ReviewActionResultStatus, SendWithResult, StorageInternalize
 /// An action that names the rule (the label `underReceivedRule`) may spend the
 /// coin once a node holds the payment, whatever the value. One that arrived
 /// over a transaction with no proof is spent by no action that names no rule
-/// before its own proof is checked. The word and the value are asked when a
-/// coin is named or picked: a prepared action is sent as it was built.
+/// before its own proof is checked, and the coin of a confiscation transaction
+/// by none at all before that. The word and the value are asked when a coin is
+/// named or picked: a prepared action is sent as it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedTake {
@@ -110,7 +111,8 @@ pub enum ReceivedWait {
     NotCounted,
     /// It arrived over a transaction with no proof: for an action that names
     /// no rule it waits for its own checked proof, whatever the setting. One
-    /// that names the rule spends it once a node holds it.
+    /// that names the rule spends it once a node holds it. Said also, and to
+    /// both, of a confiscation transaction whose proof was taken back.
     OverUnproven,
     /// The store cannot tell how it arrived, and it waits the same way.
     ArrivalNotKnown,

@@ -827,3 +827,11 @@ mod no_header_source;
 #[cfg(test)]
 #[path = "create_sixty_four.rs"]
 mod create_sixty_four;
+
+#[cfg(test)]
+#[path = "create_unjudged_parent.rs"]
+mod create_unjudged_parent;
+
+#[cfg(test)]
+#[path = "two_spenders.rs"]
+mod two_spenders;

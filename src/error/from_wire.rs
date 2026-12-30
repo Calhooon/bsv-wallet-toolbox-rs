@@ -109,6 +109,10 @@ fn resource(text: &str) -> Option<ScriptResourceLimit> {
 
 /// The cause whose own sentence `text` begins with.
 fn not_judged(input: u32, text: &str) -> Option<NotJudgedCause> {
+    // The one sentence with no number in it.
+    if text.starts_with(&NotJudgedCause::Confiscation.to_string()) {
+        return Some(NotJudgedCause::Confiscation);
+    }
     let mut numbers = numbers(text);
     let one = numbers.next()?;
     let two = numbers.next().unwrap_or(one);

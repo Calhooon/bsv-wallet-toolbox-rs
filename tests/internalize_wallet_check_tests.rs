@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bsv_rs::primitives::{PrivateKey, PublicKey};
-use bsv_rs::script::LockingScript;
-use bsv_rs::transaction::Beef;
+use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
+use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::WalletStorageProvider;
@@ -38,6 +38,9 @@ const SUFFIX: &str = "dGV4dHMtc3VmZml4";
 fn lock(root: &PrivateKey, sender: &PublicKey) -> LockingScript {
     LockingScript::from_binary(&p2pkh_bytes(&derived_key(root, sender, PREFIX, SUFFIX))).unwrap()
 }
+
+/// The mining tip of [`tall`].
+const TIP: u32 = ProtocolEra::MAINNET_CHRONICLE_HEIGHT + 2_000;
 
 type Shape = fn(LockingScript) -> Vec<u8>;
 
@@ -76,6 +79,11 @@ fn mock(roots_valid: bool) -> MockWalletServices {
         .build()
 }
 
+/// Services whose header service carries every root and stands at [`TIP`].
+fn tall() -> MockWalletServices {
+    MockWalletServices::builder().height(TIP).build()
+}
+
 async fn store(root: &PrivateKey) -> StorageSqlx {
     let storage = StorageSqlx::in_memory().await.unwrap();
     let identity = root.public_key().to_hex();
@@ -99,11 +107,14 @@ where
     S: bsv_wallet_toolbox_rs::MonitorStorage + 'static,
     V: WalletServices + Send + Sync + 'static,
 {
+    // The payment is the last output.
+    let last = Beef::from_binary(&tx)
+        .ok()
+        .and_then(|beef| Some(beef.find_txid(beef.atomic_txid?)?.tx()?.outputs().len()));
+    let mut output = payment(sender, PREFIX, SUFFIX);
+    output.output_index = u32::try_from(last.unwrap_or(1) - 1).unwrap();
     wallet
-        .internalize_action(
-            args(tx, payment(sender, PREFIX, SUFFIX)),
-            Some("test.local"),
-        )
+        .internalize_action(args(tx, output), Some("test.local"))
         .await
         .map(|r| r.accepted)
         .map_err(|e| e.to_string())
@@ -155,6 +166,60 @@ fn refused(case: &str, (at_store, at_wallet, rows): Answers, says: &str) {
         );
     }
     assert_eq!(rows, 0, "{case}: nothing is written");
+}
+
+/// The payment, itself or its parent a confiscation transaction (a first
+/// output script the library reads as one), its parent proven `depth` blocks
+/// below the next one.
+fn beside_the_form(lock: LockingScript, own: bool, depth: u32) -> Vec<u8> {
+    let marker = |tx: &mut Transaction| {
+        let form = LockingScript::from_hex("006a0463667478").unwrap();
+        tx.outputs_mut().insert(0, TransactionOutput::new(0, form));
+    };
+    let input = |txid: &str, vout| {
+        let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(txid).unwrap(), vout);
+        input.unlocking_script = Some(UnlockingScript::from_binary(&[]).unwrap());
+        input
+    };
+    let any = LockingScript::from_hex("51").unwrap();
+    let from = input(&"11".repeat(32), 0);
+    let coin = TransactionOutput::new(1_000, any);
+    let mut parent = Transaction::with_params(1, vec![from], vec![coin], 0);
+    if !own {
+        marker(&mut parent);
+    }
+    let from = input(&parent.id(), u32::from(!own));
+    let paid = TransactionOutput::new(900, lock);
+    let mut child = Transaction::with_params(1, vec![from], vec![paid], 0);
+    if own {
+        marker(&mut child);
+    }
+    let bump = MerklePath::from_coinbase_txid(parent.txid(), TIP + 1 - depth);
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(bump);
+    beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
+    beef.merge_raw_tx(child.to_binary(), None).unwrap();
+    beef.to_binary_atomic(child.txid()).unwrap()
+}
+
+/// A payment of the form, and one that spends a proven one's coin fewer than
+/// 1,000 blocks after it, are not judged: one text at both doors, and nothing
+/// is stored. From the 1,000th on the coin's spend passes the check.
+#[tokio::test]
+async fn a_payment_not_judged_for_its_form_is_refused_at_both_doors() {
+    for (case, shape) in [
+        ("the form", (|lock| beside_the_form(lock, true, 6)) as Shape),
+        ("its coin at 999", |lock| beside_the_form(lock, false, 999)),
+    ] {
+        let answers = at_both_doors(case, shape, tall).await;
+        let says = "input 0 not judged: this is a confiscation transaction, valid only on \
+                    the node's confiscation whitelist.";
+        refused(case, answers, says);
+    }
+    let old: Shape = |lock| beside_the_form(lock, false, 1_000);
+    let (at_store, at_wallet, _) = at_both_doors("its coin at 1,000", old, tall).await;
+    assert!(!format!("{at_store:?}").contains("not judged"));
+    assert_eq!(at_wallet, Ok(true));
 }
 
 #[tokio::test]
