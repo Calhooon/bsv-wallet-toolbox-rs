@@ -37,7 +37,8 @@ use chrono::Utc;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::create_action::{
-    compact_stored_beef, parse_input_txids, prune_beef_to_roots, stored_bump_refuted,
+    compact_stored_beef, drop_unnamed_paths, parse_input_txids, prune_beef_to_roots,
+    stored_bump_refuted,
 };
 use super::end_record::{EndCause, Why};
 use super::ended_line::{end_rows_on, ending_of, Ending, With};
@@ -101,7 +102,8 @@ pub(super) struct Proofs<'a> {
 
 /// Cuts `beef` at every proof the store holds of what it carries: a proven
 /// payment needs nothing of what it was built on. A proof whose root the
-/// headers refuse cuts nothing, as in the ancestor walk (`beef_walk`).
+/// headers refuse cuts nothing, as in the ancestor walk (`beef_walk`), and its
+/// path is in no bundle.
 async fn cut_at_proofs(
     conn: &mut SqliteConnection,
     proofs: Proofs<'_>,
@@ -109,6 +111,7 @@ async fn cut_at_proofs(
     roots: &[String],
 ) -> Result<()> {
     let before = beef.unproven_txids();
+    let mut refuted = false;
     compact_stored_beef(&mut *conn, proofs.writer, beef, proofs.tracker).await?;
     for txid in &before {
         let entry = beef.find_txid_text(txid);
@@ -118,15 +121,42 @@ async fn cut_at_proofs(
         let path = beef.bumps()[path].clone();
         if stored_bump_refuted(proofs.tracker, &path, txid).await {
             let _ = beef.set_bump_index(bsv_rs::Txid::from_hex(txid)?, None);
+            refuted = true;
         }
+    }
+    if refuted {
+        drop_unnamed_paths(beef)?;
     }
     prune_beef_to_roots(beef, roots)
 }
 
+/// Cuts the caller's bundle `beef` ([`cut_at_proofs`]) where it names a failed
+/// payment by its txid alone: what the store proves above that one needs
+/// nothing of it, and what is left of the bundle asks the store for no bytes of
+/// a failed payment.
+pub(super) async fn cut_what_is_named(
+    conn: &mut SqliteConnection,
+    proofs: Proofs<'_>,
+    beef: &mut Beef,
+    roots: &[String],
+) -> Result<()> {
+    let named = beef.txs().iter().filter(|tx| tx.is_txid_only());
+    let named: Vec<String> = named.map(|tx| tx.txid().to_string()).collect();
+    if named.is_empty() || !any_failed(conn).await? || failed_of(conn, &named).await?.is_empty() {
+        return Ok(());
+    }
+    cut_at_proofs(conn, proofs, beef, roots).await
+}
+
 /// Each payment `failed` in this wallet that `beef` carries with no proof.
 async fn failed_among(conn: &mut SqliteConnection, beef: &Beef) -> Result<Vec<String>> {
+    failed_of(conn, &beef.unproven_txids()).await
+}
+
+/// Those of `txids` this wallet holds as `failed` ([`FAILED_SQL`]).
+async fn failed_of(conn: &mut SqliteConnection, txids: &[String]) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(FAILED_SQL)
-        .bind(serde_json::to_string(&beef.unproven_txids())?)
+        .bind(serde_json::to_string(txids)?)
         .fetch_all(&mut *conn)
         .await?)
 }

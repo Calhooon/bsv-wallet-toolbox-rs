@@ -7,7 +7,7 @@ use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
 use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
-use crate::storage::sqlx::over_failed::{failed_in, Proofs};
+use crate::storage::sqlx::over_failed::{cut_what_is_named, failed_in, Proofs};
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -144,6 +144,10 @@ pub(super) async fn assemble_input_beef(
         read_check: read_check_tracker,
         roots: roots_tracker,
     } = trackers;
+    let proofs = Proofs {
+        writer,
+        tracker: chain_tracker.or(read_check_tracker),
+    };
     // Collect unique input txids with their chain depth.
     // Depth tracks how far each txid is from the direct inputs (depth 0).
     // This matches the TypeScript reference which uses actual recursion depth,
@@ -185,6 +189,7 @@ pub(super) async fn assemble_input_beef(
                     if trust_self {
                         let roots: Vec<String> =
                             pending_txids.iter().map(|(t, _)| t.clone()).collect();
+                        cut_what_is_named(&mut *conn, proofs, &mut user_beef, &roots).await?;
                         let (kept, from_storage) =
                             resolve_known_txid_only_entries(&mut *conn, user_beef, &roots).await?;
                         user_beef = kept;
@@ -255,10 +260,6 @@ pub(super) async fn assemble_input_beef(
     // one it reads by itself; one that came in a stored bundle, or in the
     // caller's, it does not read, so all that is left is asked once.
     // One proven since that bundle was written ends what it needs.
-    let proofs = Proofs {
-        writer,
-        tracker: chain_tracker.or(read_check_tracker),
-    };
     if let Some(txid) = failed_in(&mut *conn, proofs, &mut beef, &root_txids).await? {
         let refusal = Error::FailedAncestor { txid };
         return Err(fault_for_refusal(refusal, &beef, &unread, &root_txids));
