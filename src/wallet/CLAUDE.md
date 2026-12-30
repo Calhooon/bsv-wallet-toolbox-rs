@@ -1126,7 +1126,7 @@ input and the reference's 16 MiB of stack memory. Before it runs, a BEEF
 that holds an unproven spend of a coin made below the network's Genesis is
 a failure, wherever the spend stands and whatever else the BEEF holds, a
 spend past a budget included (`spends_a_pre_genesis_coin`, #1076): the
-coin's height is that of the earliest BUMP that carries its txid, and a
+coin's height is that of the last BUMP that carries its txid, and a
 transaction of 64 bytes has none. A failure drops the
 output; an answer past 512 outputs, 1 MiB of one BEEF or 16 MiB in all
 answers none, and so does one with a spend that stopped at the memory or the

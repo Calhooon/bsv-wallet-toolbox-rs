@@ -127,10 +127,10 @@ async fn a_parent_that_names_no_bump_has_the_height_of_the_bump_that_carries_it(
     assert_eq!(at_the_line(shape).await, THE_LINE);
 }
 
-/// The earliest BUMP on the wire gives the height, whichever BUMP the
-/// parent's entry names.
+/// The last BUMP on the wire gives the height, as bsv-rs's reader takes it,
+/// whichever BUMP the parent's entry names.
 #[tokio::test]
-async fn a_parent_in_two_bumps_has_the_height_of_the_earliest() {
+async fn a_parent_in_two_bumps_has_the_height_of_the_last() {
     let parent = coin(0);
     let token = token_over(&[&parent]).await;
     for named in [0, 1] {
@@ -140,7 +140,7 @@ async fn a_parent_in_two_bumps_has_the_height_of_the_earliest() {
             } else {
                 genesis - 1
             };
-            let bumps = [(&parent, height), (&parent, other)];
+            let bumps = [(&parent, other), (&parent, height)];
             let entries = [(&parent, Some(named)), (&token, None)];
             wire(&token, &bumps, &entries)
         };
