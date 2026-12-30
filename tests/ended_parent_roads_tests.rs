@@ -23,7 +23,6 @@ mod standing;
 
 use ended_parent::*;
 use roads::*;
-use sqlx::Connection;
 
 const ROADS: [&str; 9] = [
     "noSend",
@@ -36,19 +35,6 @@ const ROADS: [&str; 9] = [
     "must spend noSend",
     "must spend",
 ];
-
-const KEPT_ROADS: [&str; 5] = [
-    "kept noSend",
-    "kept unsigned noSend",
-    "kept",
-    "kept unsigned",
-    "kept delayed",
-];
-
-/// The records of P's second coin cannot be written.
-const FAULT: &str = "CREATE TRIGGER planted BEFORE INSERT ON monitor_events \
-     WHEN json_extract(NEW.details, '$.outputId') = 4 \
-     BEGIN SELECT RAISE(ABORT, 'planted'); END;";
 
 /// What the review answers under [`FAULT`].
 const PLANTED: &str = "SQLx error: error returned from database: (code: 1811) planted";
@@ -63,19 +49,10 @@ const NOT_READ: &str = "Storage error: the row of txid C cannot be read: error o
      `alloc::string::String` (as SQL type `TEXT`) is not compatible with SQL \
      type `BLOB`";
 
-/// The words of the refusal where a transaction carried has ended.
-const ENDED: &str = "InvalidOperation: Failed ancestor: P is failed in this wallet; \
-     nothing built on it is assembled or broadcast";
-
 /// The words of the refusal of a coin whose change is withheld.
 const WITHHELD: &str = "InvalidParameter: Validation error: mustSpend[0]: output C.2 is not \
      spendable: another action of the wallet spends an input its transaction \
      spends, or its transaction is built on one that ended";
-
-/// The words of the refusal to abort what a broadcaster took.
-const TAKEN: &str = "AbortAccepted InvalidParameter: Invalid transaction status: cannot \
-     abort action: action with status 'unproven' records an acceptance and \
-     cannot be aborted";
 
 /// The named coin of C's refused, whether or not C is recorded: nothing is
 /// made, so nothing is signed, queued or posted after it.
@@ -311,24 +288,6 @@ const LEFT_BELOW_A_COMPLETED: &str = "
     - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds G.0 | no call
 ";
 
-/// The store with an action over C, made with these three words while P stood,
-/// which holds C's change and G; then P reads `failed` and `sql` is run over
-/// it. A signed one is met by the next opening, as an earlier version left it;
-/// a template by the process that made it, which alone can sign it.
-async fn left(sql: &str, no_send: bool, sign: bool, delayed: bool) -> (File, Run, Made) {
-    let (file, run) =
-        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
-    let made = run.create(args(SMALL, no_send, sign, delayed)).await;
-    let failed = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;";
-    self::run(&file, &format!("{failed}{sql}")).await;
-    if !sign {
-        return (file, run, made);
-    }
-    close(run.store).await;
-    let run = Run::over(file.opened().await).await;
-    (file, run, made)
-}
-
 /// Each action left over C, what its host and the pass do of it, and the next
 /// action, are as `expected` has them.
 async fn left_over_c(sql: &str, review: &str, expected: &str) {
@@ -368,25 +327,6 @@ async fn left_over_c(sql: &str, review: &str, expected: &str) {
     same(&rows, review, &expected.replace("{short}", short));
 }
 
-/// The store with no record and `sql` run over it, opened again.
-async fn scene(sql: &str) -> (File, Run) {
-    let file = File::left_as(PROVEN).await;
-    let store = file.opened().await;
-    let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
-    sqlx::query(delete).execute(store.writer()).await.unwrap();
-    close(store).await;
-    run(&file, sql).await;
-    let run = Run::over(file.opened().await).await;
-    (file, run)
-}
-
-async fn run(file: &File, sql: &str) {
-    let mut raw = file.raw().await;
-    let sql = sqlx::AssertSqlSafe(sql.to_string());
-    sqlx::raw_sql(sql).execute(&mut raw).await.unwrap();
-    raw.close().await.unwrap();
-}
-
 /// Every road over `sql`'s store is as `expected` has it, and leaves `records`.
 async fn picked(sql: &str, satoshis: u64, records: usize, review: &str, expected: &str) {
     let refused = if records == 0 { ENDED } else { WITHHELD };
@@ -417,18 +357,6 @@ async fn named(sql: &str, review: &str, expected: &str) {
     same(&rows, review, expected);
 }
 
-fn same(rows: &[String], review: &str, expected: &str) {
-    let expected = expected
-        .replace("{review}", review)
-        .replace("{ended}", ENDED)
-        .replace("{taken}", TAKEN);
-    let expected: Vec<&str> = expected.trim().lines().map(str::trim).collect();
-    for (at, row) in rows.iter().enumerate() {
-        assert_eq!(row, expected.get(at).unwrap_or(&""), "row {at}");
-    }
-    assert_eq!(rows.len(), expected.len());
-}
-
 /// A scene with no record: the two sizes and the kept coin, as where there is
 /// one, and what an earlier version left over C.
 async fn not_recorded(sql: &str, review: &str) {
@@ -440,12 +368,6 @@ async fn paid_from_g(sql: &str, review: &str) {
     picked(sql, SMALL, 0, review, FROM_G).await;
     picked(sql, LARGE, 0, review, SHORT).await;
     named(sql, review, NAMED_REFUSED).await;
-}
-
-/// `sql` with P's txid for `{P}` and C's for `{C}`.
-fn of(sql: &str) -> String {
-    let txid = |id| format!("(SELECT txid FROM transactions WHERE transaction_id = {id})");
-    sql.replace("{P}", &txid(2)).replace("{C}", &txid(3))
 }
 
 #[tokio::test]
@@ -473,7 +395,7 @@ async fn a_row_that_did_not_read_is_recorded_by_the_next_opening_that_reads_it()
         }
         if reads {
             let read = of("UPDATE broadcast_seen SET status = 'seen' WHERE txid = {C}");
-            self::run(&file, &read).await;
+            write_in(&file, &read).await;
         }
         let made = run.create(args(SMALL, true, true, false)).await.answer;
         let from_g = format!("SIGNED BYTES of T{action}, a BEEF of G+T{action}");
@@ -577,7 +499,7 @@ async fn nothing_stands_on_an_ended_payment_the_chain_was_seen_to_hold() {
 #[tokio::test]
 async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_review() {
     let (file, run) = scene(FAULT).await;
-    self::run(&file, "DROP TRIGGER planted").await;
+    write_in(&file, "DROP TRIGGER planted").await;
     let next = run.create(plain(SMALL)).await.answer;
     let good = "SIGNED BYTES of T1, a BEEF of G+T1, sendWith unproven";
     assert_eq!(next, good);
@@ -590,7 +512,7 @@ async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_revi
         (false, false, false),
     ] {
         let (file, run, _) = left(FAULT, no_send, sign, delayed).await;
-        self::run(&file, "DROP TRIGGER planted").await;
+        write_in(&file, "DROP TRIGGER planted").await;
         let next = run.create(plain(SMALL)).await.answer;
         let short = "InsufficientFunds: Insufficient funds: need 1005, have 0";
         assert_eq!(next, short);
@@ -641,7 +563,7 @@ async fn what_is_built_on_a_proven_payment_needs_nothing_of_the_failed_one() {
         } else {
             assert_eq!(stands, "T1 unsigned/none holds C.1 C.2 G.0");
             let signed = run.sign(&made, Some(true), None, None).await;
-            assert_eq!(signed, "SIGNED BYTES, a BEEF of C+FUND+G+P+T1");
+            assert_eq!(signed, "SIGNED BYTES, a BEEF of C+G+T1");
         }
         close(run.store).await;
     }

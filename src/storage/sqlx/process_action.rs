@@ -30,7 +30,7 @@ use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 use std::collections::HashSet;
 
-use super::over_failed::refuse_over_failed_on;
+use super::over_failed::{failed_in, refuse_over_failed_on, Proofs};
 use super::recovery_records;
 use super::StorageSqlx;
 use crate::services::traits::TX_STATUS_ORPHAN;
@@ -483,8 +483,9 @@ pub async fn process_action_internal(
         return post_stored_actions(storage, user_id, &args).await;
     }
     validate_process_action_args(&args)?;
+    let mut read = None;
     if args.is_new_tx {
-        judge_signed_action(storage, user_id, &args).await?;
+        read = judge_signed_action(storage, user_id, &args).await?;
     }
 
     // Begin SQL transaction - all DB mutations go through `tx`.
@@ -496,7 +497,22 @@ pub async fn process_action_internal(
         // Whatever its options: a payment it is built on may have failed since
         // it was made. The action stays as it was.
         let raw_tx = args.raw_tx.as_deref().unwrap_or_default();
-        refuse_over_failed_on(&mut tx, inputs.input_beef.as_deref(), raw_tx).await?;
+        let stored = inputs.input_beef.as_deref();
+        // The judge's reading, of the bundle as it still is.
+        let read = read.filter(|(bytes, _)| stored == Some(&bytes[..]));
+        let read = read.map(|(_, beef)| beef);
+        if let Some(cut) = refuse_over_failed_on(&mut tx, stored, read, raw_tx).await? {
+            // What this write queues, and the wallet hands on, is that one.
+            sqlx::query(
+                "UPDATE transactions SET input_beef = ? WHERE user_id = ? AND reference = ?",
+            )
+            .bind(&cut)
+            .bind(user_id)
+            .bind(args.reference.as_deref())
+            .execute(&mut *tx)
+            .await?;
+            inputs.input_beef = Some(cut);
+        }
     }
     let results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
     // `signAction` answers with the signed bytes whatever its options say.
@@ -638,14 +654,17 @@ fn not_its_actions(txid: &str, vout: u32) -> Error {
 /// and the post is the wallet's after it, so a refusal comes before both:
 /// nothing written, nothing posted, the action as it was. An action
 /// this call does not find is left to processAction's own refusal.
+///
+/// Answers the stored input BEEF as the judge read it, its bytes and what they
+/// parse to, so that the write that follows parses it no second time.
 async fn judge_signed_action(
     storage: &StorageSqlx,
     user_id: i64,
     args: &StorageProcessActionArgs,
-) -> Result<()> {
+) -> Result<Option<(Vec<u8>, Beef)>> {
     let (Some(reference), Some(raw_tx)) = (args.reference.as_deref(), args.raw_tx.as_deref())
     else {
-        return Ok(());
+        return Ok(None);
     };
     let inputs = {
         let mut conn = storage.pool().acquire().await?;
@@ -657,7 +676,7 @@ async fn judge_signed_action(
         .fetch_optional(&mut *conn)
         .await?;
         let Some((transaction_id, input_beef)) = action else {
-            return Ok(());
+            return Ok(None);
         };
         ActionInputs::of(&mut conn, transaction_id, input_beef).await?
     };
@@ -665,23 +684,27 @@ async fn judge_signed_action(
         // One with no input BEEF may be processed already: a wrong transaction
         // does not end it, and processAction refuses the call.
         let unprocessed = inputs.input_beef.as_ref().is_some_and(|b| !b.is_empty());
-        return if unprocessed { Err(refusal) } else { Ok(()) };
+        return if unprocessed { Err(refusal) } else { Ok(None) };
     }
     let tracker = storage.get_chain_tracker().await;
     let tip = super::create_action::own_word_tip(tracker.as_deref(), storage.get_services().ok());
     let Some(tip) = tip.await? else {
-        return Ok(());
+        return Ok(None);
     };
+    let stored = inputs.input_beef;
+    let read = stored.and_then(|bytes| Some((Beef::from_binary(&bytes).ok()?, bytes)));
+    let read = read.map(|(beef, bytes)| (bytes, beef));
     let mut conn = storage.pool().acquire().await?;
     super::create_action::judge_own_tx(
         &mut conn,
-        inputs.input_beef.as_deref(),
+        read.as_ref().map(|(_, beef)| beef),
         raw_tx,
         tip,
         &storage.get_settings().chain,
         storage.script_verifier(),
     )
-    .await
+    .await?;
+    Ok(read)
 }
 
 // The reference's sendWith path. These are owned bytes and row identifiers;
@@ -828,7 +851,8 @@ async fn prepare_stored_posts(
     if carried_whole.is_empty() {
         for post in posts.iter().filter(|post| post.status == "sending") {
             let raw_tx = post.raw_tx.as_deref().unwrap_or_default();
-            refuse_over_failed_on(&mut tx, post.input_beef.as_deref(), raw_tx).await?;
+            // The send pass builds its bundle afresh, at the proofs held then.
+            refuse_over_failed_on(&mut tx, post.input_beef.as_deref(), None, raw_tx).await?;
         }
     }
     let start = storage
@@ -872,6 +896,16 @@ async fn stored_post_beef(
         roots.push(post.txid.clone());
     }
     super::create_action::prune_beef_to_roots(&mut beef, &roots)?;
+    // Cut at the proofs that came since these bundles were stored. What stands
+    // on a failed payment still is refused in the write of the post's start.
+    let tracker = storage.get_chain_tracker().await;
+    let proofs = Proofs {
+        writer: Some(storage.writer()),
+        tracker: tracker.as_deref(),
+    };
+    let mut conn = storage.pool().acquire().await?;
+    failed_in(&mut conn, proofs, &mut beef, &roots).await?;
+    drop(conn);
     // bsv-rs 0.9.0 judges the order held: BRC-62 requires parents ahead of children.
     beef.sort_txs();
     // A proven txid-only entry validates, but a broadcaster still needs its
@@ -1416,7 +1450,7 @@ async fn queue_sends(
             None => find_proven_tx_req_by_txid(&mut *tx, txid).await?,
         };
 
-        if let Some((req_id, current_status, history, raw_tx, input_beef)) = req {
+        if let Some((req_id, current_status, history, raw_tx, mut input_beef)) = req {
             let already_sent = current_status == proven_tx_req_status::UNMINED
                 || current_status == "completed"
                 || current_status == "unproven";
@@ -1426,12 +1460,24 @@ async fn queue_sends(
                     txid: txid.clone(),
                     status: "unproven".to_string(),
                 });
-            } else if args.is_delayed {
-                // Queued as it would be posted. The action this write signs was
-                // asked where its bundle was.
-                if own != Some(txid.as_str()) {
-                    refuse_over_failed_on(&mut *tx, input_beef.as_deref(), &raw_tx).await?;
+                continue;
+            }
+            // Queued as it would be posted, and with the bundle its post is to
+            // carry. The action this write signs was asked where its bundle was.
+            if own != Some(txid.as_str()) {
+                let stored = input_beef.as_deref();
+                if let Some(cut) = refuse_over_failed_on(&mut *tx, stored, None, &raw_tx).await? {
+                    sqlx::query(
+                        "UPDATE proven_tx_reqs SET input_beef = ? WHERE proven_tx_req_id = ?",
+                    )
+                    .bind(&cut)
+                    .bind(req_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    input_beef = Some(cut);
                 }
+            }
+            if args.is_delayed {
                 update_proven_tx_req_status(
                     &mut *tx,
                     req_id,

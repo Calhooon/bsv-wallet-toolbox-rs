@@ -24,11 +24,13 @@
 //! none of its ancestors, so they are not in the bundle. No other word does,
 //! and none stands for it: neither a broadcaster's nor a request's.
 
-use bsv_rs::transaction::{Beef, BeefTx};
+use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
 use chrono::Utc;
-use sqlx::SqliteConnection;
+use sqlx::{SqliteConnection, SqlitePool};
 
-use super::create_action::{compact_stored_beef, parse_input_txids, prune_beef_to_roots};
+use super::create_action::{
+    compact_stored_beef, parse_input_txids, prune_beef_to_roots, stored_bump_refuted,
+};
 use super::end_record::{EndCause, Why};
 use super::ended_line::{end_rows_on, ending_of, With};
 use super::StorageSqlx;
@@ -46,26 +48,68 @@ const FAILED_SQL: &str = "\
       CROSS JOIN transactions t ON t.txid IN (c.value, upper(c.value)) \
     GROUP BY c.key HAVING MIN(t.status = 'failed') = 1 ORDER BY c.key";
 
-/// The payment `failed` in this wallet that `beef` carries with no proof, the
-/// first in its order. `beef` is pruned to what its roots need
-/// ([`prune_beef_to_roots`]), so one of them stands on it. An entry by its txid
-/// alone is one a path of the bundle proves. A bundle of proven transactions
-/// asks the store nothing, and a store with no failed payment is asked no more
-/// than that.
-pub(super) async fn failed_in(conn: &mut SqliteConnection, beef: &Beef) -> Result<Option<String>> {
-    Ok(every_failed_in(conn, beef).await?.into_iter().next())
+/// The payment `failed` in this wallet that `roots` stand on, the first in the
+/// order of `beef`, the bundle that carries what they need and no more
+/// ([`prune_beef_to_roots`]). An entry by its txid alone is one a path of the
+/// bundle proves. A bundle of proven transactions asks the store nothing, and a
+/// store with no failed payment is asked no more than that.
+///
+/// A bundle may have been written before a proof this store holds now, so where
+/// it carries a failed payment it is first cut at those proofs, and is left so
+/// ([`cut_at_proofs`]).
+pub(super) async fn failed_in(
+    conn: &mut SqliteConnection,
+    proofs: Proofs<'_>,
+    beef: &mut Beef,
+    roots: &[String],
+) -> Result<Option<String>> {
+    let unproven = |tx: &BeefTx| tx.bump_index().is_none() && !tx.is_txid_only();
+    if !beef.txs().iter().any(unproven) || !any_failed(conn).await? {
+        return Ok(None);
+    }
+    if failed_among(conn, beef).await?.is_empty() {
+        return Ok(None);
+    }
+    cut_at_proofs(conn, proofs, beef, roots).await?;
+    Ok(failed_among(conn, beef).await?.into_iter().next())
 }
 
-/// [`failed_in`], each of them.
-async fn every_failed_in(conn: &mut SqliteConnection, beef: &Beef) -> Result<Vec<String>> {
-    let unproven = beef.txs().iter();
-    let unproven = unproven.filter(|tx| tx.bump_index().is_none() && !tx.is_txid_only());
-    let unproven: Vec<String> = unproven.map(BeefTx::id).collect();
-    if unproven.is_empty() || !any_failed(conn).await? {
-        return Ok(Vec::new());
+/// How a proof the store holds is read: against `tracker`, and with `writer`
+/// the answer on one never checked is recorded.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Proofs<'a> {
+    pub(super) writer: Option<&'a SqlitePool>,
+    pub(super) tracker: Option<&'a dyn ChainTracker>,
+}
+
+/// Cuts `beef` at every proof the store holds of what it carries: a proven
+/// payment needs nothing of what it was built on. A proof whose root the
+/// headers refuse cuts nothing, as in the ancestor walk (`beef_walk`).
+async fn cut_at_proofs(
+    conn: &mut SqliteConnection,
+    proofs: Proofs<'_>,
+    beef: &mut Beef,
+    roots: &[String],
+) -> Result<()> {
+    let before = beef.unproven_txids();
+    compact_stored_beef(&mut *conn, proofs.writer, beef, proofs.tracker).await?;
+    for txid in &before {
+        let entry = beef.find_txid_text(txid);
+        let Some(path) = entry.and_then(BeefTx::bump_index) else {
+            continue;
+        };
+        let path = beef.bumps()[path].clone();
+        if stored_bump_refuted(proofs.tracker, &path, txid).await {
+            let _ = beef.set_bump_index(bsv_rs::Txid::from_hex(txid)?, None);
+        }
     }
+    prune_beef_to_roots(beef, roots)
+}
+
+/// Each payment `failed` in this wallet that `beef` carries with no proof.
+async fn failed_among(conn: &mut SqliteConnection, beef: &Beef) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(FAILED_SQL)
-        .bind(serde_json::to_string(&unproven)?)
+        .bind(serde_json::to_string(&beef.unproven_txids())?)
         .fetch_all(&mut *conn)
         .await?)
 }
@@ -75,49 +119,65 @@ async fn any_failed(conn: &mut SqliteConnection) -> Result<bool> {
     Ok(any.fetch_one(&mut *conn).await?)
 }
 
-/// [`every_failed_in`] of a bundle stored earlier, for an action that spends from
-/// `roots`: with the proofs that came since, which end what it needs. A bundle
-/// that does not read, or that carries none of `roots`, says nothing here, and
-/// is refused where it is used.
+/// What the store says of a bundle stored earlier.
+#[derive(Default)]
+struct Under {
+    /// Each failed payment its action stands on.
+    failed: Vec<String>,
+    /// The bundle, where the proofs that came since cut a failed payment off.
+    cut: Option<Beef>,
+}
+
+/// [`Under`], of the bundle `stored` of an action that spends from `roots`.
+/// `read`: the same bundle where the caller has parsed it. One that does not
+/// read, or that carries none of `roots`, says nothing here, and is refused
+/// where it is used.
 async fn failed_under(
     conn: &mut SqliteConnection,
     stored: &[u8],
+    read: Option<Beef>,
     roots: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Under> {
     if !any_failed(conn).await? {
-        return Ok(Vec::new());
+        return Ok(Under::default());
     }
-    let Ok(mut beef) = Beef::from_binary(stored) else {
-        return Ok(Vec::new());
+    let Some(mut beef) = read.or_else(|| Beef::from_binary(stored).ok()) else {
+        return Ok(Under::default());
     };
     let carries = |root: &String| beef.find_txid_text(root).is_some();
-    if !roots.iter().any(carries) {
-        return Ok(Vec::new());
-    }
     // Nothing in all it carries, nothing in the part of it that is needed.
-    if every_failed_in(conn, &beef).await?.is_empty() {
-        return Ok(Vec::new());
+    if !roots.iter().any(carries) || failed_among(conn, &beef).await?.is_empty() {
+        return Ok(Under::default());
     }
-    compact_stored_beef(&mut *conn, None, &mut beef, None).await?;
-    prune_beef_to_roots(&mut beef, roots)?;
-    every_failed_in(conn, &beef).await
+    cut_at_proofs(conn, Proofs::default(), &mut beef, roots).await?;
+    let failed = failed_among(conn, &beef).await?;
+    let cut = failed.is_empty().then_some(beef);
+    Ok(Under { failed, cut })
 }
 
 /// Refuses the action whose signed bytes are `raw_tx` and whose stored bundle
-/// is `stored`, where it stands on a failed payment
-/// (`Error::FailedAncestor`), on the caller's connection: nothing is written.
+/// is `stored` (`read` where the caller has parsed it), where it stands on a
+/// failed payment (`Error::FailedAncestor`), on the caller's connection:
+/// nothing is written. The bundle to use in its place, where proofs that came
+/// since it was stored cut a failed payment off it.
 pub(super) async fn refuse_over_failed_on(
     conn: &mut SqliteConnection,
     stored: Option<&[u8]>,
+    read: Option<Beef>,
     raw_tx: &[u8],
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     let (Some(stored), Ok(roots)) = (stored, parse_input_txids(raw_tx)) else {
-        return Ok(());
+        return Ok(None);
     };
-    match failed_under(conn, stored, &roots).await?.into_iter().next() {
-        Some(txid) => Err(Error::FailedAncestor { txid }),
-        None => Ok(()),
+    let Under { failed, cut } = failed_under(conn, stored, read, &roots).await?;
+    if let Some(txid) = failed.into_iter().next() {
+        return Err(Error::FailedAncestor { txid });
     }
+    let Some(mut cut) = cut else {
+        return Ok(None);
+    };
+    cut.sort_txs();
+    Ok(Some(cut.to_binary()?))
 }
 
 /// An action that waits to be signed or sent, as the review reads it.
@@ -236,7 +296,7 @@ async fn waits_over_failed_on(conn: &mut SqliteConnection, id: i64) -> Result<Op
     if roots.is_empty() {
         return Ok(None);
     }
-    for failed in failed_under(conn, &stored, &roots).await? {
+    for failed in failed_under(conn, &stored, None, &roots).await?.failed {
         if stands_below_none_completed(conn, id, &failed).await? {
             return Ok(Some(failed));
         }
@@ -261,3 +321,7 @@ async fn stands_below_none_completed(
     let line = super::spends::built_on(conn, &rows).await?;
     Ok(line.members.contains_key(&id))
 }
+
+#[cfg(test)]
+#[path = "over_failed_tests.rs"]
+mod tests;
