@@ -77,14 +77,19 @@
 //! this process's, one store a file a process; after a kill only DIRTY is
 //! left, which the next solo post settles.
 //!
-//! ONE SERVICE, ONE BROADCASTER, whatever name it was kept under: an untagged
-//! build from before `2420f3db` used two (`Posts::one_a_service`). That read
-//! alone asks a time, to tell which of the two words is the later.
+//! A BROADCASTER IS A NAME, as its words give it. An untagged build from
+//! before `2420f3db` kept a post of a service that erred under one name
+//! (`WhatsOnChain`) and its answer under another (`WoC`). There a holding word
+//! under either name holds, whatever stands under the other, so two names are
+//! never freer than one. They can be less free: under one name a later solo
+//! post that was refused lets the word go. The record does not say that such a
+//! post came: a refusal reported with no guard can leave the same words, times
+//! and DIRTY (`post_record_names_tests.rs`).
 //!
 //! FOR A READER ALONE, two times are kept beside them: when the last start
 //! was written, and when each word was. By DIRTY (`PostRecord::unreported`)
 //! and these a host tells the words of the last post from those of one
-//! before it. No other rule reads a time.
+//! before it. No rule reads a time.
 //!
 //! ANOTHER PROCESS ON THE FILE (a second open of it is one too) reads the
 //! mark on disk and nothing of what is in flight here. From the commit of a
@@ -200,7 +205,7 @@ struct Word {
     answer: Option<String>,
     /// One that does not is holding.
     keeps_nothing: bool,
-    /// When it was recorded; for a reader, and for [`Posts::one_a_service`].
+    /// When it was recorded; for a reader, no rule here asks it.
     at: Option<DateTime<Utc>>,
 }
 
@@ -209,8 +214,7 @@ struct Word {
 struct Posts {
     /// A post was written as leaving and no solo post has reported since.
     dirty: bool,
-    /// When the last start was written; for a reader, and for
-    /// [`Self::one_a_service`].
+    /// When the last start was written; for a reader, no rule here asks it.
     started: Option<DateTime<Utc>>,
     /// Each broadcaster's word, by its name.
     words: std::collections::BTreeMap<String, Word>,
@@ -267,43 +271,6 @@ impl Posts {
             kept["startedAt"] = started.to_rfc3339().into();
         }
         history.insert(POSTS.to_string(), kept);
-    }
-
-    /// The words, one a service, each by the name it is kept under. Two names
-    /// of one service (`sent::one_service`) are one broadcaster: a build from
-    /// before `2420f3db` kept a post that erred under the collection's name
-    /// (`WhatsOnChain`) and an answer under the instance's (`WoC`). The later
-    /// word stands, but a word that is holding goes only by the report of a
-    /// solo post, as under one name: where nothing is dirty that is known of a
-    /// word no older than the last start, and of no other.
-    fn one_a_service(self) -> std::collections::BTreeMap<String, Word> {
-        let mut kept = std::collections::BTreeMap::<String, Word>::new();
-        for (name, word) in self.words {
-            let same = |of: &&String| crate::storage::sent::one_service(of, &name);
-            let Some(beside) = kept.keys().find(same).cloned() else {
-                kept.insert(name, word);
-                continue;
-            };
-            let newer = word.at > kept[&beside].at;
-            let (older, later) = if newer {
-                (&kept[&beside], &word)
-            } else {
-                (&word, &kept[&beside])
-            };
-            let solo = !self.dirty && self.started.is_some() && later.at >= self.started;
-            let stands = later.at > older.at && (!later.keeps_nothing || solo);
-            // The later word, or the one that is holding.
-            let takes = if stands || older.keeps_nothing == later.keeps_nothing {
-                newer
-            } else {
-                !word.keeps_nothing
-            };
-            if takes {
-                kept.remove(&beside);
-                kept.insert(name, word);
-            }
-        }
-        kept
     }
 
     /// The report of a post, `words`, about `txid`; `solo`: of a solo post
@@ -566,7 +533,7 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
         if let Some(posts) = posts {
             record.unreported |= posts.dirty;
             record.last_started_at = record.last_started_at.max(posts.started);
-            for (broadcaster, word) in posts.one_a_service() {
+            for (broadcaster, word) in posts.words {
                 hold(&mut words, broadcaster, word);
             }
         }

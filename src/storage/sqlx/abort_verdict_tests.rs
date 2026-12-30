@@ -181,82 +181,38 @@ async fn told_with(scene: &Scene, history: &str) -> String {
     said(&asked.unwrap())
 }
 
-/// TWO NAMES OF ONE SERVICE ARE ONE BROADCASTER. Untagged builds from before
-/// `2420f3db` kept a post that erred under the collection's name, and an
-/// answer under the instance's. The last post, out alone, was refused by the
-/// service whose fault stands under its older name: the abort is open.
+/// A fault under a service's older name stands beside its later refusal, by
+/// the last post, out alone: one name opens the abort, two refuse it. Another
+/// history, whose refusal came with no guard, leaves the same record and is
+/// refused under one name.
 #[tokio::test]
-async fn a_fault_under_a_services_older_name_ends_with_its_later_answer() {
+async fn a_fault_under_a_services_older_name_stays_beside_its_later_refusal() {
+    use Answer::{Refused, Silent};
     let scene = scene().await;
-    let mut wrong = Vec::new();
-    for (older, name) in [
-        ("WhatsOnChain", "WoC"),
-        ("TaalArcBeef", "arcTaal"),
-        ("GorillaPoolArcBeef", "arcGorillaPool"),
-    ] {
-        let words = |fault: &str, refusal: &str| {
-            serde_json::json!({
-                older: {"answer": null, "keepsNothing": false, "recordedAt": fault},
-                name: {"answer": "465", "keepsNothing": true, "recordedAt": refusal},
-            })
+    for (older, name) in NAMES {
+        let let_go = |older| {
+            history_after(&[
+                (0, Event::Start),
+                (1, Event::Solo(&[(older, Silent)])),
+                (10, Event::Start),
+                (11, Event::Solo(&[(name, Refused)])),
+            ])
         };
-        let (first, second) = ("2026-12-29T10:00:00Z", "2026-12-29T12:00:00Z");
-        let started = "2026-12-29T11:00:00Z";
-        let later = "2026-12-29T13:00:00Z";
-        let unanswered = "with no answer on record";
-        for (case, posts, answers) in [
-            (
-                "the refusal is the later",
-                serde_json::json!({"dirty": false, "startedAt": started, "words": words(first, second)}),
-                "sent",
-            ),
-            (
-                "the fault is the later",
-                serde_json::json!({"dirty": false, "startedAt": started, "words": words(second, first)}),
-                unanswered,
-            ),
-            // The rule lets a word go by the report of a post that was out
-            // alone, and that is known of the last post's words only.
-            (
-                "a later post did not ask the service",
-                serde_json::json!({"dirty": false, "startedAt": later, "words": words(first, second)}),
-                unanswered,
-            ),
-            (
-                "the last post has not reported alone",
-                serde_json::json!({"dirty": true, "startedAt": started, "words": words(first, second)}),
-                unanswered,
-            ),
-            (
-                "no time is kept",
-                serde_json::json!({"dirty": false, "words": {
-                    older: {"answer": null, "keepsNothing": false},
-                    name: {"answer": "465", "keepsNothing": true},
-                }}),
-                unanswered,
-            ),
-        ] {
-            let history = serde_json::json!({ "posts": posts }).to_string();
+        // The clock goes back a while after the start at 10, and on again.
+        let never_let_go = |older| {
+            history_after(&[
+                (10, Event::Start),
+                (1, Event::Solo(&[(older, Silent)])),
+                (11, Event::Beside(&[(name, Refused)])),
+            ])
+        };
+        assert_eq!(let_go(older), never_let_go(older));
+        assert_eq!(told_with(&scene, &let_go(name)).await, "sent");
+        for history in [let_go(older), never_let_go(name)] {
             let told = told_with(&scene, &history).await;
-            if !told.contains(answers) {
-                wrong.push(format!("{older}, {name}, {case}: {told}"));
-            }
+            assert!(told.contains("with no answer on record"), "{name}: {told}");
         }
     }
-    // Names the table does not hold are services of their own, whatever they
-    // look like: a host's `TAAL` is not this crate's.
-    for (one, other) in [("TAAL", "arcTaal"), ("mine", "Mine"), ("Bitails", "WoC")] {
-        let posts = serde_json::json!({"dirty": false, "startedAt": "2026-12-29T11:00:00Z", "words": {
-            one: {"answer": "503", "keepsNothing": false, "recordedAt": "2026-12-29T10:00:00Z"},
-            other: {"answer": "465", "keepsNothing": true, "recordedAt": "2026-12-29T12:00:00Z"},
-        }});
-        let history = serde_json::json!({ "posts": posts }).to_string();
-        let told = told_with(&scene, &history).await;
-        if !told.contains("answered '503'") {
-            wrong.push(format!("{one}, {other}: {told}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A HISTORY KEPT UNDER TWO NAMES OF ONE SERVICE OPENS NO ABORT THAT THE SAME

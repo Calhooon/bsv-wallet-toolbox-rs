@@ -68,8 +68,49 @@ impl Posts {
 
     /// Would the abort be open by this record?
     fn free(&self) -> bool {
-        let words = self.clone().one_a_service();
-        !self.dirty && !words.is_empty() && words.values().all(|word| word.keeps_nothing)
+        let mut words = self.words.values();
+        !self.dirty && !self.words.is_empty() && words.all(|word| word.keeps_nothing)
+    }
+
+    /// Another history that leaves this very record, in which the last post
+    /// out alone was not refused by the service of [`NAMES`]' first row: it
+    /// was silent, and the refusal came in a report with no guard. As kept
+    /// under the names here, and under one.
+    fn never_let_go(&self) -> (Self, Self) {
+        let (older, name) = NAMES[0];
+        let refused = |(kept, word): &(&String, &Word)| {
+            word.keeps_nothing && [older, name].contains(&kept.as_str())
+        };
+        let (last, first): (Vec<_>, Vec<_>) = self.words.iter().partition(refused);
+        let played = |one_name: bool| {
+            let told = |(kept, word): &(&String, &Word)| {
+                let (kept, noon) = (kept.as_str(), clock(0));
+                let named = if one_name && kept == older {
+                    name
+                } else {
+                    kept
+                };
+                let answer = match word.keeps_nothing {
+                    true => Answer::Refused,
+                    false => Answer::Silent,
+                };
+                let minute = (word.at.unwrap() - noon).num_minutes();
+                (minute, (named.to_string(), answer))
+            };
+            let mut posts = Self {
+                dirty: true,
+                started: self.started,
+                ..Self::default()
+            };
+            let solo: Vec<_> = first.iter().map(told).collect();
+            let solo: Vec<_> = solo.iter().map(|(_, (n, a))| (n.as_str(), *a)).collect();
+            posts.befell(0, Event::Solo(&solo));
+            for (minute, (named, answer)) in first.iter().chain(&last).map(told) {
+                posts.befell(minute, Event::Beside(&[(&named, answer)]));
+            }
+            posts
+        };
+        (played(false), played(true))
     }
 }
 
@@ -116,7 +157,12 @@ fn walk(before: &Walked, steps: usize, seen: &mut Seen) {
         seen.histories += 1;
         match (before.one.free(), before.two.free()) {
             (true, true) => seen.free_under_both += 1,
-            (true, false) => seen.held_under_two_alone += 1,
+            (true, false) => {
+                seen.held_under_two_alone += 1;
+                let (two, one) = before.two.never_let_go();
+                assert_eq!(two, before.two, "{}", before.steps);
+                assert!(!one.free(), "{}", before.steps);
+            }
             (false, true) => seen.free_under_two_alone.push(before.steps.clone()),
             (false, false) => {}
         }
@@ -155,7 +201,10 @@ fn walk(before: &Walked, steps: usize, seen: &mut Seen) {
 }
 
 /// Over every history of up to three steps: what is free under two names is
-/// free under one.
+/// free under one. And where one name is free and two are not, the record is,
+/// to the last time in it, that of another history which one name does not
+/// free either (`Posts::never_let_go`): whatever is read of it, to open the
+/// one is to open the other.
 #[test]
 fn two_names_of_one_service_are_never_freer_than_one() {
     let mut freer = Vec::new();
