@@ -8,7 +8,7 @@
 use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts;
-use crate::storage::sqlx::contested_change::withheld_change_on;
+use crate::storage::sqlx::contested_change::{withheld_change_on, WITHHELD};
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::received_rule::ReceivedRule;
@@ -183,11 +183,7 @@ impl NamedCoin {
             .await?
             .contains(&self.output_id)
         {
-            return Err(refusal(
-                index,
-                outpoint,
-                "is not spendable: another action of the wallet spends an input its transaction spends, or its transaction is built on one that ended",
-            ));
+            return Err(refusal(index, outpoint, WITHHELD));
         }
         let satoshis =
             amounts::of_row(format_args!("mustSpend[{index}]: output {outpoint}"), &row)?;

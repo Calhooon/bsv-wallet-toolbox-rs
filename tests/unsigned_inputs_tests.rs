@@ -252,9 +252,10 @@ async fn an_action_of_coins_the_store_holds_records_nothing_more() {
 }
 
 /// Two actions signed over one coin of another's, as two versions of one
-/// payment are: once the coin is the wallet's, the change of one is offered.
+/// payment are: the change of one is offered, ahead of the coin's arrival and
+/// after it.
 #[tokio::test]
-async fn once_the_coin_arrives_one_of_two_versions_offers_its_change() {
+async fn one_of_two_versions_offers_its_change() {
     let (store, w, funds) = funded(2).await;
     each_mined(&store, &funds).await;
     let m = outside();
@@ -265,7 +266,7 @@ async fn once_the_coin_arrives_one_of_two_versions_offers_its_change() {
     for txid in [&first, &second] {
         seen(&store, txid).await;
     }
-    assert_eq!(listed(&w).await, only(&[&first, &second]));
+    assert_eq!(listed(&w).await, only(&[&first]));
     arrives(&w, &m).await;
     seen(&store, &m.txid).await;
     assert_eq!(coin(&store, &m.txid).await, (false, Some(first.clone())));

@@ -276,6 +276,27 @@ impl Scene {
         self.numbers(over.iter())
     }
 
+    /// An action that pays `satoshis` and names the coin of each of `named`,
+    /// under the rule: the payments it is built over.
+    async fn naming(&self, named: &[usize], satoshis: u64) -> Result<Which, String> {
+        let mut args = payment_of(satoshis, false, false);
+        args.labels = Some(vec!["underReceivedRule".into()]);
+        let input = |at: &usize| CreateActionInput {
+            outpoint: Outpoint::new(self.paid[*at].txid(), 0),
+            input_description: "a coin named".into(),
+            unlocking_script: None,
+            unlocking_script_length: Some(108),
+            sequence_number: None,
+        };
+        args.inputs = Some(named.iter().map(input).collect());
+        let action = self.store.create_action(&self.auth().await, args).await;
+        let action = action.map_err(|e| e.to_string())?;
+        let over = action.inputs.iter().map(|i| &i.source_txid);
+        let over = self.numbers(over);
+        abort(&self.w, &action.reference).await;
+        Ok(over)
+    }
+
     async fn answers(&self) -> Answers {
         let balance = self.w.balance_and_utxos().await.unwrap();
         let mut total = 0;
@@ -303,7 +324,8 @@ impl Scene {
         let payments = self.store.received_payments(&auth).await.unwrap();
         if let Some(listed) = payments.iter().find(|p| p.txid == self.txid(at)) {
             assert_eq!(listed.standing, read);
-            let held_back = read.plain.waits == Some(ReceivedWait::Withheld);
+            let lost = [Some(ReceivedWait::Withheld), Some(ReceivedWait::Beaten)];
+            let held_back = lost.contains(&read.plain.waits);
             assert_eq!(held_back, listed.satoshis == 0, "{listed:?}");
         }
         assert_eq!(read.pick_waits(true), read.named.waits);
@@ -418,18 +440,34 @@ async fn of_linked_payments_each_is_offered_that_shares_no_coin_with_an_earlier_
 }
 
 /// (iv) The proof of one decides, whatever the words: it is offered and the
-/// other is not.
+/// other is not, from the write in which it is checked, though the store keeps
+/// one that is not as deep as it asks for later.
 #[tokio::test]
 async fn the_mined_one_of_two_is_offered_whichever_word_stood_first() {
-    for mined in [0, 1] {
+    for (mined, deep) in [(0, true), (1, true), (0, false), (1, false)] {
         let mut scene = Scene::new().await;
         for minute in 0..2 {
             let at = scene.received(&[1], &[]).await;
             scene.node_word(at, minute).await;
         }
-        mined_at(&scene.store, &scene.txid(mined), HEIGHT + 70).await;
+        let txid = scene.txid(mined);
+        if deep {
+            mined_at(&scene.store, &txid, HEIGHT + 70).await;
+        } else {
+            let gate = MonitorStorage::set_max_acceptable_proof_height(&scene.store, HEIGHT);
+            gate.await.unwrap();
+            let (height, block) = (HEIGHT + 70, "cc".repeat(32));
+            let path = MerklePath::from_coinbase_txid(scene.paid[mined].txid(), height);
+            let path = path.to_binary().unwrap();
+            let kept = scene
+                .store
+                .ingest_merkle_proof(&txid, &path, height, &block, None);
+            let kept = kept.await.unwrap();
+            let kept = format!("{kept:?}");
+            assert!(kept.starts_with("DeferredAbove"), "{kept}");
+        }
         let answers = scene.answers().await;
-        println!("mined {mined}: {answers:?}");
+        println!("mined {mined}, deep {deep}: {answers:?}");
         assert_eq!(answers, Answers::all(&[mined]));
         assert_eq!(scene.waits(mined).await, (None, None));
         assert_eq!(
@@ -578,18 +616,9 @@ async fn a_withheld_payment_in_a_basket_is_not_listed_and_not_spent_by_name() {
         .collect();
     assert_eq!(kept, [scene.txid(0)]);
     for (at, taken) in [(1, false), (0, true)] {
-        let mut args = payment_of(1_000, true, false);
-        args.inputs = Some(vec![CreateActionInput {
-            outpoint: Outpoint::new(scene.paid[at].txid(), 0),
-            input_description: "a coin kept".into(),
-            unlocking_script: None,
-            unlocking_script_length: Some(108),
-            sequence_number: None,
-        }]);
-        let answer = scene.w.create_action(args, APP).await;
-        let said = answer.as_ref().map(|_| ()).map_err(ToString::to_string);
-        println!("named {at}: {said:?}");
-        assert_eq!(answer.is_ok(), taken, "{said:?}");
+        let answer = scene.naming(&[at], 1_000).await;
+        println!("named {at}: {answer:?}");
+        assert_eq!(answer.is_ok(), taken, "{answer:?}");
     }
 }
 

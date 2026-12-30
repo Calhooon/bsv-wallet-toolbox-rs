@@ -91,6 +91,58 @@ pub(crate) fn node_condition(txid_expr: &str) -> String {
     )
 }
 
+/// The `monitor_state` key, the txid after it, of when a node's word of a
+/// payment was first heard, in seconds ([`keep_first_node_word_on`]).
+const FIRST_NODE_WORD_PREFIX: &str = "first_node_word:";
+
+/// The SQL value "when the node's word of `txid_expr` on record was first
+/// heard", in seconds, `NULL` where none is on record: the earliest `seen_at`
+/// of its rows of a node's word, or the time kept of one heard before them. A
+/// time that does not read is later than every one that does.
+pub(crate) fn first_node_word(txid_expr: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN (SELECT MIN(at) FROM ( \
+           SELECT COALESCE(unixepoch(seen_at), {}) AS at FROM broadcast_seen \
+           WHERE txid = {txid_expr} AND status IN ({NODE_WORDS}) \
+           UNION ALL SELECT value FROM monitor_state \
+           WHERE key = '{FIRST_NODE_WORD_PREFIX}' || lower({txid_expr}))) END",
+        node_condition(txid_expr),
+        i64::MAX
+    )
+}
+
+/// A node's word of `txid` is about to be heard again, which moves the time
+/// its row keeps: that of the first is kept, once, where the payment shares a
+/// coin with another (`contested_change`), whose order it says. Of any other
+/// payment nothing is written.
+pub(crate) async fn keep_first_node_word_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    // The memory of a broadcaster is kept in a store with no other table too.
+    let whole: bool = sqlx::query_scalar(
+        "SELECT COUNT(*) = 3 FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('monitor_events', 'monitor_state', 'transactions')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !whole {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO monitor_state (key, value, updated_at) \
+         SELECT '{FIRST_NODE_WORD_PREFIX}' || lower(?1), first.at, CURRENT_TIMESTAMP \
+         FROM (SELECT MIN(unixepoch(seen_at)) AS at FROM broadcast_seen \
+               WHERE txid = ?1 AND status IN ({NODE_WORDS})) first \
+         WHERE first.at IS NOT NULL AND EXISTS (SELECT 1 FROM monitor_events e \
+           CROSS JOIN transactions t ON t.transaction_id = \
+             CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.transactionId') END \
+           WHERE e.event = 'inputHeldByAnother' AND t.txid = ?1) \
+         ON CONFLICT(key) DO NOTHING"
+    )))
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The SQL condition "the received payment `txid_expr` is taken": a stored
 /// proof whose root was checked ([`checked_proof_condition`]), or a node's
 /// word of it, unless this store takes one on its proof alone or a proof in

@@ -263,7 +263,7 @@ impl World {
             Err(e) if e.ends_with("that the proof of another transaction has beaten") => {
                 Did::NoGround
             }
-            Err(e) if e.contains("another action of the wallet spends an input") => Did::Withheld,
+            Err(e) if e.contains("another transaction of the wallet spends") => Did::Withheld,
             Err(e) => panic!("{e}"),
         }
     }

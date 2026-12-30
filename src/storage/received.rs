@@ -41,7 +41,8 @@ pub enum ReceivedState {
     /// Valid and kept, and not counted yet: a later word takes it, with
     /// nothing asked of the payer.
     Held,
-    /// Counted in the balance and listed.
+    /// Counted in the balance and listed, but where the store holds its coins
+    /// back ([`ReceivedWait::Withheld`]).
     Taken,
     /// Over: another transaction took its coins, or no node ever had it.
     Ended,
@@ -123,13 +124,14 @@ pub enum ReceivedWait {
     /// It is built on another received payment that is beaten, or that no
     /// node holds.
     BuiltOnLost,
-    /// The store holds its change back, from every action and out of the
-    /// balance and the list: another transaction of the wallet that stands
-    /// spends a coin that it spends, or that a payment it is built on spends,
-    /// so one of the two is lost; or a payment it is built on is over. It is
-    /// offered again once the other ends or its own proof completes it. Said
-    /// of the payment's change alone: a coin of it kept in a basket and named
-    /// by an action is not held back.
+    /// The store holds its coins back, from every action, out of the balance
+    /// and out of the list, those kept in a basket too: another transaction
+    /// of the wallet that stands spends a coin that it spends, or that a
+    /// payment it is built on spends, so one of the two is lost; or a payment
+    /// it is built on is over. Of received payments that spend one coin the
+    /// one a node had first is offered and the later ones wait; an action of
+    /// the wallet's own is offered ahead of them. It is offered once the
+    /// other ends or its own proof completes it.
     Withheld,
     /// It is over ([`ReceivedState::Ended`]).
     Ended,
@@ -189,7 +191,7 @@ impl ReceivedWait {
             }
             Self::Withheld => {
                 "another payment of this wallet spends the same coin, or a payment it is built on \
-                 is over, so it may never be mined"
+                 waits for that or is over, so it may never be mined"
             }
             Self::Ended => "it is over",
         }
@@ -217,7 +219,10 @@ impl ReceivedWord {
 #[non_exhaustive]
 pub enum ReceivedAnswer {
     /// The payment was taken (`unproven`, or no send result): it is counted
-    /// and listed.
+    /// and listed, but where another transaction the wallet holds spends a
+    /// coin that it spends and stands ahead of it. That one's coins are held
+    /// back, which `received_standing` says ([`ReceivedWait::Withheld`]) and
+    /// this answer does not.
     Taken,
     /// It is not counted (`sending`). As this crate's store answers it, it is
     /// valid and kept, and a later word takes it with nothing asked of the

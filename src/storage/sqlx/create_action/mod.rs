@@ -447,8 +447,13 @@ impl Door<'_> {
 
         // Step 9: Re-read each known input under the write lock, refuse an
         // existing spend, then reserve it (ts-stack@edf6e03 createAction.ts:399-436).
+        let mut outside = Vec::new();
         for input in &extended_inputs {
             update_output_spent(&mut tx, input, transaction_id).await?;
+            if input.output.is_none() {
+                let coin = (input.txid.to_ascii_lowercase(), input.vout);
+                outside.push((transaction_id, coin));
+            }
             // A coin from outside has no row to mark: where the action is not
             // signed in this write, whose bytes would say it, the action is
             // recorded as naming it.
@@ -457,6 +462,7 @@ impl Door<'_> {
                     .await?;
             }
         }
+        super::contested_change::record_outside_on(&mut tx, user_id, outside, Utc::now()).await?;
 
         // The record: an action given a received coin below its proof carries
         // the rule's label, whether or not its caller named it.

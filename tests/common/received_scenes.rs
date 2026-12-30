@@ -73,8 +73,9 @@ impl World {
         w
     }
 
-    /// The store knows a rival of the payment, with no proof yet; the depth it
-    /// asks of a proof is one short of the rival's block.
+    /// The store knows a rival of the payment, received with no node's word and
+    /// no proof yet; the depth it asks of a proof is one short of the rival's
+    /// block.
     pub async fn with_a_rival(&self) -> Rival {
         let of = Beef::from_binary(&self.paid.unmined.tx).unwrap();
         let paid = bsv_rs::Txid::from_hex(&self.paid.txid).unwrap();
@@ -100,7 +101,7 @@ impl World {
         depth.await.unwrap();
         for sql in [
             "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, description, \
-             is_outgoing) SELECT user_id, ?, ?, 'unproven', 'rival', 'a rival', 1 FROM users",
+             is_outgoing) SELECT user_id, ?, ?, 'unproven', 'rival', 'a rival', 0 FROM users",
             "INSERT INTO proven_tx_reqs (txid, raw_tx, status, history, notify) \
              VALUES (?, ?, 'unmined', '{}', '{}')",
         ] {
