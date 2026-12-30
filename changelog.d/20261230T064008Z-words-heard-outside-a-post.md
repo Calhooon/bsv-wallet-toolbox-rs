@@ -4,7 +4,10 @@
   broadcaster pushed, whole: its word, its reason text, its code and the
   transactions it named. The record of what each service said of a sent payment
   keeps it (a refusal a second after the take, a take after a cancel), where the
-  service is on that record. It keeps too that a service which has the payment on
+  service is on that record. A pushed word that changes no status is written
+  only where it is of another kind than that service's last word, and at most
+  eight times for one service and one payment, however many are pushed; the
+  eighth write says that more came than are kept (`moreCame`). It keeps too that a service which has the payment on
   record answers the proof pass "I do not have it", from the status answer that
   pass already asked for. Neither moves the request's `updated_at`, and neither
   changes a status.

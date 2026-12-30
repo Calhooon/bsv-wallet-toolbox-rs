@@ -22,7 +22,11 @@
 //! broadcaster's stream ([`pushed`]), and what a service answered the proof
 //! pass, asked by the id ([`asked`]). Neither moves the stamp of the request's
 //! row (`post_record::hear_on`), so another store has them with the next write
-//! that does.
+//! that does. A pushed word that changes nothing else has a write of its own
+//! ([`quiet`]), and a broadcaster says how many come: of one service at most
+//! [`QUIET_WRITES_MAX`] are made for a payment, however often it is posted. The
+//! service's `quiet` counts them; the last writes, in its place, `moreCame`:
+//! more such words came than are kept, so `last` may not be the last.
 //!
 //! None of its field names is one that `abort_action::history_has_acceptance`
 //! walks. A sync carries the request's history whole: the newer copy stands,
@@ -41,6 +45,12 @@ const HEARD: &str = "heard";
 
 /// The most services on record of one payment. A host posts to four or five.
 const SERVICES_MAX: usize = 16;
+
+/// The most writes made for one service of one payment by pushed words that
+/// change nothing. Such words are of four kinds (taken, an orphan, unclear, a
+/// refusal that is not final), so seven that are kept have room for each of
+/// them and for the way back; the eighth write says that more came.
+const QUIET_WRITES_MAX: u64 = 8;
 
 /// Each service in `history` as it is stored, for a writer: it changes the
 /// fields it says and leaves the others as they stand.
@@ -160,7 +170,36 @@ fn word_at(service: &Value, key: &str) -> Option<HeardWord> {
 /// nothing: the service is not on record, or it said the same last. A stream
 /// says it all again each time it connects.
 pub(super) fn pushed(history: &str, provider: &str, word: &HeardWord) -> Option<String> {
-    hear(history, provider, word, |last| !same(last, word))
+    hear(history, provider, |service| {
+        let news = !same(word_at(service, "last").as_ref(), word);
+        if news {
+            say(service, word);
+        }
+        news
+    })
+}
+
+/// `history` with `word`, which `provider` pushed and which applies nothing,
+/// so the write is its own; `None` where it changes nothing. Only a word of
+/// another kind than the service's last is news, not another code or text, and
+/// [`QUIET_WRITES_MAX`] bounds them.
+pub(super) fn quiet(history: &str, provider: &str, word: &HeardWord) -> Option<String> {
+    hear(history, provider, |service| {
+        let last = word_at(service, "last").map(|last| last.kind);
+        if last == Some(word.kind) || service.get("moreCame").is_some() {
+            return false;
+        }
+        let made = service.get("quiet").and_then(Value::as_u64).unwrap_or(0);
+        let made = made.saturating_add(1);
+        if made < QUIET_WRITES_MAX {
+            say(service, word);
+            service["quiet"] = json!(made);
+        } else {
+            remove(service, "quiet");
+            service["moreCame"] = json!(true);
+        }
+        true
+    })
 }
 
 /// `history` with `word`, which `instance` answered to a question by the id
@@ -174,20 +213,20 @@ pub(super) fn asked(
     asked: DateTime<Utc>,
 ) -> Option<String> {
     let not_here = |word: &HeardWord| word.kind == HeardKind::NotHere;
-    hear(history, instance, word, |last| {
-        let gone = last.is_some_and(not_here);
-        last.is_none_or(|last| last.at <= asked) && not_here(word) != gone
+    hear(history, instance, |service| {
+        let last = word_at(service, "last");
+        let gone = last.as_ref().is_some_and(not_here);
+        let news = last.is_none_or(|last| last.at <= asked) && not_here(word) != gone;
+        if news {
+            say(service, word);
+        }
+        news
     })
 }
 
-/// `history` with `word` of the service `name`, where the service is on
-/// record and the word `is_news` beside its last one.
-fn hear(
-    history: &str,
-    name: &str,
-    word: &HeardWord,
-    is_news: impl FnOnce(Option<&HeardWord>) -> bool,
-) -> Option<String> {
+/// `history` with what `keep` writes of the service `name`, where the service
+/// is on record and `keep` says that it wrote.
+fn hear(history: &str, name: &str, keep: impl FnOnce(&mut Value) -> bool) -> Option<String> {
     // Most requests of a store have no record: no parse for them.
     if !history.contains(HEARD) {
         return None;
@@ -195,11 +234,8 @@ fn hear(
     let mut history: Map<String, Value> = serde_json::from_str(history).ok()?;
     let service = history.get_mut(HEARD)?;
     let service = service.get_mut(shown_name(name).as_ref())?;
-    if !service.is_object() || !is_news(word_at(service, "last").as_ref()) {
-        return None;
-    }
-    say(service, word);
-    Some(Value::Object(history).to_string())
+    let kept = service.is_object() && keep(service);
+    kept.then(|| Value::Object(history).to_string())
 }
 
 /// Does `word` say what `last` did, whenever each was heard?

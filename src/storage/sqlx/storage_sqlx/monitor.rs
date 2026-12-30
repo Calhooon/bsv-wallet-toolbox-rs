@@ -375,9 +375,10 @@ impl StorageSqlx {
     }
 
     /// A word that applies nothing: it is kept, and that alone. Read first,
-    /// so one that is no news takes no writer.
+    /// so one that is no news takes no writer; how many take one has a bound
+    /// (`heard::quiet`).
     async fn keep_pushed_word(&self, txid: &str, provider: &str, word: &HeardWord) -> Result<()> {
-        let keeps = |history: &str| heard::pushed(history, provider, word);
+        let keeps = |history: &str| heard::quiet(history, provider, word);
         let history: Option<String> = sqlx::query_scalar(
             "SELECT history FROM proven_tx_reqs WHERE txid = ? AND status != 'completed'",
         )

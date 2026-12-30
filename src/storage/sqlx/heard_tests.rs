@@ -18,6 +18,8 @@ use crate::services::provider_entry_tests::bundle;
 use crate::services::providers::arcade::Arcade;
 use crate::services::{mock_server, Chain, MockServer, WhatsOnChain};
 use crate::storage::sent::HeardKind::{self, *};
+use crate::storage::sqlx::StorageSqlx;
+use crate::storage::{MonitorStorage, WalletStorageWriter};
 
 /// What is kept of one service.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -566,7 +568,7 @@ fn a_seventeenth_service_is_not_added() {
 
 /// The bytes of the largest record that `services` can leave: of each the
 /// longest refusal as the first and the last word, the longest take, and a
-/// post out beside one that went.
+/// post out beside one that went, and that more words came than are kept.
 fn largest(services: &[String], code: i32) -> usize {
     let at = |n| minute(n) + Duration::nanoseconds(123_456_789);
     let words = |answer, word: StatusWord| -> Vec<PostBeefResult> {
@@ -585,10 +587,28 @@ fn largest(services: &[String], code: i32) -> usize {
     for (n, words) in [(0, &refused), (1, &took), (2, &refused)] {
         start(&mut history, services, at(n));
         report(&mut history, RIVAL, words, Some(at(n)), at(n));
+        // More pushed words between the posts than are kept.
+        for (service, kind) in services
+            .iter()
+            .flat_map(|s| [(s, Taken), (s, Unclear)].repeat(4))
+        {
+            let word = HeardWord {
+                kind,
+                word: None,
+                text: None,
+                code: None,
+                rivals: Vec::new(),
+                at: at(n),
+            };
+            if let Some(kept) = quiet(&Value::Object(history.clone()).to_string(), service, &word) {
+                history = serde_json::from_str(&kept).unwrap();
+            }
+        }
     }
+    report(&mut history, RIVAL, &refused, Some(at(2)), at(2));
     start(&mut history, services, at(3));
     let record = &history["heard"];
-    let whole = |service: &Value| service.as_object().unwrap().len() == 5;
+    let whole = |service: &Value| service.as_object().unwrap().len() == 6;
     assert!(record.as_object().unwrap().values().all(whole), "{record}");
     record.to_string().len()
 }
@@ -605,7 +625,7 @@ fn any_services_stay_under_the_ceiling() {
     let hosts: Vec<String> = (0..100).map(odd).collect();
     let any = largest(&hosts, i32::MIN);
     let four = largest(&names(&FOUR), i32::from(u16::MAX));
-    assert_eq!((any, four), (26_369, 6_045));
+    assert_eq!((any, four), (26_625, 6_109));
     assert!(four <= CEILING);
 }
 
@@ -673,4 +693,92 @@ fn a_word_heard_outside_a_post_joins_the_record_once() {
             None
         );
     }
+}
+
+/// A store in memory with a request for `RIVAL`, which Arcade refused last
+/// and GorillaPool took.
+async fn store_that_sent() -> StorageSqlx {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("heard", &"0".repeat(64)).await.unwrap();
+    storage.make_available().await.unwrap();
+    let last = |kind: &str| json!({"postedAt": minute(4), "last": {"kind": kind, "at": minute(5)}});
+    let record =
+        json!({"notes": [], HEARD: {"Arcade": last("invalid"), "GorillaPool": last("taken")}});
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (txid, status, history, notify, raw_tx, created_at, updated_at) \
+         VALUES (?, 'unmined', ?, '{}', x'00', ?, ?)",
+    )
+    .bind(RIVAL)
+    .bind(record.to_string())
+    .bind(minute(0))
+    .bind(minute(0))
+    .execute(storage.writer())
+    .await
+    .unwrap();
+    storage
+}
+
+/// What is on record of `name` for that request, as it is stored.
+async fn on_record(storage: &StorageSqlx, name: &str) -> Value {
+    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(RIVAL)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    serde_json::from_str::<Value>(&history).unwrap()[HEARD][name].clone()
+}
+
+/// A BROADCASTER DOES NOT SAY HOW MUCH IS WRITTEN. Ten thousand pushed words
+/// of one payment that change nothing, each of another kind than the one
+/// ahead of it: eight writes, and the record says that more came. Another
+/// service has its own eight, another code or text is no news, and a word that
+/// does change something is still kept with what it changes.
+#[tokio::test]
+async fn ten_thousand_pushed_words_make_eight_writes() {
+    let storage = store_that_sent().await;
+    let say = |word: &str, code| Said::of_status(word, Some("why"), code, None);
+    let hear = |name: &'static str, said: Said| {
+        let storage = storage.clone();
+        async move { storage.hear_pushed_word(RIVAL, name, &said).await.unwrap() }
+    };
+    let pairs = [
+        ("SENT_TO_NETWORK", None),
+        ("UNKNOWN", None),
+        ("RECEIVED", None),
+        ("REJECTED", Some(476)),
+    ];
+    let mut writes = Vec::new();
+    for n in 0..10_000 {
+        let (word, code) = pairs[n % 4];
+        let before = storage.writer_acquires();
+        hear("ArcadeV2", say(word, code)).await;
+        if storage.writer_acquires() > before {
+            writes.push(n);
+        }
+    }
+    assert_eq!(writes, [0, 1, 2, 3, 4, 5, 6, 7]);
+    let kept = on_record(&storage, "Arcade").await;
+    let (more, quiet) = (&kept["moreCame"], &kept["quiet"]);
+    assert_eq!((more, quiet), (&json!(true), &Value::Null));
+    assert_eq!(kept["last"]["kind"], "taken");
+    assert_eq!(kept["postedAt"], json!(minute(4)));
+
+    // Another service's: unclear every time, under another code and text.
+    let before = storage.writer_acquires();
+    for code in 0..200 {
+        hear("arcGorillaPool", say("NEVER_HEARD_OF", Some(code))).await;
+    }
+    assert_eq!(storage.writer_acquires() - before, 1);
+    let kept = on_record(&storage, "GorillaPool").await;
+    assert_eq!(
+        (&kept["last"]["kind"], &kept["quiet"]),
+        (&json!("unclear"), &json!(1))
+    );
+    // A word that changes something.
+    hear("ArcadeV2", say("REJECTED", Some(465))).await;
+    let kept = on_record(&storage, "Arcade").await;
+    assert_eq!(
+        (&kept["last"]["kind"], &kept["moreCame"]),
+        (&json!("feeOrPolicy"), &json!(true))
+    );
 }
