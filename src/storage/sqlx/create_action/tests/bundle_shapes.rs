@@ -85,15 +85,19 @@ pub(super) fn parent(i: usize) -> Vec<u8> {
     tx(&[sha256d(format!("grandparent {i}").as_bytes())], 2 * COIN)
 }
 
-/// The levels of a block of 2^DEPTH transactions, `txids` at the even places.
+/// The levels of a block of 2^DEPTH transactions, `txids` at the even places
+/// and `beside`, where there are any, each at the odd place next to its own.
 /// Where they fill no more than its first half, its last node is a copy of the
 /// one beside it.
-fn block(txids: &[Hash], name: usize) -> Vec<Vec<Hash>> {
+fn block(txids: &[Hash], beside: &[Hash], name: usize) -> Vec<Vec<Hash>> {
     let width = 1usize << DEPTH;
     assert!(txids.len() * 2 <= width);
     let mut level: Vec<Hash> = (0..width).map(|o| filler(name, o)).collect();
     for (i, txid) in txids.iter().enumerate() {
         level[2 * i] = *txid;
+    }
+    for (i, txid) in beside.iter().enumerate() {
+        level[2 * i + 1] = *txid;
     }
     let mut levels = vec![level];
     while levels.len() < DEPTH {
@@ -148,9 +152,26 @@ pub(super) fn lone(txid: Hash, height: u32) -> MerklePath {
 
 /// The paths of `txids`, in order, and the place of each one's among them.
 pub(super) fn paths(txids: &[Hash], shape: Shape) -> (Vec<MerklePath>, Vec<usize>) {
+    paths_beside(txids, &[], shape)
+}
+
+/// The same, each path with the one of `beside` as the hash next to its own
+/// transaction's: it proves both, and names the first alone.
+pub(super) fn paths_beside(
+    txids: &[Hash],
+    beside: &[Hash],
+    shape: Shape,
+) -> (Vec<MerklePath>, Vec<usize>) {
     let n = txids.len();
     let each = (0..n).collect();
-    let heights = || (0..n).map(|i| lone(txids[i], BASE + i as u32)).collect();
+    let height = |i: usize| {
+        let mut path = lone(txids[i], BASE + i as u32);
+        if let Some(beside) = beside.get(i) {
+            path.path[0][1] = hashed(1, *beside);
+        }
+        path
+    };
+    let heights = || (0..n).map(height).collect();
     match shape {
         Shape::OwnHeights => (heights(), each),
         Shape::NoRoot => {
@@ -159,30 +180,30 @@ pub(super) fn paths(txids: &[Hash], shape: Shape) -> (Vec<MerklePath>, Vec<usize
             (paths, each)
         }
         Shape::OneApart | Shape::CopyWritten => {
-            let levels = block(txids, 0);
+            let levels = block(txids, beside, 0);
             let written = |i: usize| shape == Shape::CopyWritten && i % 2 == 1;
             let one = |i: usize| path(&levels, 2 * i, BASE, written(i));
             ((0..n).map(one).collect(), each)
         }
         Shape::OneNoRoot => {
-            let (mut paths, each) = paths(txids, Shape::OneApart);
+            let (mut paths, each) = paths_beside(txids, beside, Shape::OneApart);
             paths.iter_mut().step_by(3).for_each(|p| p.path[3].clear());
             (paths, each)
         }
         Shape::Disagree => {
-            let (mut paths, each) = paths(txids, Shape::OneApart);
+            let (mut paths, each) = paths_beside(txids, beside, Shape::OneApart);
             for (i, path) in paths.iter_mut().enumerate().skip(1).step_by(2) {
                 path.path[1].push(hashed(i + 2, filler(1, i)));
             }
             (paths, each)
         }
         Shape::OneFolded => {
-            let levels = block(txids, 0);
+            let levels = block(txids, beside, 0);
             let all: Vec<MerklePath> = (0..n).map(|i| path(&levels, 2 * i, BASE, false)).collect();
             (vec![MerklePath::combine_many(&all).unwrap()], vec![0; n])
         }
         Shape::TwoBlocks => {
-            let blocks = [block(txids, 0), block(txids, 1)];
+            let blocks = [block(txids, beside, 0), block(txids, beside, 1)];
             let one = |i: usize| path(&blocks[i % 2], 2 * i, BASE, false);
             ((0..n).map(one).collect(), each)
         }
@@ -311,6 +332,14 @@ impl Store {
         }
     }
 
+    /// The bytes held of every transaction are none of a transaction.
+    pub(super) async fn garble(&self) {
+        sqlx::query("UPDATE transactions SET raw_tx = x'ffff'")
+            .execute(self.storage.writer())
+            .await
+            .unwrap();
+    }
+
     /// Puts in received coins, each its transaction and the bundle it came
     /// with, with a node's word and no proof of its own. Their change inputs.
     pub(super) async fn receive(&self, came: &[(Vec<u8>, Vec<u8>)]) -> Vec<AllocatedChangeInput> {
@@ -396,5 +425,72 @@ pub(super) async fn proven_since(n: usize, shape: Shape) -> (Store, Vec<Allocate
     }
     firsts.extend(seconds);
     let coins = store.receive(&firsts).await;
+    (store, coins)
+}
+
+/// A store of `n` received coins that came with no bundle, each over a parent
+/// held with no proof, whose own parent is proven; every third parent is held
+/// with that proof in a bundle of its own.
+pub(super) async fn over_unproven(n: usize, shape: Shape) -> (Store, Vec<AllocatedChangeInput>) {
+    let store = Store::new().await;
+    let grandparents: Vec<Vec<u8>> = (0..n).map(parent).collect();
+    let txids: Vec<Hash> = grandparents.iter().map(|p| sha256d(p)).collect();
+    let (paths, at) = paths(&txids, shape);
+    let (mut parents, mut coins) = (Vec::new(), Vec::new());
+    for (i, grandparent) in grandparents.into_iter().enumerate() {
+        let path = &paths[at[i]];
+        let between = tx(&[txids[i]], COIN + 1);
+        coins.push((tx(&[sha256d(&between)], COIN), Vec::new()));
+        let came = if i % 3 == 2 {
+            let entries = [Entry::Proven(grandparent, 0), Entry::Raw(between.clone())];
+            bundle(std::slice::from_ref(path), &entries)
+        } else {
+            let path = path.to_binary().unwrap();
+            seed_proven_tx(&store.storage, &text(&txids[i]), &grandparent, &path).await;
+            Vec::new()
+        };
+        parents.push((between, came));
+    }
+    store.receive(&parents).await;
+    let coins = store.receive(&coins).await;
+    (store, coins)
+}
+
+/// A store of `2 * n` coins, two by two next to each other in a block. The
+/// first of two is proven; the store holds no proof of the second and none of
+/// its parent's bytes: the path of the first is all that proves it. Every
+/// other two are picked the second first; not so where those parents are held,
+/// `unreadable`: a walk that comes to one is refused.
+pub(super) async fn beside_proven(
+    n: usize,
+    shape: Shape,
+    unreadable: bool,
+) -> (Store, Vec<AllocatedChangeInput>) {
+    let store = Store::new().await;
+    let firsts: Vec<Vec<u8>> = (0..n).map(parent).collect();
+    let behind: Vec<Vec<u8>> = (0..n)
+        .map(|i| tx(&[sha256d(format!("behind {i}").as_bytes())], COIN))
+        .collect();
+    let seconds: Vec<Vec<u8>> = behind.iter().map(|b| tx(&[sha256d(b)], COIN)).collect();
+    if unreadable {
+        let behind: Vec<_> = behind.into_iter().map(|raw| (raw, Vec::new())).collect();
+        store.receive(&behind).await;
+        store.garble().await;
+    }
+    let ids = |raws: &[Vec<u8>]| -> Vec<Hash> { raws.iter().map(|raw| sha256d(raw)).collect() };
+    let (first_ids, second_ids) = (ids(&firsts), ids(&seconds));
+    let (paths, at) = paths_beside(&first_ids, &second_ids, shape);
+    let mut coins = Vec::new();
+    for (i, first) in firsts.iter().enumerate() {
+        let path = paths[at[i]].to_binary().unwrap();
+        seed_proven_tx(&store.storage, &text(&first_ids[i]), first, &path).await;
+        let mut two = [first_ids[i], second_ids[i]];
+        if i % 2 == 1 && !unreadable {
+            two.reverse();
+        }
+        coins.extend(two.map(|txid| change_input(text(&txid))));
+    }
+    let came: Vec<_> = seconds.into_iter().map(|raw| (raw, Vec::new())).collect();
+    store.receive(&came).await;
     (store, coins)
 }

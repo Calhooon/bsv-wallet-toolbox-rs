@@ -15,6 +15,9 @@ use std::fmt::Write;
 /// cost, the record alone.
 const COUNTS: [usize; 4] = [1, 2, 10, 40];
 const MANY: usize = 250;
+/// More paths than are merged one by one (`gathered::MERGED_PATHS`), where
+/// each proof has its own.
+const PAST: usize = 300;
 const RECORDED: &str = include_str!("bundle_bytes.txt");
 
 /// Everything a bundle in hand holds, in the order it holds it, and the bytes
@@ -202,6 +205,62 @@ async fn assemblies(n: usize, shape: Shape) -> String {
     out
 }
 
+/// Every third parent held by its txid alone.
+fn some_by_id(mut entries: Vec<Entry>) -> Vec<Entry> {
+    for entry in entries.iter_mut().step_by(3) {
+        if let Entry::Proven(raw, _) = entry {
+            *entry = Entry::TxidOnly(sha256d(raw));
+        }
+    }
+    entries
+}
+
+/// Bundles of `n` proofs with many entries held by their txid alone, and the
+/// coins the walk goes past the first bundle for: those over a parent with no
+/// proof, and those proven by the path of the one beside them.
+async fn further(n: usize, shape: Shape) -> String {
+    let mut out = String::new();
+    for reversed in [false, true] {
+        let (paths, entries, subject) = fan_in(n, shape, vec![stray()]);
+        let mut entries = some_by_id(entries);
+        if reversed {
+            entries.reverse();
+        }
+        let order = if reversed { ", last entry first" } else { "" };
+        let caller = bundle(&paths, &entries);
+        let beef = held(paths, entries);
+        let roots = [text(&subject)];
+        let mut pruned = beef.clone();
+        let holds = prune_beef_to_roots(&mut pruned, &roots).map(|()| whole(&pruned));
+        out += &named(n, shape, &format!("prune, a third by txid{order}"), holds);
+        let holds = split_txid_only_entries(&beef, &roots)
+            .map(|(kept, from_storage)| format!("{from_storage:?} {}", whole(&kept)));
+        out += &named(n, shape, &format!("split, a third by txid{order}"), holds);
+        let Store { storage, .. } = Store::new().await;
+        for known in [false, true] {
+            let inputs = [input(&subject)];
+            let holds = assembled(&storage, &inputs, &[], Some(&caller), known, true).await;
+            let known = if known { ", trusted" } else { "" };
+            let what = format!("the caller's, a third by txid{order}{known}");
+            out += &named(n, shape, &what, holds);
+        }
+    }
+    if shape.is_read() {
+        let (Store { storage, .. }, coins) = over_unproven(n, shape).await;
+        let holds = assembled(&storage, &[], &coins, None, false, false).await;
+        out += &named(n, shape, "coins over a parent with no proof", holds);
+        for (unreadable, what) in [
+            (false, "coins beside a proven one"),
+            (true, "coins beside a proven one, over unreadable bytes"),
+        ] {
+            let (Store { storage, .. }, coins) = beside_proven(n, shape, unreadable).await;
+            let holds = assembled(&storage, &[], &coins, None, false, false).await;
+            out += &named(n, shape, what, holds);
+        }
+    }
+    out
+}
+
 /// The lines of `shape` over `counts`.
 async fn lines(shape: Shape, counts: &[usize]) -> String {
     let mut out = String::new();
@@ -225,7 +284,11 @@ fn assert_same(what: &str, held: &str, expected: &str) {
 /// a folder; the record is of the commit ahead of `gathered.rs` (836c58fd).
 async fn holds(shape: Shape) {
     let few = lines(shape, &COUNTS).await;
-    let gathered = few.clone() + &lines(shape, &[MANY]).await;
+    let mut past = String::new();
+    for n in COUNTS.into_iter().chain([PAST]) {
+        past += &further(n, shape).await;
+    }
+    let gathered = few.clone() + &lines(shape, &[MANY]).await + &past;
     if let Ok(folder) = std::env::var("BUNDLE_BYTES_RECORD") {
         std::fs::write(format!("{folder}/{shape:?}.txt"), &gathered).unwrap();
         return;
@@ -235,8 +298,13 @@ async fn holds(shape: Shape) {
     assert_same("the record", &gathered, &recorded.join("\n"));
     let before = one_at_a_time::FEW.replace(usize::MAX);
     let one_by_one = lines(shape, &COUNTS).await;
+    let mut past_one_by_one = String::new();
+    for n in COUNTS.into_iter().chain([PAST]) {
+        past_one_by_one += &further(n, shape).await;
+    }
     one_at_a_time::FEW.set(before);
     assert_same("one at a time", &few, &one_by_one);
+    assert_same("further, one at a time", &past, &past_one_by_one);
 }
 
 macro_rules! a_bundle_holds_what_one_proof_at_a_time_gives_it {
