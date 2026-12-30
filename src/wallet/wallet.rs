@@ -1353,8 +1353,10 @@ where
     /// `beef`, parsed from the `bytes` the action was made with, but where the
     /// store cut its own copy at a proof that came since. A proven transaction
     /// needs nothing of what it was built on, and one that has ended there is
-    /// neither posted nor handed on. Nothing is asked where all of it is proven;
-    /// a store that does not answer changes nothing.
+    /// neither posted nor handed on. Nothing is asked where all of it is
+    /// proven, nor of a store that is not in this process: a remote one is
+    /// asked no question more for a whole bundle, which leaves as it was given.
+    /// A store that does not answer changes nothing.
     async fn as_the_store_has_it(
         &self,
         txid: &str,
@@ -1364,7 +1366,8 @@ where
         use crate::txid_text::BeefText;
         let unproven =
             |tx: &bsv_rs::transaction::BeefTx| tx.bump_index().is_none() && !tx.is_txid_only();
-        if !beef.txs().iter().any(unproven) {
+        if !beef.txs().iter().any(unproven) || !self.storage.checks_received_beef_in_process().await
+        {
             return beef;
         }
         let asked = crate::storage::FindProvenTxReqsArgs {
