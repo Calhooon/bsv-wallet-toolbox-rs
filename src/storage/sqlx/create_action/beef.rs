@@ -2,7 +2,7 @@ use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
 use super::beef_storage::get_tx_with_proof;
-use super::beef_verification::{one_coin_once, read_once, tracker_fault, Coin, ReadOnce};
+use super::beef_verification::{one_coin_once, read_once, tracker_fault, Named, ReadOnce};
 use super::beef_walk::{walk_noting_unread, Unread};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
@@ -478,14 +478,14 @@ async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<Ha
 /// Whoever judged them, of two transactions that spend one coin the second is
 /// refused where one of the two is the call's: `caller` carries its bytes, or
 /// a coin of it is among the `named`, those in the call's `inputs`; and a
-/// transaction the action is built on that spends one of the `named` refuses
-/// it. Two that are both the store's own rows are not looked at
+/// transaction the action is built on that spends one of them the store does not
+/// hold as spent refuses it. Two that are both the store's own rows are not looked at
 /// (`one_coin_once`).
 pub(super) async fn judge_caller_beef(
     conn: &mut SqliteConnection,
     assembled: Option<&[u8]>,
     caller: Option<&[u8]>,
-    named: &HashSet<Coin>,
+    named: &Named,
     word: &CallerWord<'_>,
 ) -> Result<()> {
     if let (Some(assembled), Some(caller)) = (assembled, caller) {

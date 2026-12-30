@@ -15,6 +15,14 @@ use std::collections::{HashMap, HashSet};
 /// A coin: its maker's txid and the output's number.
 pub(crate) type Coin = (Hash32, u32);
 
+/// The coins a call names in its `inputs`.
+#[derive(Default)]
+pub(crate) struct Named {
+    pub all: HashSet<Coin>,
+    /// Those of them the store does not hold as spent already.
+    pub open: HashSet<Coin>,
+}
+
 /// An input of a transaction.
 struct CoinSpend {
     by: Hash32,
@@ -122,13 +130,14 @@ mod of_a_store {
     /// which neither is the call's refuse nothing.
     ///
     /// The action spends the `named` itself: what it was `assembled` over
-    /// spends none of them.
+    /// spends none of them. That is asked here of the `open` ones: of a row
+    /// that is spent its own refusal tells more, with a review of who spends it.
     pub(crate) fn one_coin_once(
         assembled: Option<&[u8]>,
         caller: Option<&[u8]>,
-        named: &HashSet<Coin>,
+        named: &Named,
     ) -> Result<()> {
-        if caller.is_none() && named.is_empty() {
+        if caller.is_none() && named.all.is_empty() {
             return Ok(());
         }
         let mut brought = CoinSpends::default();
@@ -137,12 +146,12 @@ mod of_a_store {
         let unproven = brought.unproven.iter().map(|spend| spend.by);
         let calls: HashSet<Hash32> = proven
             .chain(unproven)
-            .chain(named.iter().map(|(maker, _)| *maker))
+            .chain(named.all.iter().map(|(maker, _)| *maker))
             .collect();
         let mut spends = CoinSpends::default();
         assembled.map_or(Ok(()), |bytes| spends.add_bytes(bytes))?;
         let mut below = spends.proven.iter().chain(&spends.unproven);
-        if let Some(spend) = below.find(|spend| named.contains(&spend.coin)) {
+        if let Some(spend) = below.find(|spend| named.open.contains(&spend.coin)) {
             return Err(spend.refused());
         }
         spends.proven.append(&mut brought.proven);

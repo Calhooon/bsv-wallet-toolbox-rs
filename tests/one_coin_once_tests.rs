@@ -755,3 +755,22 @@ async fn an_action_over_a_stored_transaction_that_names_one_coin_twice_is_refuse
         assert_eq!(w.reserved().await, 0);
     }
 }
+
+/// An action that names a coin the store holds free, and one built on a
+/// transaction of its own bundle that spends that coin, is itself its second
+/// spender.
+#[tokio::test]
+async fn an_action_over_a_free_coin_and_what_spends_it_is_refused() {
+    for trust_self in [false, true] {
+        let Coin { mut ahead, two } = coin(Maker::Proven, true);
+        let made = ahead[0].0.clone();
+        let [spends, _] = two;
+        ahead.push(Row(spends.clone(), false, true));
+        let w = World::new(Create).await;
+        w.holds(&made, true).await;
+        w.has_coin(&made).await;
+        let args = action_over(&[&made, &spends], bundle(&ahead), trust_self);
+        w.assert_refused(&format!("free, known {trust_self}"), args)
+            .await;
+    }
+}
