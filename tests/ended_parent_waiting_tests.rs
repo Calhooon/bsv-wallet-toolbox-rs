@@ -18,6 +18,9 @@ mod standing;
 #[path = "common/warnings.rs"]
 mod warnings;
 
+use std::sync::Arc;
+
+use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::MonitorStorage;
 use ended_parent::*;
@@ -38,6 +41,19 @@ const MAY_COME_BACK: [(&str, &str); 3] = [
         "UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = {P}",
     ),
 ];
+
+/// A header service that does not answer.
+struct NoAnswer;
+
+#[async_trait::async_trait]
+impl ChainTracker for NoAnswer {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Err(ChainTrackerError::Other("no answer".into()))
+    }
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Err(ChainTrackerError::Other("no answer".into()))
+    }
+}
 
 const HELD: &str = "holds C.1 C.2 G.0";
 
@@ -144,6 +160,92 @@ async fn one_that_does_not_read_stops_no_other() {
     close(run.store).await;
 }
 
+/// Two actions left over C, P failed and over.
+async fn two_left() -> (File, Run) {
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    for coin in [KEPT, OF_C] {
+        let args = args(SMALL, false, true, true);
+        assert!(run.offering(args, &[coin], &[]).await.txid.is_some());
+    }
+    let over = of("DELETE FROM proven_tx_reqs WHERE txid = {P}; \
+                   UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;");
+    write_in(&file, &over).await;
+    (file, run)
+}
+
+const BOTH_ENDED: &str = "T1 failed/invalid holds nothing; T2 failed/invalid holds nothing";
+
+/// The end of the first cannot be written: it is left whole, the other one is
+/// ended, and the pass answers the fault. The next pass ends the first once
+/// its end can be written.
+#[tokio::test]
+async fn one_whose_end_cannot_be_written_stops_no_other() {
+    let (file, run) = two_left().await;
+    let planted = "CREATE TRIGGER planted BEFORE UPDATE OF status ON transactions \
+                   WHEN NEW.transaction_id = 5 AND NEW.status = 'failed' \
+                   BEGIN SELECT RAISE(ABORT, 'planted'); END;";
+    write_in(&file, planted).await;
+    for _ in 0..2 {
+        let said = run.review().await;
+        assert!(said.contains("planted"), "{said}");
+        let stands = "T1 sending/unsent holds C.1; T2 failed/invalid holds nothing";
+        assert_eq!(run.stands().await, stands);
+    }
+    write_in(&file, "DROP TRIGGER planted").await;
+    assert_eq!(run.review().await, "reviewed");
+    assert_eq!(run.stands().await, BOTH_ENDED);
+    close(run.store).await;
+}
+
+/// Another process holds the write lock: the pass ends at the first action
+/// with nothing written, and the next one begins again.
+#[tokio::test]
+async fn a_busy_store_ends_the_pass_and_the_next_one_begins_again() {
+    let (file, run) = two_left().await;
+    let quick = sqlx::query("PRAGMA busy_timeout = 300").execute(run.store.writer());
+    quick.await.unwrap();
+    let mut other = file.raw().await;
+    let begin = sqlx::query("BEGIN IMMEDIATE").execute(&mut other).await;
+    begin.unwrap();
+    let begun = std::time::Instant::now();
+    let said = run.review().await;
+    assert!(said.contains("Store busy"), "{said}");
+    // One wait of 300 ms, not one an action.
+    assert!(begun.elapsed().as_millis() < 580, "{:?}", begun.elapsed());
+    sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+    let left = "T1 sending/unsent holds C.1; T2 sending/unsent holds C.2";
+    assert_eq!(run.stands().await, left);
+    assert_eq!(run.review().await, "reviewed");
+    assert_eq!(run.stands().await, BOTH_ENDED);
+    close(run.store).await;
+}
+
+/// An action not signed yet that names an output of C the store holds no row
+/// of: it stands on P as one that holds C's change does, and is ended.
+#[tokio::test]
+async fn one_over_an_output_that_was_never_the_wallets_is_ended() {
+    let (file, run) = scene(
+        "UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2; \
+         DELETE FROM outputs WHERE transaction_id = 3 AND vout = 0;",
+    )
+    .await;
+    let (mut input, _) = run.kept(false).await;
+    input.outpoint.vout = 0;
+    let mut args = args(500, false, false, false);
+    args.inputs = Some(vec![input]);
+    args.input_beef = Some(run.unproven_bundle().await);
+    let made = run.create(args).await;
+    assert_eq!(made.answer, "an unsigned template");
+    assert!(run.stands().await.starts_with("T1 unsigned/none"));
+    let over = of("DELETE FROM proven_tx_reqs WHERE txid = {P}; \
+                   UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;");
+    write_in(&file, &over).await;
+    assert_eq!(run.review().await, "reviewed");
+    assert_eq!(run.stands().await, "T1 failed/none holds nothing");
+    close(run.store).await;
+}
+
 /// An action whose post began and that no broadcaster answered for may be held
 /// by one: P is over, and the review leaves the action, its coins held.
 #[tokio::test]
@@ -162,6 +264,19 @@ async fn what_was_posted_is_not_ended() {
     write_in(&file, &failed).await;
     assert_eq!(run.review().await, "reviewed");
     assert_eq!(run.stands().await, posted);
+    close(run.store).await;
+}
+
+/// A `sendWith` at once of what stands on P is refused by P ahead of every
+/// question: with no header service to answer, it says the same.
+#[tokio::test]
+async fn a_send_over_the_failed_payment_asks_nobody() {
+    let (_file, run, made) = left_holding(&[KEPT, OF_C], "", true, true, false).await;
+    run.store.set_chain_tracker(Arc::new(NoAnswer)).await;
+    let before = rows(&run.store).await;
+    assert_eq!(run.send_with(&made, false).await, ENDED);
+    assert_eq!(rows(&run.store).await, before);
+    assert_eq!(run.calls(), "no call");
     close(run.store).await;
 }
 

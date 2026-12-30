@@ -310,8 +310,10 @@ impl StorageSqlx {
     /// and so is one that is built on something `completed` or that something
     /// `completed` is built on. The coins it held are asked after as every
     /// ended action's are (`ended_line`). One whose rows do not read is left,
-    /// named in one warning, and the others have their turn; a fault of a write
-    /// ends the pass, as in check 4.
+    /// named in one warning, and the others have their turn. So they have where
+    /// an end cannot be written: that action stays whole, and the fault is
+    /// answered once the pass is over. A busy store ends the pass at once. The
+    /// next pass begins again.
     pub(super) async fn end_unsent_over_failed(
         &self,
         services: Option<&dyn WalletServices>,
@@ -320,11 +322,16 @@ impl StorageSqlx {
             .fetch_all(self.pool())
             .await?;
         let (mut count, mut left) = (0usize, Unreadable::default());
+        let mut fault = None;
         for id in waiting {
             let read = self.waits_over_failed(id).await;
-            if let Some(failed) = or_left(&mut left, id, read)? {
-                let ended = self.end_unsent(services, id, &failed, &mut left).await?;
-                count = count.saturating_add(ended);
+            let Some(failed) = or_left(&mut left, id, read)? else {
+                continue;
+            };
+            match self.end_unsent(services, id, &failed, &mut left).await {
+                Ok(ended) => count = count.saturating_add(ended),
+                Err(busy @ Error::StoreBusy { .. }) => return Err(busy),
+                Err(why) => fault = fault.or(Some(why)),
             }
         }
         if let Some((actions, why)) = left.told() {
@@ -335,7 +342,7 @@ impl StorageSqlx {
                 "an action that waits to be signed or sent is left as it is where the store cannot tell what it stands on"
             );
         }
-        Ok(count)
+        fault.map_or(Ok(count), Err)
     }
 
     /// The failed payment the action `id` stands on, read ahead of any write.
