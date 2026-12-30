@@ -17,6 +17,7 @@
 
 use super::WriteOne;
 use chrono::{DateTime, Utc};
+use serde_json::{Map, Value};
 
 use super::super::ended_line::With;
 use super::send_waiting::{append_req_history_note, history_object};
@@ -105,9 +106,13 @@ impl Met {
 impl Offers {
     /// The state `history` keeps, or that of a payment never posted.
     fn read(history: &str) -> Self {
-        history_object(history)
-            .remove(OFFERS_KEY)
-            .and_then(|kept| serde_json::from_value(kept).ok())
+        Self::take(&mut history_object(history))
+    }
+
+    /// The same, taken out of a `history` already parsed.
+    fn take(history: &mut Map<String, Value>) -> Self {
+        let kept = history.remove(OFFERS_KEY);
+        kept.and_then(|kept| serde_json::from_value(kept).ok())
             .unwrap_or_default()
     }
 
@@ -156,9 +161,13 @@ impl Offers {
     }
 
     fn write(self, history: &str) -> String {
-        let mut object = history_object(history);
-        object.insert(OFFERS_KEY.to_string(), serde_json::json!(self));
-        serde_json::Value::Object(object).to_string()
+        self.put(history_object(history))
+    }
+
+    /// `history`, already parsed, with this state in it, as it is stored.
+    fn put(self, mut history: Map<String, Value>) -> String {
+        history.insert(OFFERS_KEY.to_string(), serde_json::json!(self));
+        Value::Object(history).to_string()
     }
 }
 
@@ -180,9 +189,10 @@ pub(super) fn waiting_after_post(
     met: Met,
     now: DateTime<Utc>,
 ) -> WaitingAfterPost {
-    let after = Offers::read(history).after(met, now);
+    let mut history = history_object(history);
+    let after = Offers::take(&mut history).after(met, now);
     WaitingAfterPost {
-        history: after.write(history),
+        history: after.put(history),
         next_minutes: match after.next(pace, whose) {
             // Offered as soon as the broadcasters may be asked.
             _ if after.last.is_none() => Some(0),
