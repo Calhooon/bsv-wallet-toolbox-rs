@@ -23,6 +23,7 @@ mod standing;
 
 use ended_parent::*;
 use roads::*;
+use sqlx::Connection;
 
 const ROADS: [&str; 9] = [
     "noSend",
@@ -501,8 +502,10 @@ async fn nothing_stands_on_an_ended_payment_the_chain_was_seen_to_hold() {
     not_over(&sql, "reviewed").await;
 }
 
-/// The fault goes: the next action writes both records, whether or not one an
-/// earlier version made holds every coin; that one the review ends.
+/// The fault goes: the next action that is made writes both records. One that
+/// is refused, an earlier one holding every coin, writes nothing and waits for
+/// no writer, and is offered nothing of C's; the review writes them, and ends
+/// the earlier one.
 #[tokio::test]
 async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_review() {
     let (file, run) = scene(FAULT).await;
@@ -520,12 +523,17 @@ async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_revi
     ] {
         let (file, run, _) = left(FAULT, no_send, sign, delayed).await;
         write_in(&file, "DROP TRIGGER planted").await;
+        let before = rows(&run.store).await;
+        let mut other = file.raw().await;
+        let begin = sqlx::query("BEGIN IMMEDIATE").execute(&mut other).await;
+        begin.unwrap();
         let next = run.create(plain(SMALL)).await.answer;
+        sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+        other.close().await.unwrap();
         let short = "InsufficientFunds: Insufficient funds: need 1005, have 0";
         assert_eq!(next, short);
-        // Owed by the opening that met the fault, where there was one.
-        let written = if sign { 2 } else { 0 };
-        assert_eq!(records(&run.store).await.len(), written);
+        assert_eq!(rows(&run.store).await, before);
+        assert!(records(&run.store).await.is_empty());
         assert_eq!(run.review().await, "reviewed");
         let request = if sign { "invalid" } else { "none" };
         let ended = format!("T1 failed/{request} holds nothing");
