@@ -138,7 +138,17 @@ impl StorageSqlx {
 
             // Claim the output (allocated to this transaction) only if it is
             // still free: the read above holds no lock.
-            let mut write = self.of_user(user_id).write_tx().await?;
+            let Some(mut write) = self.of_user(user_id).write_tx_to_pick().await? else {
+                // What an opening left owed is recorded now: read again.
+                return Box::pin(self.allocate_change_input(
+                    user_id,
+                    basket_id,
+                    target_satoshis,
+                    exclude_sending,
+                    transaction_id,
+                ))
+                .await;
+            };
             let claimed = sqlx::query(
                 "UPDATE outputs SET spendable = 0, spent_by = ? \
                  WHERE output_id = ? AND spendable = 1 AND spent_by IS NULL",

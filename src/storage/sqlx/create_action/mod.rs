@@ -241,6 +241,7 @@ pub async fn create_action_at_door_internal(
         };
         match step {
             Step::Done(result) => return Ok(*result),
+            Step::Recorded => {}
             Step::Again(why) => {
                 if again.is_some() {
                     return Err(DoorRefusal::Create(match why {
@@ -303,6 +304,9 @@ enum Step {
     Done(Box<CreateActionDone>),
     /// Rolled back, nothing written: the pre-check must run again.
     Again(Again),
+    /// What an opening left owed is recorded, and of the action nothing is
+    /// written: the pre-check runs again and meets the records.
+    Recorded,
 }
 
 /// Why the write-locked step rolled back.
@@ -390,7 +394,9 @@ impl Door<'_> {
         // `BEGIN IMMEDIATE` on the writer (bsv-wallet-cli #44). If the
         // function returns an error (via `?`), `tx` is dropped and sqlx
         // rolls back.
-        let mut tx = self.storage.write_tx().await?;
+        let Some(mut tx) = self.storage.write_tx_to_pick().await? else {
+            return Ok(Step::Recorded);
+        };
 
         // Step 3: Process caller-provided outputs
         let extended_outputs = validate_and_extend_outputs(args)?;

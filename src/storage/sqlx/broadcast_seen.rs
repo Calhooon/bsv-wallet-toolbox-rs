@@ -308,7 +308,7 @@ impl SqlxBroadcastMemory {
     }
 
     /// Whether the tables are there to read, asked until they are.
-    async fn has_schema(&self) -> Result<bool> {
+    async fn has_schema_on(&self, conn: &mut SqliteConnection) -> Result<bool> {
         if self.schema.initialized() {
             return Ok(true);
         }
@@ -316,15 +316,16 @@ impl SqlxBroadcastMemory {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
              AND name IN ('broadcast_seen', 'broadcast_prefs')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(tables == 2)
     }
 
     /// Every row of `txids` recorded under `provider` (plus the network
     /// rows), or under anyone when `provider` is `None`.
-    async fn records_query(
+    pub(super) async fn records_on(
         &self,
+        conn: &mut SqliteConnection,
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
@@ -332,7 +333,7 @@ impl SqlxBroadcastMemory {
         if txids.is_empty() {
             return Ok(out);
         }
-        if !self.has_schema().await? {
+        if !self.has_schema_on(conn).await? {
             return Ok(out);
         }
 
@@ -360,7 +361,7 @@ impl SqlxBroadcastMemory {
             for txid in chunk {
                 query = query.bind(txid);
             }
-            for row in query.fetch_all(&self.pool).await? {
+            for row in query.fetch_all(&mut *conn).await? {
                 let seen_at: String = get(&row, "seen_at")?;
                 out.push(BroadcastSeenRecord {
                     txid: get(&row, "txid")?,
@@ -407,7 +408,8 @@ impl BroadcastMemory for SqlxBroadcastMemory {
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
-        self.records_query(provider, txids).await
+        let mut conn = self.pool.acquire().await?;
+        self.records_on(&mut conn, provider, txids).await
     }
 
     async fn record_broadcast_status(
@@ -442,7 +444,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
     }
 
     async fn get_broadcast_pref(&self, key: &str) -> Result<Option<String>> {
-        if !self.has_schema().await? {
+        if !self.has_schema_on(&mut *self.pool.acquire().await?).await? {
             return Ok(None);
         }
         let row: Option<(String,)> =
