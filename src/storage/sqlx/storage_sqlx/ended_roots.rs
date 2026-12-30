@@ -262,7 +262,7 @@ impl StorageSqlx {
     /// between the two. A fault of the pass is a warning and no error of the
     /// call; a writer or a lock not had is the call's error, as it is of its
     /// own write.
-    pub(in crate::storage::sqlx) async fn record_what_was_left(&self) -> Result<bool> {
+    async fn record_what_was_left(&self) -> Result<bool> {
         if !Owed::says_owed(self.owes_records.now()) {
             return Ok(false);
         }
