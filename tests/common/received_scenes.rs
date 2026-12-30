@@ -119,6 +119,15 @@ impl World {
         }
     }
 
+    /// [`Self::with_a_rival`], its proof checked and stored.
+    pub async fn beside_a_proven_rival(&self) -> Rival {
+        let rival = self.with_a_rival().await;
+        let gate = self.store().set_max_acceptable_proof_height(RIVAL_HEIGHT);
+        gate.await.unwrap();
+        self.proves(&rival).await;
+        rival
+    }
+
     pub async fn proves(&self, rival: &Rival) -> ProofIngestOutcome {
         let (path, hash) = (&rival.path, "bb".repeat(32));
         self.store()

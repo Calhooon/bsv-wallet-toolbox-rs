@@ -66,13 +66,32 @@ fn proof_checked(txid_expr: &str) -> String {
 /// The SQL condition "a proof in this store has beaten the received payment
 /// `txid_expr`".
 pub(crate) fn beaten_condition(txid_expr: &str) -> String {
+    format!("EXISTS (SELECT 1 {})", beaten_rows(txid_expr))
+}
+
+/// The rows `b` that say so, one for each transaction whose proof has beaten
+/// the received payment `txid_expr`.
+fn beaten_rows(txid_expr: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM transactions lost CROSS JOIN action_relations b \
+        "FROM transactions lost CROSS JOIN action_relations b \
            ON b.transaction_id = lost.transaction_id \
          WHERE lost.txid = {txid_expr} AND lost.is_outgoing = 0 AND b.kind = '{BEATEN_BY}' \
-           AND {})",
+           AND {}",
         proof_checked("b.other_txid")
     )
+}
+
+/// Who has beaten the received payment `txid` with a proof in this store
+/// ([`beaten_condition`]), each txid once.
+pub(super) async fn beaten_by_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT DISTINCT b.other_txid {} ORDER BY 1",
+        beaten_rows("?1")
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(txid)
+        .fetch_all(&mut *conn)
+        .await?)
 }
 
 /// Of the coins `?1` (`[txid, vout]` each), each with the transactions the
