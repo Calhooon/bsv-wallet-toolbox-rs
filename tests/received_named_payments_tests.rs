@@ -18,7 +18,9 @@ use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::{AbortActionArgs, InternalizeActionArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::services::TakenBy;
-use bsv_wallet_toolbox_rs::{BroadcastOutcome, MonitorStorage, ReceivedTake, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::{
+    BroadcastOutcome, Error, MonitorStorage, ReceivedTake, WalletStorageWriter,
+};
 use common::{
     args, derived_key, p2pkh_bytes, paying_out, payment, spend_beef_apart, Post, World, ORIGIN,
     RULE,
@@ -409,4 +411,83 @@ async fn an_action_that_names_payments_is_given_what_stands_on_them_and_no_other
     println!("CELLS {cells}, {} wrong", wrong.len());
     assert_eq!(cells, 576);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// Every row a call could have written, counted.
+async fn rows(w: &World) -> Vec<i64> {
+    let mut rows = Vec::new();
+    for table in [
+        "transactions",
+        "outputs",
+        "tx_labels",
+        "tx_labels_map",
+        "output_baskets",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(w.store().pool())
+            .await;
+        rows.push(count.unwrap());
+    }
+    let sql = "SELECT COUNT(*) FROM outputs WHERE spendable = 1";
+    let free = sqlx::query_scalar(sql).fetch_one(w.store().pool()).await;
+    rows.push(free.unwrap());
+    rows
+}
+
+/// The form with anything but a txid after it, alone or beside a good label:
+/// refused by the wallet and by the store, by name, at every setting, nothing
+/// written. A label that only resembles it is a label as any other.
+#[tokio::test]
+async fn a_form_that_names_no_txid_is_refused_by_name_and_nothing_is_written() {
+    for least in SETTINGS {
+        let s = Scene::at(least, false).await;
+        let good = format!("{RULE}:{}", s.a);
+        let auth = s.w.auth().await;
+        let before = rows(&s.w).await;
+        for label in [
+            format!("{RULE}:"),
+            format!("{RULE}: "),
+            format!("{RULE}:{}", &s.a[1..]),
+            format!("{RULE}:{}0", s.a),
+            format!("{RULE}: {}", s.a),
+            format!("{RULE}:{},{}", s.a, s.b),
+            format!("{RULE}:{}.0", s.a),
+            format!("{RULE}:{}g", &s.a[1..]),
+            format!("{RULE}:0x{}", &s.a[2..]),
+            format!("{RULE}:{}\u{e9}", &s.a[2..]),
+            format!(" UNDERRECEIVEDRULE:{RULE}"),
+        ] {
+            for beside in [None, Some(RULE), Some(good.as_str())] {
+                let labels: Vec<&str> = beside.into_iter().chain([label.as_str()]).collect();
+                let text = format!(
+                    "The labels parameter must be underReceivedRule, or underReceivedRule:<txid> \
+                     with a txid of 64 hexadecimal digits, not {label:?}"
+                );
+                let args = paying_out(PAYS, &labels);
+                match s.w.wallet.create_action(args.clone(), Some(ORIGIN)).await {
+                    Err(bsv_rs::Error::WalletRefusal { class, message }) => {
+                        assert_eq!(class, bsv_rs::WalletRefusalClass::InvalidParameter);
+                        assert_eq!(message, format!("Validation error: {text}"));
+                    }
+                    other => panic!("{labels:?}: {other:?}"),
+                }
+                match s.w.store().create_action(&auth, args).await {
+                    Err(Error::ValidationError(message)) => assert_eq!(message, text),
+                    other => panic!("{labels:?}: {:?}", other.map(|_| "made")),
+                }
+            }
+        }
+        assert_eq!(rows(&s.w).await, before, "{least:?}");
+
+        for label in [
+            format!("{RULE}s:{}", s.a),
+            format!("{RULE} :"),
+            format!("{RULE}.x"),
+        ] {
+            let made = paying_out(PAYS, &[&label]);
+            let made = s.w.wallet.create_action(made, Some(ORIGIN)).await;
+            assert!(s.did(made).await.is_ok(), "{label}");
+        }
+    }
 }

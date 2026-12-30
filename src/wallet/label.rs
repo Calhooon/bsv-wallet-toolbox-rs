@@ -74,6 +74,22 @@ pub(crate) fn is_brc177_no_send_label(normalized: &str) -> bool {
     normalized.starts_with(BRC177_NO_SEND_MODULE_PREFIX)
 }
 
+/// The label by which an action names the received rule, as `normalize_label`
+/// leaves it (`underReceivedRule`): its word is for the whole action.
+pub(crate) const RECEIVED_RULE: &str = "underreceivedrule";
+
+/// What stands after `underReceivedRule:` in a normalized label, the form whose
+/// word is for one payment: its txid, once [`is_txid`] has said so. `None` for
+/// any other label, the plain one among them.
+pub(crate) fn received_rule_names(normalized: &str) -> Option<&str> {
+    normalized.strip_prefix(RECEIVED_RULE)?.strip_prefix(':')
+}
+
+/// 64 hexadecimal digits.
+pub(crate) fn is_txid(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
