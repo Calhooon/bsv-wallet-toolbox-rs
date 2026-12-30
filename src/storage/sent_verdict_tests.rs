@@ -415,8 +415,27 @@ fn is_a_refusal(kind: HeardKind) -> bool {
     matches!(kind, Refused | Invalid | FeeOrPolicy | DoubleSpend)
 }
 
-/// A refusal that names another transaction than the one sent says nothing of
-/// that one, in the older fields and in the record alike.
+/// The refusal of one of two transactions the post named is that one's, and
+/// the other's own status is read, as before; it is asked nothing itself.
+#[tokio::test]
+async fn a_refusal_is_of_the_one_it_names() {
+    let b = bundle();
+    let table = LoopbackTable::new();
+    let body = json!({"txid": b.a, "txStatus": "REJECTED", "status": 461});
+    let says = LoopbackAnswer::json(200, &body);
+    table.on("POST", HOST, "/v1/tx", says);
+    let took = json!({"txid": b.t, "txStatus": "SEEN_ON_NETWORK"});
+    let took = LoopbackAnswer::json(200, &took);
+    table.on("GET", HOST, &format!("/v1/tx/{}", b.t), took);
+    let arc = table.building(|| Arc::new(format!("http://{HOST}"), None, None));
+    let named = [b.a.clone(), b.t.clone()];
+    let result = arc.unwrap().post_beef(&b.beef, &named).await.unwrap();
+    assert!(is_definitive_rejection(entry(&result, &b.a)), "{result:?}");
+    assert!(entry(&result, &b.t).is_success(), "{result:?}");
+}
+
+/// A refusal that names a transaction the post did not says nothing of the
+/// one it did, in the older fields and in the record alike.
 #[tokio::test]
 async fn a_refusal_of_another_transaction_is_none_of_this_one() {
     let sent = Sent::new();

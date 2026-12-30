@@ -42,8 +42,7 @@
 
 use crate::services::broadcast_memory::HeldAncestors;
 use crate::services::post_answer::{
-    txids_or_none, ByIdAnswer, Heard, PostAnswer, PostAnswers, PostInstanceKind, Posted, Said,
-    StatusWord, Tally,
+    txids_or_none, ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, Said, StatusWord, Tally,
 };
 use crate::services::providers::arc::{status_codes, taken_by_word};
 use crate::services::providers::http_client::{self, AnswerRead, Client};
@@ -611,22 +610,22 @@ impl Arcade {
             Ok(SubmitOutcome::Fatal {
                 tx_status,
                 double_spend,
-                verdict,
                 named,
             }) => {
-                // Terminal-fatal word (REJECTED / DOUBLE_SPEND_ATTEMPTED)
+                // Terminal-fatal verdict (REJECTED / DOUBLE_SPEND_ATTEMPTED)
                 // for the txid the answer names: `status` carries the
-                // explicit rejection marker where it is a verdict. An answer
-                // naming no txid is a fault for the subject, not its
-                // rejection.
+                // explicit rejection marker. An answer naming no txid, or one
+                // that was neither sent nor asked about, is a fault for the
+                // subject, not its rejection.
                 result.status = "error".to_string();
                 result
                     .notes
                     .push(make_note(&self.name, "postBeefFatalStatus"));
+                let named = named.filter(|named| *named == subject_txid || txids.contains(named));
                 let unnamed = named.is_none();
                 result.txid_results.push(PostTxResultForTxid {
                     txid: named.unwrap_or_else(|| subject_txid.clone()),
-                    status: if unnamed || !verdict {
+                    status: if unnamed {
                         "error".to_string()
                     } else {
                         crate::storage::broadcast::STATUS_REJECTED.to_string()
@@ -635,7 +634,7 @@ impl Arcade {
                     orphan_mempool: false,
                     competing_txs: None,
                     data: Some(tx_status),
-                    service_error: unnamed || !verdict,
+                    service_error: unnamed,
                     taken_by: TakenBy::Broadcaster,
                     holding: if unnamed {
                         Holding::NotKnown
@@ -809,11 +808,18 @@ impl Arcade {
                 return None;
             }
         };
-        let entry = |status: &str, what: &str, double_spend, orphan_mempool, holding| {
-            // `REJECTED` that states no verdict keeps nothing and is, as
-            // any fault, no rejection.
-            let service_error = holding == Holding::NotKnown
-                || (holding == Holding::DoesNotHold && status == "error");
+        let entry = |status: &str, what: &str, double_spend, orphan_mempool, service_error| {
+            // As the submit answer: it keeps a double spend contending and
+            // an orphan waiting.
+            let holding = if service_error {
+                Holding::NotKnown
+            } else if double_spend || orphan_mempool || status == "success" {
+                Holding::Holds
+            } else if status == crate::storage::broadcast::STATUS_REJECTED {
+                Holding::DoesNotHold
+            } else {
+                Holding::NotKnown
+            };
             PostTxResultForTxid {
                 txid: txid.to_string(),
                 status: status.to_string(),
@@ -829,43 +835,25 @@ impl Arcade {
                 notes: vec![make_note(&self.name, what)],
             }
         };
-        // As the submit answer: it keeps a double spend contending and an
-        // orphan waiting.
-        let (holds, not_known) = (Holding::Holds, Holding::NotKnown);
-        let said = info.said();
-        let named = Some(txid.to_string());
-        let entry = match submit_outcome_for_word(info.tx_status.clone(), &said, named) {
+        let entry = match submit_outcome_for_word(info.tx_status.clone(), Some(txid.to_string())) {
             SubmitOutcome::Accepted { .. } => {
-                entry("success", "postBeefMemberStatus", false, false, holds)
+                entry("success", "postBeefMemberStatus", false, false, false)
             }
-            SubmitOutcome::Fatal {
-                double_spend,
-                verdict,
-                ..
-            } => entry(
-                if verdict {
-                    crate::storage::broadcast::STATUS_REJECTED
-                } else {
-                    "error"
-                },
+            SubmitOutcome::Fatal { double_spend, .. } => entry(
+                crate::storage::broadcast::STATUS_REJECTED,
                 "postBeefMemberFatalStatus",
                 double_spend,
                 false,
-                if double_spend {
-                    holds
-                } else {
-                    Holding::DoesNotHold
-                },
+                false,
             ),
             SubmitOutcome::Orphan { .. } => {
-                entry("error", "postBeefMemberOrphan", false, true, holds)
+                entry("error", "postBeefMemberOrphan", false, true, false)
             }
             SubmitOutcome::Rejected { .. } | SubmitOutcome::ServiceError { .. } => {
-                let what = "postBeefMemberInvalidStatus";
-                entry("error", what, false, false, not_known)
+                entry("error", "postBeefMemberInvalidStatus", false, false, true)
             }
         };
-        Some((entry, said))
+        Some((entry, info.said()))
     }
 
     /// Submit one EF batch: a single EF to `POST /tx`, several as a binary
@@ -947,32 +935,23 @@ impl Arcade {
                 let named = Some(data.txid.to_ascii_lowercase()).filter(|t| !t.is_empty());
                 // A refusing word here may stand on a row an earlier post
                 // left: the post was accepted, and is not refused by it.
-                let said = arcade_said(
-                    &data.tx_status,
-                    data.extra_info.as_deref(),
-                    data.status_code,
-                    data.competing_txs.as_deref(),
-                );
-                let of_this = named.as_deref() == Some(entry.txid.as_str());
-                let outcome = submit_outcome_for_word(data.tx_status, &said, named);
-                let posted = if of_this {
-                    Posted::of_word(said)
+                let posted = if named.as_deref() == Some(entry.txid.as_str()) {
+                    Posted::of_word(arcade_said(
+                        &data.tx_status,
+                        data.extra_info.as_deref(),
+                        data.status_code,
+                        data.competing_txs.as_deref(),
+                    ))
                 } else {
                     Posted::default()
                 };
-                (Ok(outcome), posted)
+                (Ok(submit_outcome_for_word(data.tx_status, named)), posted)
             }
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 tracing::warn!(name = %self.name, %status, body = %body, txid = %subject_txid, "Arcade /tx error");
-                // Arcade answers every intake refusal with 400 and keeps
-                // nothing of it, a non-final one (476) included.
-                let posted = if status == reqwest::StatusCode::BAD_REQUEST {
-                    refused_by_400(&body)
-                } else {
-                    Posted::default()
-                };
+                let posted = refused_by_http(status.as_u16(), &body);
                 // The request carried this one transaction: its refusal.
                 let outcome = match classify_http_error("Arcade error", status, body) {
                     SubmitOutcome::Rejected {
@@ -1332,12 +1311,10 @@ enum SubmitOutcome {
         taken_by: TakenBy,
     },
     /// A terminal-fatal transaction status in a 2xx body (REJECTED /
-    /// DOUBLE_SPEND_ATTEMPTED). Definitive where it is a `verdict`: a
-    /// REJECTED by [`Said::states_a_verdict`].
+    /// DOUBLE_SPEND_ATTEMPTED). Definitive.
     Fatal {
         tx_status: String,
         double_spend: bool,
-        verdict: bool,
         named: Option<String>,
     },
     /// A word containing ORPHAN in a 2xx body: the parents are missing from
@@ -1348,7 +1325,7 @@ enum SubmitOutcome {
     },
     /// An HTTP rejection of the submission itself (465 fee too low, 4xx
     /// validation, see `arc::status_codes::is_rejection`). Definitive, where
-    /// it is a `verdict` ([`states_a_refusal`]), for the transaction it is
+    /// it is a `verdict` ([`states_a_verdict`]), for the transaction it is
     /// about: `named` is the one transaction a `POST /tx` carried; a refused
     /// `/txs` batch says of no transaction that it is the refused one
     /// (`None`).
@@ -1363,8 +1340,7 @@ enum SubmitOutcome {
 }
 
 /// Map the word of a 2xx submit answer to an outcome ([`arcade_verdict`]).
-/// `said`: all that the answer says beside it.
-fn submit_outcome_for_word(tx_status: String, said: &Said, named: Option<String>) -> SubmitOutcome {
+fn submit_outcome_for_word(tx_status: String, named: Option<String>) -> SubmitOutcome {
     match arcade_verdict(&tx_status) {
         ArcadeVerdict::Pending
         | ArcadeVerdict::Parked
@@ -1378,13 +1354,11 @@ fn submit_outcome_for_word(tx_status: String, said: &Said, named: Option<String>
         ArcadeVerdict::Rejected => SubmitOutcome::Fatal {
             tx_status,
             double_spend: false,
-            verdict: said.states_a_verdict(PostInstanceKind::Arcade),
             named,
         },
         ArcadeVerdict::Conflict => SubmitOutcome::Fatal {
             tx_status,
             double_spend: true,
-            verdict: true,
             named,
         },
         ArcadeVerdict::Orphan => SubmitOutcome::Orphan { tx_status, named },
@@ -1397,26 +1371,51 @@ fn submit_outcome_for_word(tx_status: String, said: &Said, named: Option<String>
     }
 }
 
-/// Does the body of an HTTP 400 state Arcade's own refusal of the
-/// transaction? Arcade puts ARC's code for it in the body's `status`
+/// The ARC code in an Arcade 400 body's `status` field, when there is one
 /// (`respondSubmitError`, arcade@1ae1208 `services/api_server/
-/// handlers.go:1036-1050`); a 400 without one can be anybody's on the road,
-/// and one that tells of a fault of the service's own is no verdict.
-fn states_a_refusal(body: &str) -> bool {
-    matches!(status_codes::body_code(body), Some(460..=475))
-        && !status_codes::tells_of_a_fault(body)
+/// handlers.go:1036-1050`).
+fn body_arc_code(body: &str) -> Option<u16> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("status")?
+        .as_u64()
+        .and_then(|c| u16::try_from(c).ok())
 }
 
-/// What an HTTP 400 says of the one transaction the request carried: a
-/// refusal, but where the body tells of a fault of the service's own
-/// ([`status_codes::tells_of_a_fault`]), which is no answer about it.
-fn refused_by_400(body: &str) -> Posted {
-    let answer = if status_codes::tells_of_a_fault(body) {
-        PostAnswer::NotKnown
-    } else {
-        PostAnswer::Refused
+/// Does a refusal of one transaction with the HTTP status `code` state a
+/// verdict on it? The word `REJECTED` in its body does. With no such word
+/// Arcade's own does, a 400 with ARC's code of a refusal (460 to 475) in the
+/// body, but where a field tells of a timeout. A 400 without one can be
+/// anybody's on the road, and so is every other status: Arcade refuses with
+/// 400.
+fn states_a_verdict(code: u16, body: &str) -> bool {
+    let word = Said::of_refusal(code, body).word;
+    word == Some(StatusWord::Rejected)
+        || (code == 400
+            && matches!(body_arc_code(body), Some(460..=475))
+            && !status_codes::tells_of_a_timeout(body))
+}
+
+/// What an HTTP refusal says of the one transaction the request carried.
+/// Arcade answers every intake refusal with 400 and keeps nothing of it, a
+/// non-final one (476) included; but one that states no verdict and tells of
+/// a fault of the service's own, a timeout or a 5xx, is no answer about it.
+fn refused_by_http(code: u16, body: &str) -> Posted {
+    let faulted = || {
+        status_codes::tells_of_a_timeout(body)
+            || body_arc_code(body).is_some_and(|code| code / 100 == 5)
     };
-    Posted::new(answer, Some(Said::of_refusal(400, body)))
+    let refused = match code {
+        400 => states_a_verdict(code, body) || !faulted(),
+        _ => status_codes::is_rejection(code) && states_a_verdict(code, body),
+    };
+    if refused {
+        Posted::new(PostAnswer::Refused, Some(Said::of_refusal(code, body)))
+    } else if code == 400 {
+        Posted::new(PostAnswer::NotKnown, Some(Said::of_refusal(code, body)))
+    } else {
+        Posted::default()
+    }
 }
 
 /// Map a non-2xx submit response to a definitive rejection or a transient
@@ -1424,10 +1423,10 @@ fn refused_by_400(body: &str) -> Posted {
 /// every intake refusal with HTTP 400 and puts the ARC code in the body:
 /// 476 (non-final) persists nothing and is retryable, so it is transient
 /// here. Every other rejection code is a request Arcade did not take, and a
-/// verdict on the bytes only by [`states_a_refusal`].
+/// verdict on the bytes only by [`states_a_verdict`].
 fn classify_http_error(prefix: &str, status: reqwest::StatusCode, body: String) -> SubmitOutcome {
     let code = status.as_u16();
-    if code == 400 && status_codes::body_code(&body) == Some(ARCADE_CODE_NON_FINAL) {
+    if code == 400 && body_arc_code(&body) == Some(ARCADE_CODE_NON_FINAL) {
         return SubmitOutcome::ServiceError {
             detail: format!(
                 "{}: HTTP {} non-final (476, nothing persisted; resubmit after the lock time) - {}",
@@ -1438,7 +1437,7 @@ fn classify_http_error(prefix: &str, status: reqwest::StatusCode, body: String) 
     if status_codes::is_rejection(code) {
         SubmitOutcome::Rejected {
             code,
-            verdict: code == 400 && states_a_refusal(&body),
+            verdict: states_a_verdict(code, &body),
             detail: format!("{} rejected: HTTP {} - {}", prefix, status, body),
             named: None,
         }

@@ -1290,10 +1290,7 @@ mod arcade_stale_probe {
             .mock("GET", format!("/tx/{}", c.a).as_str())
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(format!(
-                r#"{{"txid":"{}","txStatus":"REJECTED","status":467}}"#,
-                c.a
-            ))
+            .with_body(tx_info(&c.a, "REJECTED"))
             // The probe, then the member read after the accepted batch.
             .expect(2)
             .create_async()

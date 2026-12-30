@@ -14,6 +14,7 @@ use super::*;
 use crate::services::already_known_tests::one;
 use crate::services::post_answer::RIVALS_MAX;
 use crate::services::provider_entry_tests::{bundle, spending};
+use crate::services::providers::arc::status_codes::tells_of_a_timeout;
 use crate::services::providers::arcade::Arcade;
 use crate::services::{
     arcade_test_options, mock_server, Arc, BananaBlocks, Bitails, Chain, Holding, MockServer,
@@ -138,11 +139,14 @@ fn answers() -> Vec<Case> {
             let kind = if arc { Taken } else { Unclear };
             cases.push((name, 200, document(word, 200), kind, None));
         }
-        let no_ground = if arc { (Refused, why) } else { (Unclear, None) };
-        for word in ["REJECTED", "INVALID", "MALFORMED"] {
-            cases.push((name, 200, document(word, None), no_ground.0, no_ground.1));
+        for word in ["INVALID", "MALFORMED"] {
+            let (kind, text) = if arc { (Refused, why) } else { (Unclear, None) };
+            cases.push((name, 200, document(word, None), kind, text));
         }
-        cases.push((name, 200, document("REJECTED", 200), no_ground.0, no_ground.1));
+        // The word is the refusal, with a code of a ground or with none.
+        for code in [None, Some(0), Some(200), Some(476), Some(500)] {
+            cases.push((name, 200, document("REJECTED", code), Refused, why));
+        }
         for (code, kind, text) in [
             (460, Refused, why),
             (461, Invalid, why),
@@ -160,13 +164,10 @@ fn answers() -> Vec<Case> {
             (470, Refused, why),
             (474, Refused, why),
             (475, Refused, why),
-            (476, Unclear, None),
-            (500, Unclear, None),
         ] {
             cases.push((name, 200, document("REJECTED", code), kind, text));
         }
     }
-    cases.push(("ArcadeV2", 200, document("REJECTED", 0), Unclear, None));
 
     // A refused post. ARC gives the code as the HTTP status, Arcade under 400.
     for (code, kind, text) in [
@@ -199,11 +200,13 @@ fn answers() -> Vec<Case> {
     }
     // The codes the provider does not read as ARC's refusal of the post.
     for code in [
-        400, 401, 403, 404, 408, 409, 413, 422, 429, 470, 471, 472, 473, 474, 500, 503,
+        400, 401, 403, 404, 408, 409, 413, 429, 470, 474, 500, 503,
     ] {
         cases.push(("ARC", code.into(), refusal(code, "why"), Unclear, None));
     }
+    cases.push(("ARC", 422, refusal(422, "why"), Refused, why));
     for code in [471, 472, 473] {
+        cases.push(("ARC", code.into(), refusal(code, "why"), FeeOrPolicy, why));
         cases.push(("ArcadeV2", 400, refusal(code, "why"), FeeOrPolicy, why));
     }
     for code in [470, 474, 476] {
@@ -265,17 +268,21 @@ async fn every_answer_of_every_service_has_its_kind() {
 }
 
 /// THE KINDS BESIDE THOSE OF `539997b3`, whose word about each answer is in
-/// `tests/vectors/sent_kinds.json`. Four things moved and nothing else: the
+/// `tests/vectors/sent_kinds.json`. Five things moved and nothing else: the
 /// payment is no rival of its own; a rival is named once (in small letters);
 /// a refusal that states no reason shows no text, so an Arcade one with no
-/// code either is unclear; and so is, under any code, one that tells of a
-/// timeout or whose own status is a 5xx, which are the rows after the 222nd.
+/// code either is unclear; so is a refused post, under any code, that tells of
+/// a timeout or, Arcade's, gives a 5xx (the rows after the 222nd); and
+/// every answer that ends a payment is a refusal: a refusing word whatever
+/// stands beside it, and ARC's 422 and 471 to 473.
 #[tokio::test]
 async fn no_other_answer_changed_its_kind() {
     let before = include_str!("../../tests/vectors/sent_kinds.json");
     let before: Vec<Value> = serde_json::from_str(before).unwrap();
     let txid = one().1;
     let [mut own, mut twice, mut unclear, mut no_text, mut fault] = [0; 5];
+    // Of the first 222 rows, and of those after.
+    let [mut bare, mut by_code] = [[0; 2]; 2];
     for (row, case) in before.iter().enumerate() {
         let (name, body) = (case["service"].as_str().unwrap(), &case["body"]);
         let http = usize::try_from(case["http"].as_u64().unwrap()).unwrap();
@@ -317,24 +324,38 @@ async fn no_other_answer_changed_its_kind() {
         }
         // The service's own fault, whatever code it stands under.
         let document: Value = serde_json::from_str(body).unwrap_or_default();
-        let own_5xx = matches!(document["status"].as_u64(), Some(500..=599));
+        let own_5xx = name != "ARC" && matches!(document["status"].as_u64(), Some(500..=599));
         let late = tells_of_a_timeout(body) || own_5xx;
-        let refused = meant["word"].is_null() || meant["word"] == "rejected";
-        if row >= 222 && late && refused && meant["kind"] != "unclear" {
-            let word = meant["word"].clone();
-            // The code of a word is kept, that of a refused post is not
-            // where nothing is known of the answer.
-            meant["kind"] = json!("unclear");
-            meant.as_object_mut().unwrap().remove("text");
-            assert_eq!(now["kind"], "unclear", "{name} {http} {body}");
-            assert_eq!((&now["word"], &now["text"]), (&word, &Value::Null));
+        if row >= 222 && late && meant["word"].is_null() && meant["kind"] != "unclear" {
+            // Nothing is known of the answer.
+            meant = json!({"kind": "unclear"});
+            now.as_object_mut().unwrap().remove("code");
             fault += 1;
-            continue;
+        }
+        let word = meant["word"].as_str().unwrap_or_default();
+        let refuses =
+            word == "rejected" || (name == "ARC" && ["invalid", "malformed"].contains(&word));
+        let code = matches!(http, 422 | 471..=473) && name == "ARC";
+        if meant["kind"] == "unclear" && (refuses || code) {
+            let policy = code && http != 422;
+            meant["kind"] = json!(if policy { "feeOrPolicy" } else { "refused" });
+            let text = ["extraInfo", "detail"].map(|key| &document[key]);
+            let text = text.into_iter().find(|text| text.is_string());
+            if let Some(text) = text {
+                meant["text"] = text.clone();
+            }
+            if code {
+                meant["code"] = json!(http);
+            }
+            let after = usize::from(row >= 222);
+            bare[after] += usize::from(refuses);
+            by_code[after] += usize::from(!refuses);
         }
         assert_eq!(now, meant, "{name} {http} {body}");
     }
     assert_eq!((before.len(), own, twice), (277, 12, 4));
-    assert_eq!((unclear, no_text, fault), (7, 10, 41));
+    assert_eq!((unclear, no_text, fault), (7, 10, 33));
+    assert_eq!((bare, by_code), ([7, 1], [4, 0]));
 }
 
 /// The members of a batch: the word is the one the question after the post
@@ -347,7 +368,7 @@ async fn a_batch_members_kind_is_the_question_afters() {
     for (word, code, kind) in [
         ("SEEN_ON_NETWORK", 0, SeenByANode),
         ("REJECTED", 465, FeeOrPolicy),
-        ("REJECTED", 476, Unclear),
+        ("REJECTED", 476, Refused),
         ("", 404, NoAnswer),
         ("", 503, NoAnswer),
     ] {
@@ -363,7 +384,8 @@ async fn a_batch_members_kind_is_the_question_afters() {
         let result = posted("ArcadeV2", &server.url(), &b.beef, named).await;
         let word = HeardWord::of_post(&result, &b.t, at());
         assert_eq!(word.kind, kind, "{body}");
-        assert_eq!(word.text.is_some(), kind == FeeOrPolicy, "{body}");
+        let refused = matches!(kind, FeeOrPolicy | Refused);
+        assert_eq!(word.text.is_some(), refused, "{body}");
         // The other member was asked nothing: accepted, and no word of it.
         let other = HeardWord::of_post(&result, &b.a, at());
         assert_eq!((other.kind, other.text), (NoAnswer, None), "{body}");
@@ -460,13 +482,14 @@ async fn a_question_by_the_id_has_its_kind() {
             document("REJECTED", 465),
             FeeOrPolicy,
         ),
-        ("ArcadeV2", "GET", 200, document("REJECTED", None), Unclear),
+        ("ArcadeV2", "GET", 200, document("REJECTED", None), Refused),
     ] {
         let server = answering(method, http, &body).await;
         let answer = ask(name, server.url()).await;
         let word = HeardWord::of_question(name, &txid, &answer, at());
         assert_eq!(word.kind, kind, "{name} {http} {body}");
-        assert_eq!(word.text.is_some(), kind == FeeOrPolicy, "{name} {body}");
+        let refused = matches!(kind, FeeOrPolicy | Refused);
+        assert_eq!(word.text.is_some(), refused, "{name} {body}");
     }
 }
 
@@ -663,7 +686,8 @@ async fn an_item_of_arcs_batch_has_its_kind() {
 
     let word = json!({"txid": subject, "txStatus": "REJECTED", "status": 465, "extraInfo": "why"});
     let error = json!({"txid": subject, "status": 461, "title": "no", "detail": "why"});
-    // A timeout in any of its reasons, under any code.
+    // An error that tells of a timeout in any of its reasons, under any
+    // code; where a word refuses, the word decides.
     let late = json!({"txid": subject, "status": 461, "title": "timed out", "detail": "why"});
     let late_word = json!({"txid": subject, "txStatus": "REJECTED", "status": 465,
         "extraInfo": "why", "detail": "timed out"});
@@ -672,7 +696,7 @@ async fn an_item_of_arcs_batch_has_its_kind() {
         (word, FeeOrPolicy),
         (error, Invalid),
         (late, Unclear),
-        (late_word, Unclear),
+        (late_word, FeeOrPolicy),
     ] {
         let taken = json!({"txid": sent_too, "txStatus": "SEEN_ON_NETWORK", "status": 200});
         let mut server = mock_server().await;
@@ -849,6 +873,11 @@ async fn an_arcade_400_ends_a_payment_only_where_it_states_a_verdict() {
         (refusal(475, "why"), PostAnswer::Refused, true),
         (refusal(469, late), PostAnswer::NotKnown, false),
         (refusal(465, late), PostAnswer::NotKnown, false),
+        (
+            refusal(463, "lock time out of range"),
+            PostAnswer::Refused,
+            true,
+        ),
         (
             json!({"error": late}).to_string(),
             PostAnswer::NotKnown,

@@ -1,14 +1,34 @@
 ### Changed
 
-- A broadcaster's refusal that states no verdict is no longer a definitive
-  rejection. An Arcade 400 that tells of a timeout, or whose body gives no ARC
-  code of a verdict (460 to 475), and Arcade's `REJECTED` with no such code, are
-  now `status: "error"` with `service_error: true`: the refusal is read as the
-  broadcaster's own trouble. So is any refusal, Arcade's or ARC's, whose text
-  tells of a timeout, whatever its code: until now only 469 was looked at, and
-  only one field of the body. A refusal that states its rule (an unparsable
-  transaction, a fee too low, a script that fails) is as definitive as before,
-  and `holding` is `DoesNotHold` wherever it was.
-- Hosts: a host that ends a payment after a number of definitive rejections
-  (`is_definitive_rejection`) counts one fewer for each such answer. It should
-  post the payment again, as it does after a 5xx.
+- A broadcaster's refusal that may be somebody's fault is no longer a definitive
+  rejection of the transaction. The answers below move, and no other does: each
+  was definitive (`status` the HTTP code, or `rejected`) and is now
+  `status: "error"` with `service_error: true`. In the first four rows the body
+  gives no refusing word. `holding` is as it was, but in the last two rows, where
+  nothing is known of the transaction that was sent: `NotKnown`.
+
+  | Answer | HTTP status | Body | Why it is a fault |
+  |---|---|---|---|
+  | Arcade, `POST /tx` | 400 (but with 476), 422, 460 to 469, 471 to 473 | tells of a timeout, in any field, under any code | the service's own check did not end |
+  | ARC, `POST /v1/tx`, an item of `/v1/txs`, or that batch refused whole naming the transaction | 422, 460 to 468, 471 to 473 (469 was a fault) | the same | the same |
+  | Arcade, `POST /tx` | 400 | no ARC code from 460 to 475 (476 was a fault) | a gateway's page reads the same |
+  | Arcade, `POST /tx` | 422, 460 to 469, 471 to 473 | any | Arcade refuses with 400: it is the road's |
+  | ARC, `POST /v1/txs` refused whole | 422, 460 to 469, 471 to 473 | any that does not name the transaction by its `txid` | several were sent, and it does not say which it is for |
+  | ARC, `POST /v1/tx` | 2xx | `REJECTED`, `INVALID` or `MALFORMED`, naming a transaction the post did not name | it says nothing of those it named; the status of each is read, as before |
+  | Arcade, `POST /tx` | 2xx | `REJECTED` or `DOUBLE_SPEND_ATTEMPTED`, naming a transaction the post did not name | it says nothing of those it named |
+
+  A lock time that is out of range is no timeout. A refusal that states its rule
+  is as definitive as before: a refusing word (Arcade's `REJECTED`; ARC's, and
+  its `INVALID` and `MALFORMED`) whatever code or text stands beside it, Arcade's
+  400 with a code from 460 to 475, and ARC's 422, 460 to 469 and 471 to 473 as the
+  status of the answer or of a batch's item.
+- Hosts: what each of these answers now meets.
+  - `is_definitive_rejection` is false for it: a host that ends a payment after a
+    number of rejections counts one fewer, and should post the payment again, as
+    after a 5xx.
+  - It is no broadcaster's answer: a received payment that hears nothing else
+    comes no nearer the end of its hold, and stays held until a broadcaster takes
+    it or refuses it with a verdict.
+  - The provider that gave it is tried last at the next post.
+  - `internalizeAction` does not ask the status sources after it, as after any
+    fault; the send-waiting pass posts the payment again.

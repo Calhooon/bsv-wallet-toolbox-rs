@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use crate::services::post_answer::{
     rivals, ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord,
 };
-use crate::services::providers::arc::status_codes::tells_of_a_timeout;
 use crate::services::providers::node_word;
 use crate::services::traits::{PostBeefResult, TakenBy};
 use crate::wallet::internalize_answer::{clean_words, MAX_INSTANCE_NAME_BYTES};
@@ -318,24 +317,27 @@ fn kind_of(family: PostInstanceKind, said: &Said, refused: bool) -> HeardKind {
         Some(W::DoubleSpend) => HeardKind::DoubleSpend,
         // The post was refused, so its code or its node's text is a ground.
         _ if refused && family == PostInstanceKind::Explorer => ground_of_a_node(said),
-        _ if refused => ground_of_a_code(said),
-        Some(W::Rejected | W::Invalid | W::Malformed) if said.states_a_verdict(family) => {
-            ground_of_a_code(said)
-        }
-        Some(W::Rejected | W::Invalid | W::Malformed) => HeardKind::Unclear,
+        _ if refused => ground_of_a_code(family, said),
+        // Words of ARC's that Arcade does not define.
+        Some(W::Invalid | W::Malformed) if family == PostInstanceKind::Arcade => HeardKind::Unclear,
+        // The word is the refusal; a code beside it is its ground.
+        Some(W::Rejected | W::Invalid | W::Malformed) => ground_of_a_code(family, said),
         Some(W::Unknown | W::MinedInStaleBlock | W::Undefined(_)) | None => HeardKind::Unclear,
     }
 }
 
 /// The ground of a refusal, by ARC's code.
-fn ground_of_a_code(said: &Said) -> HeardKind {
+fn ground_of_a_code(family: PostInstanceKind, said: &Said) -> HeardKind {
     let text = said.text.as_deref().unwrap_or_default();
     match said.code {
-        // The service's own fault, whatever code it stands under.
-        _ if tells_of_a_timeout(text) => HeardKind::Unclear,
         // An HTTP 400 whose body names neither a code, a word nor a reason is
-        // in no form of the service's: a gateway's page reads the same.
-        Some(400) if said.word.is_none() && text.is_empty() => HeardKind::Unclear,
+        // in no form of the service's: a gateway's page reads the same. ARC's
+        // own refusal is told by its HTTP status, whatever its body says.
+        Some(400)
+            if family != PostInstanceKind::ClassicArc && said.word.is_none() && text.is_empty() =>
+        {
+            HeardKind::Unclear
+        }
         Some(461..=464) => HeardKind::Invalid,
         Some(465 | 471..=473) => HeardKind::FeeOrPolicy,
         Some(466) => HeardKind::DoubleSpend,

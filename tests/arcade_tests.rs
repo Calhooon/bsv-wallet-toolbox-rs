@@ -349,7 +349,7 @@ mod arcade_submit {
     }
 
     #[tokio::test]
-    async fn fatal_rejected_status_with_its_code_is_a_definitive_rejection() {
+    async fn fatal_rejected_status_is_a_definitive_rejection() {
         let (beef, _parent_txid, child_txid) = build_proven_parent_beef();
 
         let mut server = mockito::Server::new_async().await;
@@ -358,7 +358,7 @@ mod arcade_submit {
             .with_status(202)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"txid":"{}","status":467,"txStatus":"REJECTED"}}"#,
+                r#"{{"txid":"{}","status":202,"txStatus":"REJECTED"}}"#,
                 child_txid
             ))
             .create_async()

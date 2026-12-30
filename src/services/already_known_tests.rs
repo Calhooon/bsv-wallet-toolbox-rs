@@ -232,15 +232,13 @@ async fn arc_current_word_of_a_held_transaction_is_a_take() {
 }
 
 /// Arcade answers a repeat of `POST /tx` with 2xx and the transaction's
-/// current word: a held one is a take; a refused one keeps its refusal, which
-/// is a verdict by its code alone.
+/// current word: a held one is a take; a refused one keeps its refusal.
 #[tokio::test]
 async fn arcade_current_word_of_a_held_transaction_is_a_take() {
-    for (word, code, take) in [
-        ("SEEN_ON_NETWORK", 202, true),
-        ("MINED", 202, true),
-        ("REJECTED", 467, false),
-        ("REJECTED", 202, false),
+    for (word, take) in [
+        ("SEEN_ON_NETWORK", true),
+        ("MINED", true),
+        ("REJECTED", false),
     ] {
         let (beef, txid, _) = one();
         let mut server = super::mock_server().await;
@@ -249,7 +247,7 @@ async fn arcade_current_word_of_a_held_transaction_is_a_take() {
             .with_status(202)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"txid":"{txid}","status":{code},"txStatus":"{word}"}}"#
+                r#"{{"txid":"{txid}","status":202,"txStatus":"{word}"}}"#
             ))
             .create_async()
             .await;
@@ -261,8 +259,7 @@ async fn arcade_current_word_of_a_held_transaction_is_a_take() {
         let entry = result.txid_results.iter().find(|r| r.txid == txid).unwrap();
         assert_eq!(entry.is_success(), take, "{word}: {entry:?}");
         if !take {
-            let definitive = crate::storage::is_definitive_rejection(entry);
-            assert_eq!(definitive, code == 467, "{entry:?}");
+            assert!(crate::storage::is_definitive_rejection(entry), "{entry:?}");
         }
     }
 }

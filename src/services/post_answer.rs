@@ -9,7 +9,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::providers::arc::status_codes::tells_of_a_timeout;
 use super::traits::Holding;
 use crate::txid_text::txid_of;
 
@@ -254,21 +253,6 @@ impl Said {
             Some(code.unwrap_or(http_code)),
             Some(&competing),
         )
-    }
-
-    /// Does its refusing word state a verdict on the transaction? It does
-    /// with ARC's code for one (460 to 475), and ARC's own word does with no
-    /// code; Arcade's with none, with 0 (its retries over) or with 476 (not
-    /// final yet) can stand where no node answered. A text that tells of a
-    /// timeout is none under any code.
-    pub(crate) fn states_a_verdict(&self, of: PostInstanceKind) -> bool {
-        let refuses = self.word.as_ref().is_some_and(StatusWord::is_refusal);
-        let stated = match self.code {
-            Some(460..=475) => true,
-            None | Some(..=399) => of == PostInstanceKind::ClassicArc,
-            _ => false,
-        };
-        refuses && stated && !self.text.as_deref().is_some_and(tells_of_a_timeout)
     }
 
     /// What a store does with a status that a broadcaster pushed. A refusal

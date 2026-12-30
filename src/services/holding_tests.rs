@@ -264,10 +264,9 @@ async fn a_members_own_status_says_the_same() {
             let of_a: Vec<_> = post.txid_results.iter().filter(|r| r.txid == b.a).collect();
             assert_eq!(of_a.len(), 1, "{word}: {post:?}");
             assert_eq!(of_a[0].holding, holding, "{word}: {post:?}");
-            // ARC's own word is a verdict with no code; Arcade's is none.
-            let definitive = crate::storage::is_definitive_rejection(of_a[0]);
-            let states = post.name == "arc" && holding == DoesNotHold;
-            assert_eq!(definitive && !of_a[0].double_spend, states, "{word}");
+            // A refusal that is no double-spend word.
+            let refused = crate::storage::is_definitive_rejection(of_a[0]) && !of_a[0].double_spend;
+            assert_eq!(holding == DoesNotHold, refused, "{word}");
         }
     }
 }

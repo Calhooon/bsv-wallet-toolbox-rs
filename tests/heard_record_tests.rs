@@ -463,11 +463,11 @@ async fn every_pushed_word_is_kept_as_its_kind() {
             "REJECTED",
             Some(465),
             Some("validation timed out"),
-            "unclear",
+            "feeOrPolicy",
         ),
-        ("REJECTED", Some(476), Some("why"), "unclear"),
-        ("REJECTED", Some(0), Some("why"), "unclear"),
-        ("REJECTED", None, Some("why"), "unclear"),
+        ("REJECTED", Some(476), Some("why"), "refused"),
+        ("REJECTED", Some(0), Some("why"), "refused"),
+        ("REJECTED", None, Some("why"), "refused"),
         ("SEEN_IN_ORPHAN_MEMPOOL", None, None, "missingInputs"),
         ("UNKNOWN", None, None, "unclear"),
         ("QUEUED", None, None, "unclear"),
@@ -485,7 +485,7 @@ async fn every_pushed_word_is_kept_as_its_kind() {
             && named(&after) == ["Arcade"]
             && arcade["postedAt"] == before["Arcade"]["postedAt"]
             && (arcade["firstRefusal"] == arcade["last"]) == refuses
-            && (arcade["last"]["text"] == "why") == refuses
+            && arcade["last"]["text"].as_str() == text.filter(|_| refuses)
             && arcade["lastTake"]
                 == *[&before["Arcade"]["lastTake"], &arcade["last"]][usize::from(takes)]
             && stamp(&p).await == at;
