@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::services::post_answer::{ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord};
-use crate::services::providers::arc::status_codes::is_transient_beef_validation_timeout;
+use crate::services::providers::arc::status_codes::tells_of_a_timeout;
 use crate::services::providers::node_word;
 use crate::services::traits::{PostBeefResult, TakenBy};
 use crate::txid_text::txid_of;
@@ -340,14 +340,10 @@ fn kind_of(family: PostInstanceKind, said: &Said, refused: bool) -> HeardKind {
         // The post was refused, so its code or its node's text is a ground.
         _ if refused && family == PostInstanceKind::Explorer => ground_of_a_node(said),
         _ if refused => ground_of_a_code(said),
-        Some(W::Rejected | W::Invalid | W::Malformed) => match said.code {
-            Some(460..=475) => ground_of_a_code(said),
-            // ARC refuses with the word alone. Arcade's word with no code of
-            // a verdict (0, its retries over; 476, not final yet) can stand
-            // where no node answered.
-            None | Some(..=399) if family == PostInstanceKind::ClassicArc => HeardKind::Refused,
-            _ => HeardKind::Unclear,
-        },
+        Some(W::Rejected | W::Invalid | W::Malformed) if said.states_a_verdict(family) => {
+            ground_of_a_code(said)
+        }
+        Some(W::Rejected | W::Invalid | W::Malformed) => HeardKind::Unclear,
         Some(W::Unknown | W::MinedInStaleBlock | W::Undefined(_)) | None => HeardKind::Unclear,
     }
 }
@@ -356,13 +352,14 @@ fn kind_of(family: PostInstanceKind, said: &Said, refused: bool) -> HeardKind {
 fn ground_of_a_code(said: &Said) -> HeardKind {
     let text = said.text.as_deref().unwrap_or_default();
     match said.code {
+        // The service's own fault, whatever code it stands under.
+        _ if tells_of_a_timeout(text) => HeardKind::Unclear,
         // An HTTP 400 whose body names neither a code, a word nor a reason is
         // in no form of the service's: a gateway's page reads the same.
         Some(400) if said.word.is_none() && text.is_empty() => HeardKind::Unclear,
         Some(461..=464) => HeardKind::Invalid,
         Some(465 | 471..=473) => HeardKind::FeeOrPolicy,
         Some(466) => HeardKind::DoubleSpend,
-        Some(469) if is_transient_beef_validation_timeout(469, text) => HeardKind::Unclear,
         // 460 speaks of the form it was sent in, 468 and 469 of the bundle.
         _ => HeardKind::Refused,
     }
