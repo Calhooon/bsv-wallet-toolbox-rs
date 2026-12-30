@@ -669,3 +669,74 @@ async fn two_coinbases_spend_no_coin_in_common() {
         assert_eq!(counted, which(&[0, 1]), "deep {deep}");
     }
 }
+
+/// A call that names the coin of the offered one of two: the other is held
+/// back, so the wallet adds coins of others alone, and where those do not
+/// cover the call is short, not refused for the pair.
+#[tokio::test]
+async fn beside_a_named_coin_its_rival_is_never_added() {
+    for order in orders(2) {
+        let mut scene = Scene::new().await;
+        for at in 0..2 {
+            scene.made(&[1], &[]);
+            let basket = (at == order[0]).then_some("kept");
+            scene.arrives_as(at, basket).await;
+        }
+        for (minute, at) in order.iter().enumerate() {
+            scene.node_word(*at, minute).await;
+        }
+        let short = scene.naming(&order[..1], 8_000).await;
+        println!("alone: {short:?}");
+        let said = short.unwrap_err();
+        assert!(said.to_lowercase().contains("insufficient"), "{said}");
+        let apart = scene.received(&[2], &[]).await;
+        scene.node_word(apart, 9).await;
+        let over = scene.naming(&order[..1], 8_000).await;
+        println!("beside one that shares nothing: {over:?}");
+        assert_eq!(over, Ok(which(&[order[0], apart])));
+    }
+}
+
+/// `inputs` that name the coins of two payments, each built on one of two
+/// unproven payments of one coin: what is built on the later one is held back,
+/// and the call is refused by that coin's name, in either order. The coin of
+/// the other is spent by a call that names it alone.
+#[tokio::test]
+async fn of_two_named_children_of_two_spenders_the_later_ones_is_refused_by_name() {
+    let mut scene = Scene::new().await;
+    for minute in 0..2 {
+        let parent = scene.received(&[1], &[]).await;
+        scene.node_word(parent, minute).await;
+    }
+    for (parent, child) in [(0, 2), (1, 3)] {
+        assert_eq!(scene.made(&[5 + child], &[parent]), child as usize);
+        scene.arrives_as(child as usize, Some("kept")).await;
+        scene.node_word(child as usize, 5).await;
+    }
+    let why = "is not spendable: its transaction, or one it is built on, spends an input";
+    for named in [[2, 3], [3, 2]] {
+        let said = scene.naming(&named, 1_000).await.unwrap_err();
+        println!("{named:?}: {said}");
+        let coin = format!("output {}.0 {why}", scene.txid(3));
+        assert!(said.contains(&coin), "{said}");
+    }
+    assert_eq!(scene.naming(&[2], 1_000).await, Ok(which(&[2])));
+}
+
+/// A call that names one coin while two others the wallet holds spend one: it
+/// is answered over the named one and the offered one of the two.
+#[tokio::test]
+async fn a_named_coin_beside_two_that_share_another_is_spent_with_the_offered_one() {
+    let mut scene = Scene::new().await;
+    for minute in [1, 0] {
+        let at = scene.received(&[1], &[]).await;
+        scene.node_word(at, minute).await;
+    }
+    let named = scene.made(&[2], &[]);
+    scene.arrives_as(named, Some("kept")).await;
+    scene.node_word(named, 2).await;
+    assert_eq!(scene.naming(&[named], 1_000).await, Ok(which(&[named])));
+    assert_eq!(scene.naming(&[named], 8_000).await, Ok(which(&[1, named])));
+    let said = scene.naming(&[named], 12_000).await.unwrap_err();
+    assert!(said.to_lowercase().contains("insufficient"), "{said}");
+}
