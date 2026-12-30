@@ -17,8 +17,8 @@
 //!
 //! An action names a coin of the wallet's, a stranger's, or an output of a
 //! payment that was never the wallet's, which the store has no row of.
-//! And no action the wallet picked every coin of is built over two spenders of
-//! one coin.
+//! And no action is built over two spenders of one coin, whether the wallet
+//! picked its coins or it names one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -474,9 +474,7 @@ impl Life {
             Ok(made) => {
                 let over = made.inputs.iter().map(|i| i.source_txid[..6].to_string());
                 let over: Vec<String> = over.collect();
-                if names.is_none() {
-                    self.built_over_one_spender(&made.reference).await;
-                }
+                self.built_over_one_spender(&made.reference).await;
                 self.unsigned.push(made);
                 format!("{what}: over {over:?}")
             }

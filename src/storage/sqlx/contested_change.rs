@@ -145,6 +145,53 @@ impl WithheldOnce {
         Ok(self.coins.as_deref().unwrap_or_default())
     }
 
+    /// WHY NO ACTION IS BUILT OVER A COIN OF `txid` that it names, asked of
+    /// what the store holds of `txid`, whether or not it holds the coin: the
+    /// payment ended, or waits, which it does too where what it is built on
+    /// does. One the store holds nothing of is asked about by what it is built
+    /// on itself, as `brought`, the caller's bundle, has it, no further than
+    /// one that is proven there.
+    pub async fn bars(
+        &mut self,
+        conn: &mut SqliteConnection,
+        user_id: i64,
+        txid: &str,
+        brought: Option<&bsv_rs::transaction::Beef>,
+    ) -> Result<Option<Barred>> {
+        use crate::txid_text::BeefText;
+        self.read(conn, user_id).await?;
+        let withheld = self.judged.as_ref().map(|judged| &judged.withheld);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut next = vec![txid.to_ascii_lowercase()];
+        while let Some(txid) = next.pop() {
+            if seen.contains(&txid) {
+                continue;
+            }
+            let rows: Vec<(i64, bool)> = sqlx::query_as(
+                "SELECT transaction_id, status = 'failed' FROM transactions \
+                 WHERE txid IN (+?1, upper(+?1)) AND +user_id = ?2",
+            )
+            .bind(&txid)
+            .bind(user_id)
+            .fetch_all(&mut *conn)
+            .await?;
+            if rows.is_empty() {
+                let held = brought.and_then(|beef| beef.find_txid_text(&txid));
+                let unproven = held.filter(|held| held.bump_index().is_none());
+                let inputs = unproven.and_then(|held| held.tx()).map(inputs_of);
+                next.extend(inputs.into_iter().flatten().map(|(maker, _)| maker));
+            } else if rows.iter().all(|(_, ended)| *ended) {
+                return Ok(Some(Barred::Ended(txid)));
+            } else if let Some(withheld) = withheld {
+                if rows.iter().any(|(id, _)| withheld.contains_key(id)) {
+                    return Ok(Some(Barred::Waits));
+                }
+            }
+            seen.insert(txid);
+        }
+        Ok(None)
+    }
+
     /// The action `id` was made over coins this pass offered, and is not
     /// signed or not yet stored; `outside` are the coins it names that have no
     /// row. Each transaction it is built on that shares a coin with another
@@ -162,6 +209,14 @@ impl WithheldOnce {
         let makers = spends::makers_of(conn, user_id, id, outside).await?;
         judged.keep_places_on(conn, &makers).await
     }
+}
+
+/// Why a coin an action names is not spent ([`WithheldOnce::bars`]).
+pub(crate) enum Barred {
+    /// This payment, its maker or one that is built on, ended.
+    Ended(String),
+    /// Its maker is withheld.
+    Waits,
 }
 
 /// WHAT THE ANSWER WAS READ FROM: the rows and the coins that, unchanged,
