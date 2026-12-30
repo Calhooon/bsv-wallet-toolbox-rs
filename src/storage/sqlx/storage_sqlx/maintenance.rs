@@ -498,9 +498,10 @@ impl StorageSqlx {
         let retired = retired.await;
 
         // Check 5: an action no broadcaster was given that stands on a failed
-        // payment still, whatever check 4 makes of that payment: nothing signs
-        // or posts it (`over_failed`), so nothing else would end it. It is
-        // asked even where check 4 met a fault, which is answered after.
+        // payment that is over, where check 4 came to none: by its bundle, and
+        // with no request of that payment asked for. Nothing signs or posts it
+        // (`over_failed`), so nothing else would end it. It is asked even
+        // where check 4 met a fault, which is answered after.
         let unsent = self.end_unsent_over_failed(services.as_deref()).await?;
         let retired = retired?;
         if retired > 0 {
