@@ -1444,7 +1444,8 @@ async fn create_proven_tx_req(
 ///
 /// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:73-97 —
 /// only inputs that carry a source txid participate; inputs without one are
-/// skipped (they cannot name an outpoint to look up).
+/// skipped (they cannot name an outpoint to look up), and so is a coinbase's,
+/// which names no coin.
 pub(crate) fn extract_input_outpoints(tx: &Transaction) -> Vec<(String, u32)> {
     tx.inputs()
         .iter()
@@ -1452,6 +1453,7 @@ pub(crate) fn extract_input_outpoints(tx: &Transaction) -> Vec<(String, u32)> {
             i.source_txid
                 .map(|txid| (txid.to_string(), i.source_output_index))
         })
+        .filter(|(source, _)| source != super::spends::NO_TRANSACTION)
         .collect()
 }
 

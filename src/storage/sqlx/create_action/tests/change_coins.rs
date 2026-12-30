@@ -65,10 +65,18 @@ async fn picks(
 ) -> Vec<Option<(i64, u64, String, bool, usize)>> {
     let mut coins = ChangeCoins::after(by_query);
     let mut scripts = KeptScripts::default();
+    let mut withheld = WithheldOnce::default();
     let mut out = Vec::new();
     for (target, covered) in targets {
         let ids = (owner.0, owner.1, 7);
-        let coin = coins.pick(conn, ids, *target, *covered, pick, &mut scripts);
+        let coin = coins.pick(
+            conn,
+            ids,
+            (*target, *covered),
+            pick,
+            &mut scripts,
+            &mut withheld,
+        );
         let coin = coin.await.unwrap();
         out.push(coin.map(|c| {
             let script = c.locking_script.len();
@@ -83,7 +91,8 @@ async fn coins_read_once_are_picked_as_a_query_for_each_picks_them() {
     let (storage, user_id, basket_id, ids) = store().await;
     let owner = (user_id, basket_id);
     let mut conn = storage.pool().acquire().await.unwrap();
-    let withheld = withheld_change_on(&mut conn, user_id).await.unwrap();
+    let mut withheld = WithheldOnce::default();
+    let withheld = withheld.read(&mut conn, user_id).await.unwrap();
     assert_eq!(withheld, [2], "the store withholds a coin");
     let mut dice = Dice(0x2545_f491_4f6c_dd1d);
     let (mut picked, mut received) = (0, 0);
@@ -158,10 +167,18 @@ async fn picked_since(offer: &[i64], ahead: &str, since: &str, then: &[bool]) ->
         must_spend: &[],
     };
     let (mut coins, mut scripts) = (ChangeCoins::after(0), KeptScripts::default());
+    let mut withheld = WithheldOnce::default();
     let ids = (user_id, basket_id, 0);
     let mut picked = Vec::new();
     for covered in std::iter::once(&false).chain(then) {
-        let coin = coins.pick(&mut conn, ids, 1, *covered, &mut pick, &mut scripts);
+        let coin = coins.pick(
+            &mut conn,
+            ids,
+            (1, *covered),
+            &mut pick,
+            &mut scripts,
+            &mut withheld,
+        );
         picked.extend(coin.await.unwrap().map(|coin| coin.output_id));
         if picked.len() == 1 {
             let written = sqlx::AssertSqlSafe(since.to_string());
@@ -267,10 +284,18 @@ async fn the_pick_under_the_write_sees_a_coin_the_pre_check_does_not() {
             must_spend: &[],
         };
         let (mut coins, mut scripts) = (ChangeCoins::after(0), KeptScripts::default());
+        let mut withheld = WithheldOnce::default();
         let mut pre_check = Vec::new();
         for _ in 0..2 {
             let ids = (user_id, basket_id, 0);
-            let coin = coins.pick(&mut conn, ids, 1, false, &mut dry, &mut scripts);
+            let coin = coins.pick(
+                &mut conn,
+                ids,
+                (1, false),
+                &mut dry,
+                &mut scripts,
+                &mut withheld,
+            );
             pre_check.push(coin.await.unwrap().unwrap().output_id);
             write(since).await;
         }
@@ -316,10 +341,18 @@ async fn a_coin_taken_since_the_coins_were_read_is_passed_over() {
         must_spend: &[],
     };
     let (mut coins, mut scripts) = (ChangeCoins::after(0), KeptScripts::default());
+    let mut withheld = WithheldOnce::default();
     let ids = (user_id, basket_id, 0);
     let mut ids_picked = Vec::new();
     for _ in 0..2 {
-        let coin = coins.pick(&mut conn, ids, 1, false, &mut pick, &mut scripts);
+        let coin = coins.pick(
+            &mut conn,
+            ids,
+            (1, false),
+            &mut pick,
+            &mut scripts,
+            &mut withheld,
+        );
         ids_picked.push(coin.await.unwrap().unwrap().output_id);
         // The next in order.
         sqlx::query("UPDATE outputs SET spendable = 0, spent_by = 7 WHERE output_id = 25")

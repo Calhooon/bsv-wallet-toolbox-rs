@@ -222,10 +222,9 @@ async fn an_action_over_received_coins_is_linear_in_them() {
             // In each of the two passes: those of the first picks and one more.
             let mut most = 2 * (first + 1);
             if case.ends_with("withheld") {
-                // Each of the first picks reads what is withheld and asks
-                // again without it; the one more, and each pick after it,
-                // reads what is withheld.
-                most += 2 * (2 * first + 1 + n as u64 - first);
+                // The first pick reads what is withheld and asks again without
+                // it; no pick after it reads it again.
+                most += 2 * 2;
             }
             assert!(
                 count <= most,

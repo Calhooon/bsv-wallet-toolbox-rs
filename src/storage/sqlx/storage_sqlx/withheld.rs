@@ -55,6 +55,7 @@ enum Table {
     ProvenTxs,
     ProvenTxReqs,
     ProofRootChecks,
+    BroadcastSeen,
 }
 
 impl Changes {
@@ -66,6 +67,7 @@ impl Changes {
             "proven_txs" => Table::ProvenTxs,
             "proven_tx_reqs" => Table::ProvenTxReqs,
             "proof_root_checks" => Table::ProofRootChecks,
+            "broadcast_seen" => Table::BroadcastSeen,
             _ => return,
         };
         self.told = self.told.saturating_add(1);
@@ -92,6 +94,7 @@ impl Changes {
                 Table::ProvenTxs => written.proven_txs.push(*id),
                 Table::ProvenTxReqs => written.proven_tx_reqs.push(*id),
                 Table::ProofRootChecks => written.proof_root_checks.push(*id),
+                Table::BroadcastSeen => written.broadcast_seen.push(*id),
             }
         }
         Some(written)

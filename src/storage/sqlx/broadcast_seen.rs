@@ -210,7 +210,12 @@ pub(crate) async fn record_broadcast_status_on(
             .fetch_optional(&mut *conn)
             .await?;
     let existing = existing.and_then(|(s,)| BroadcastStatus::parse(&s));
-    match ladder_step(existing, incoming) {
+    let step = ladder_step(existing, incoming);
+    let heard_before = matches!(existing, Some(BroadcastStatus::Seen));
+    if heard_before && step != LadderStep::Keep {
+        super::held_receipts::keep_first_node_word_on(conn, txid).await?;
+    }
+    match step {
         LadderStep::Keep => {}
         LadderStep::Refresh => {
             sqlx::query(

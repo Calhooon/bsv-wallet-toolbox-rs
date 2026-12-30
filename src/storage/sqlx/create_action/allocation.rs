@@ -8,7 +8,9 @@ use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts::{self, IS_COIN};
-use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
+use crate::storage::sqlx::contested_change::{
+    leaving_out, withheld_change_on, WithheldOnce, ANY_RECORD,
+};
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::{self, fits, get};
@@ -343,6 +345,7 @@ pub(in crate::storage::sqlx) async fn allocate_change_input(
         false,
         &mut ChangePick::Allocate,
         &mut KeptScripts::default(),
+        &mut WithheldOnce::default(),
     )
     .await
 }
@@ -392,6 +395,7 @@ pub(super) async fn allocate_change_input_by(
     covered: bool,
     pick: &mut ChangePick<'_>,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<Option<AllocatedChangeInput>> {
     let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
     let rule = pick.rule();
@@ -401,11 +405,11 @@ pub(super) async fn allocate_change_input_by(
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
     // the loop ends within the number of coins).
-    // The change withheld now, read only once a pick answers that there may
-    // be any: the pick is then asked again without it.
-    let mut not_withheld: Option<String> = None;
+    // The withheld change is read only once a pick answers that there may be
+    // any: the pick is then asked again without it.
     let row = loop {
-        let withheld_clause = not_withheld.as_deref().unwrap_or("");
+        let known = withheld.known().map(leaving_out);
+        let withheld_clause = known.as_deref().unwrap_or("");
         let Some((pick_clause, pick_ids)) = pick.offers() else {
             return Ok(None);
         };
@@ -449,13 +453,10 @@ pub(super) async fn allocate_change_input_by(
             Some(row) => get(row, "may_withhold")?,
             None => false,
         };
-        if may_withhold && not_withheld.is_none() {
+        if may_withhold && known.is_none() {
             #[cfg(test)]
             super::change_coins::note_statement();
-            let clause = leaving_out(&withheld_change_on(conn, user_id).await?);
-            let some = !clause.is_empty();
-            not_withheld = Some(clause);
-            if some {
+            if !withheld.read(conn, user_id).await?.is_empty() {
                 continue;
             }
         }
@@ -846,6 +847,7 @@ mod received_rule_tests {
                 must_spend: &[],
             },
             &mut KeptScripts::default(),
+            &mut WithheldOnce::default(),
         )
         .await
         .unwrap();
@@ -907,6 +909,7 @@ mod received_rule_tests {
                     must_spend: &[],
                 },
                 &mut KeptScripts::default(),
+                &mut WithheldOnce::default(),
             )
             .await
             .unwrap();

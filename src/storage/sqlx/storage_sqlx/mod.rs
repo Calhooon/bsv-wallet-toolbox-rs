@@ -45,6 +45,7 @@ mod retirement;
 mod rng_tests;
 mod send_waiting;
 mod settings;
+mod shared_coins;
 mod stale_proofs;
 mod sync_state;
 mod tags;
@@ -79,6 +80,7 @@ pub(super) use send_waiting::append_req_history_note;
 pub(in crate::storage::sqlx) use send_waiting::{
     history_object, keep_newest_notes, REQ_HISTORY_NOTES_KEPT,
 };
+pub(super) use shared_coins::look_for_shared_coins_again_on;
 use stale_proofs::demote_linked_proof_on;
 pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;

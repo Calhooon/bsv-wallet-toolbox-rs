@@ -91,6 +91,11 @@ impl Unreadable {
         }
     }
 
+    /// Whether none was left.
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
     /// Notes one that is left, and what was said of it.
     pub(super) fn leave(&mut self, said: String) {
         self.rows = self.rows.saturating_add(1);

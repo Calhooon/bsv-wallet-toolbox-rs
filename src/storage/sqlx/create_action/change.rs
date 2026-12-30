@@ -13,6 +13,7 @@ use crate::storage::fees::{
     P2PKH_UNLOCKING_SCRIPT_LENGTH,
 };
 use crate::storage::sqlx::amounts;
+use crate::storage::sqlx::contested_change::WithheldOnce;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::stored_rows::{counted, fits};
 use sqlx::sqlite::SqliteConnection;
@@ -352,6 +353,7 @@ async fn generate_change(
 ) -> Result<GenerateChangeResult> {
     let mut allocated_inputs: Vec<AllocatedChangeInput> = Vec::new();
     let mut change_outputs: Vec<ChangeOutput> = Vec::new();
+    let mut withheld = WithheldOnce::default();
 
     // Calculate initial funding requirement
     let fixed_inputs = params.fixed_inputs.iter().map(|i| i.satoshis);
@@ -476,6 +478,7 @@ async fn generate_change(
                         index,
                         *output_id,
                         scripts,
+                        &mut withheld,
                     )
                     .await?,
                 )
@@ -501,10 +504,10 @@ async fn generate_change(
                     .pick(
                         &mut *conn,
                         (user_id, basket_id, transaction_id),
-                        target_sats,
-                        covered,
+                        (target_sats, covered),
                         pick,
                         scripts,
+                        &mut withheld,
                     )
                     .await?
             } else {

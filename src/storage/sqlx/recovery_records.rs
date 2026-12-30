@@ -65,16 +65,16 @@ const INPUTS_A_STATEMENT: usize = 200;
 /// input's place in its bytes.
 pub(crate) type InputRow = (String, u32, String, i64);
 
-/// What `txid` (lower case) spends and whether it is a confiscation
-/// transaction, read from `raw_tx`: `None`
-/// where the bytes are not that transaction's, or where an input names no
-/// source, since the rest would read as the whole.
+/// What `txid` (lower case) spends, a coinbase nothing, and whether it is a
+/// confiscation transaction, read from `raw_tx`: `None` where the bytes are
+/// not that transaction's, or where an input names no source, since the rest
+/// would read as the whole.
 pub(crate) fn input_rows(txid: &str, raw_tx: &[u8]) -> Option<Read> {
     let tx = super::abort_recovery::transaction_of(txid, raw_tx)?;
-    let inputs = super::competitor_proof::inputs_of(&tx);
-    if inputs.len() != tx.inputs().len() {
+    if !super::competitor_proof::names_every_source(&tx) {
         return None;
     }
+    let inputs = super::competitor_proof::inputs_of(&tx);
     let rows = inputs.into_iter().zip(0..);
     Some(Read {
         inputs: rows
