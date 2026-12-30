@@ -53,8 +53,9 @@
 //! the abort rule.
 //!
 //! THE DECISION IS ONE FUNCTION, [`abort_verdict_on`]: the kind of abort, or
-//! the refusal. The abort asks it inside its write, and a read that tells a
-//! person whether an abort is open can ask it without one.
+//! the refusal. The abort asks it inside its write; a read that tells a
+//! person whether an abort is open asks it by [`abort_verdict`], and so never
+//! says "open" where the abort would refuse.
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
@@ -221,7 +222,8 @@ async fn decide_and_abort(
 
 /// THE ABORT'S DECISION, the one place it is made: whether `tx`, which its
 /// user named by `reference`, may be aborted as `conn` reads the store now,
-/// and how. The abort asks it inside its write. It reads this store and its memory alone, writes nothing and
+/// and how. The abort asks it inside its write; [`abort_verdict`] asks it
+/// without one. It reads this store and its memory alone, writes nothing and
 /// asks no service. A refusal is an answer; an error is that the store could
 /// not be read, and says nothing of the action.
 pub(super) async fn abort_verdict_on(
@@ -276,6 +278,27 @@ pub(super) async fn abort_verdict_on(
         Some(refusal) => AbortVerdict::Refused(refusal),
         None => AbortVerdict::Open(kind, line),
     })
+}
+
+/// [`abort_verdict_on`] for a reader: what an abort of the user's action
+/// `reference` would answer now, on a connection that only reads. One read
+/// transaction, so every table is read as of one moment; it takes no write
+/// lock and waits for no writer. The answer is of that moment: the abort
+/// decides again in its own write.
+#[expect(dead_code, reason = "the read that tells a person asks it (#1094)")]
+// Not a write: the pool's connections are `query_only`.
+#[allow(clippy::disallowed_methods)]
+pub(super) async fn abort_verdict(
+    storage: &StorageSqlx,
+    user_id: i64,
+    reference: &str,
+) -> Result<AbortVerdict> {
+    let mut read = storage.pool().begin().await?;
+    let tx = find_transaction(&mut read, user_id, reference).await?;
+    let tx = tx.ok_or_else(|| not_found(reference))?;
+    let verdict = abort_verdict_on(storage, &mut read, &tx, reference).await?;
+    read.rollback().await?;
+    Ok(verdict)
 }
 
 /// The store holds no action of the user's by `reference`.
