@@ -754,3 +754,60 @@ fn a_service_is_shown_by_one_name() {
     assert_eq!(shown[..5], names);
     assert_eq!(service("a host's"), ("a host's", PostInstanceKind::Host));
 }
+
+/// The form a host stores or sends: its names, and what is left out of it.
+#[test]
+fn a_standing_as_json() {
+    let word = HeardWord {
+        kind: Refused,
+        word: None,
+        text: Some("why".into()),
+        code: Some(465),
+        rivals: Vec::new(),
+        at: at(),
+    };
+    let standing = SentStanding {
+        txid: Some(RIVAL.into()),
+        state: SentState::Ended(SentEnd {
+            cause: SentEndCause::BuiltOnEnded,
+            rival: Some((RIVAL.into(), Some(7))),
+            over: None,
+            at: None,
+            beaten: false,
+        }),
+        may: SentMay::DoNotPayAgain,
+        because: Some(SentBecause::MayBeHeld {
+            by: vec!["Arcade".into()],
+        }),
+        services: vec![ServiceSaid {
+            service: "Arcade".into(),
+            posted_at: None,
+            out: true,
+            last: None,
+            first_refusal: Some(word),
+            last_take: None,
+        }],
+    };
+    let form = json!({
+        "txid": RIVAL,
+        "state": {"ended": {
+            "cause": "builtOnEnded", "rival": [RIVAL, 7], "over": null, "at": null,
+            "beaten": false,
+        }},
+        "may": "doNotPayAgain",
+        "because": {"mayBeHeld": {"by": ["Arcade"]}},
+        "services": [{
+            "service": "Arcade", "postedAt": null, "out": true, "last": null,
+            "firstRefusal": {"kind": "refused", "text": "why", "code": 465,
+                             "at": "2027-01-15T08:00:00Z"},
+            "lastTake": null,
+        }],
+    });
+    assert_eq!(serde_json::to_value(&standing).unwrap(), form);
+    assert_eq!(
+        serde_json::from_value::<SentStanding>(form).unwrap(),
+        standing
+    );
+    let states = [SentState::NotSent, SentState::SeenByANode];
+    assert_eq!(json!(states), json!(["notSent", "seenByANode"]));
+}

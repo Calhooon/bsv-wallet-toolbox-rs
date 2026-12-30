@@ -1,6 +1,8 @@
-//! What a person may be shown of a word a service said of a payment they
-//! sent (#1094). This is the one place that decides it: the kind of the word,
-//! and whether the service's own text may be shown as a reason beside it.
+//! Where a payment the wallet sent stands, as a host reads it
+//! ([`SentStanding`], #1094), and what a person may be shown of a word a
+//! service said of it. This is the one place that decides the second: the
+//! kind of the word, and whether the service's own text may be shown as a
+//! reason beside it.
 //!
 //! The input is what the services typed (`services::post_answer`). Read the
 //! word first, then the code: a broadcaster can leave an old refusal's code
@@ -11,7 +13,9 @@
 use std::borrow::Cow;
 
 use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::services::post_answer::{ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord};
 use crate::services::providers::arc::status_codes::is_transient_beef_validation_timeout;
@@ -25,6 +29,171 @@ const TEXT_MAX_BYTES: usize = 256;
 
 /// The most rivals that are kept of those a service named.
 const RIVALS_MAX: usize = 4;
+
+/// What a store answers of one payment the wallet sent, or made to send
+/// (`WalletStorageReader::sent_standing`): where it stands, what its person
+/// may do, why no more than that, and what each service said of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SentStanding {
+    /// Its transaction; `None` while it is not signed.
+    pub txid: Option<String>,
+    /// Where it stands.
+    pub state: SentState,
+    /// What its person may do now.
+    pub may: SentMay,
+    /// Why [`Self::may`] is not more. `None` where the abort is open, where a
+    /// second payment is safe, and where the store reads a word of the payment
+    /// that this version does not know.
+    pub because: Option<SentBecause>,
+    /// What each service said of it, by name. Empty where nothing is on
+    /// record: it was not posted, an earlier version posted it, or its
+    /// request was purged.
+    pub services: Vec<ServiceSaid>,
+}
+
+/// Where a payment the wallet made stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SentState {
+    /// No post of it is on record, and none is due: it is not signed yet, or
+    /// it is kept.
+    NotSent,
+    /// It waits for its first post.
+    Queued,
+    /// It was posted and no service is known to have taken it; it is out now,
+    /// or a service gave a clear word. It is posted again.
+    Trying,
+    /// It was posted, and nothing on record says what became of it.
+    Unclear,
+    /// A service took it. No node's word is known.
+    Taken,
+    /// A node holds it, or it is said to be mined and that is not checked
+    /// here.
+    SeenByANode,
+    /// Mined.
+    Mined,
+    /// Over in this wallet: see [`SentEnd::beaten`] for whether the network
+    /// can still mine it.
+    Ended(SentEnd),
+}
+
+/// How a payment the wallet made ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SentEnd {
+    /// Why, as recorded when it ended.
+    pub cause: SentEndCause,
+    /// The transaction whose checked proof spends a coin of it, and that
+    /// proof's height, as recorded when it ended: one mined since is told by
+    /// [`Self::beaten`] alone.
+    pub rival: Option<(String, Option<u32>)>,
+    /// The payment it was built on, which ended first.
+    pub over: Option<String>,
+    /// When it ended.
+    pub at: Option<DateTime<Utc>>,
+    /// Whether it can never be mined, as the store reads now: a checked proof
+    /// of another transaction, as deep as the store asks, spends a coin of it
+    /// or of a payment it is built on. A proof that leaves with its block
+    /// makes it `false` again.
+    pub beaten: bool,
+}
+
+/// Why a payment the wallet made ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SentEndCause {
+    /// Its person gave it up (`abortAction`).
+    AbortedByUser,
+    /// Never sent, the monitor gave it up at its age.
+    AgedOut,
+    /// It was given up; the record does not say by whom.
+    Aborted,
+    /// The checked proof of another transaction spends a coin of it.
+    RivalProven,
+    /// A host retired it.
+    Retired,
+    /// A service refused it for good.
+    Refused,
+    /// The status review found its request ended.
+    RequestInvalid,
+    /// It was built on a payment that ended ([`SentEnd::over`]).
+    BuiltOnEnded,
+    /// Nothing says why: an earlier version ended it.
+    NotKnown,
+}
+
+/// What the person who made a payment may do.
+/// ONLY [`Self::PayAgain`] says that a second payment is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SentMay {
+    /// Nothing: the payment stands and cannot be aborted now.
+    Wait,
+    /// Abort it: `abortAction` is open now.
+    Abort,
+    /// It is over in this wallet, and could still be mined: a second payment
+    /// may pay its payee twice.
+    DoNotPayAgain,
+    /// It is over and can never be mined.
+    PayAgain,
+}
+
+/// Why a person may do no more than [`SentStanding::may`] says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SentBecause {
+    /// A post of it is out now.
+    PostOut,
+    /// These services, by the names they are shown by and in that order, may
+    /// hold it. None is named where the store cannot tell which.
+    MayBeHeld {
+        /// The services.
+        by: Vec<String>,
+    },
+    /// A payment built on it, whose post carried it whole, may be held.
+    BuiltOnItMayBeHeld,
+    /// It was never sent, and another action spends an output of it.
+    OutputSpent,
+    /// It was aborted after it was signed. If its bytes get out after its
+    /// person paid from other coins, its payee is paid twice.
+    BytesMayBeOut,
+    /// It ended before the wallet signed it, and the caller was to sign an
+    /// input of it, or the store cannot tell that they were not.
+    CallerCouldComplete,
+    /// It ended, and no checked proof as deep as the store asks spends a coin
+    /// of it.
+    NotBeaten,
+    /// It is mined.
+    NothingToDo,
+}
+
+/// What one service said of a payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ServiceSaid {
+    /// The name it is shown by: one entry a service, whatever names its words
+    /// were kept under.
+    pub service: String,
+    /// The start of the last post known to have gone to it.
+    pub posted_at: Option<DateTime<Utc>>,
+    /// Whether a post to it has started and not reported: it is out now, or
+    /// was cut off.
+    pub out: bool,
+    /// Its last answer, silence included.
+    pub last: Option<HeardWord>,
+    /// Its first refusal.
+    pub first_refusal: Option<HeardWord>,
+    /// The take of it that says the most, the last of those.
+    pub last_take: Option<HeardWord>,
+}
 
 /// Every service this crate posts to or asks: the name a person is shown, its
 /// kind, and each name it goes by. A result carries the first of them; the
@@ -84,7 +253,8 @@ pub(crate) fn is_explorer(name: &str) -> bool {
 /// The kinds of a word a service said of a payment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum HeardKind {
+#[non_exhaustive]
+pub enum HeardKind {
     /// The service says that it has the bytes: its own receipt.
     Taken,
     /// A node holds it.
@@ -127,20 +297,22 @@ impl HeardKind {
 /// A service's word about a payment, as far as a person may be shown it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HeardWord {
+#[non_exhaustive]
+pub struct HeardWord {
     /// What its word says.
     pub kind: HeardKind,
     /// Its status word, where it gave one that is defined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word: Option<StatusWord>,
-    /// Its own text, for a refusal alone: at most [`TEXT_MAX_BYTES`].
+    /// Its own text, for a refusal alone: one line of at most 256
+    /// bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Its code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
     /// The transactions it named as spending the same coins, of a
-    /// [`HeardKind::DoubleSpend`] alone: at most [`RIVALS_MAX`].
+    /// [`HeardKind::DoubleSpend`] alone: at most four.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rivals: Vec<String>,
     /// When it was heard, by this wallet's clock.
@@ -231,6 +403,25 @@ impl HeardWord {
             ByIdAnswer::Says(said) => (kind_of(service.1, said, false), said.into()),
         };
         Self::new(txid, kind, written, at)
+    }
+
+    /// The word a store kept as `record` of `txid`, field by field. One of a
+    /// kind this version does not know is unclear, and as every unclear one
+    /// shows no text and no rivals; one with no time that reads is none.
+    pub(crate) fn of_record(record: &Value, txid: &str) -> Option<Self> {
+        fn field<T: DeserializeOwned>(record: &Value, key: &str) -> Option<T> {
+            T::deserialize(record.get(key)?).ok()
+        }
+        let (word, text) = (field(record, "word"), field::<String>(record, "text"));
+        let rivals: Vec<String> = field(record, "rivals").unwrap_or_default();
+        let written = Written {
+            word: word.as_ref(),
+            text: text.as_deref(),
+            code: field(record, "code"),
+            competing_txs: &rivals,
+        };
+        let kind = field(record, "kind").unwrap_or(HeardKind::Unclear);
+        Some(Self::new(txid, kind, written, field(record, "at")?))
     }
 
     /// The one place that lets a service's text and its rivals through, of a
