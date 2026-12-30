@@ -183,6 +183,16 @@ fn answers() -> Vec<Case> {
     let timed_out = refusal(469, "BEEF verification timed out");
     cases.push(("ARC", 469, timed_out.clone(), Unclear, None));
     cases.push(("ArcadeV2", 400, timed_out, Unclear, None));
+    // Said in a field that is none of its reasons, or beside one.
+    let late = "BEEF verification timed out";
+    for body in [
+        json!({"status": 469, "message": late}),
+        json!({"status": 469, "error": {"message": late}}),
+        json!({"status": 469, "detail": "why", "message": late}),
+    ] {
+        cases.push(("ARC", 469, body.to_string(), Unclear, None));
+        cases.push(("ArcadeV2", 400, body.to_string(), Unclear, None));
+    }
     // The codes the provider does not read as ARC's refusal of the post.
     for code in [
         400, 401, 403, 404, 408, 409, 413, 422, 429, 470, 471, 472, 473, 474, 500, 503,
@@ -248,6 +258,62 @@ async fn every_answer_of_every_service_has_its_kind() {
         assert_eq!(word.text.as_deref(), text, "{name} {http} {body}");
         assert_eq!(word.at, at());
     }
+}
+
+/// THE KINDS BESIDE THOSE OF `539997b3`, whose word about each answer is in
+/// `tests/vectors/sent_kinds.json`. Three things moved and nothing else: the
+/// payment is no rival of its own; a rival is named once (in small letters);
+/// and a refusal that states no reason shows no text, so an Arcade one with no
+/// code either is unclear.
+#[tokio::test]
+async fn no_other_answer_changed_its_kind() {
+    let before = include_str!("../../tests/vectors/sent_kinds.json");
+    let before: Vec<Value> = serde_json::from_str(before).unwrap();
+    let txid = one().1;
+    let [mut own, mut twice, mut unclear, mut no_text] = [0; 4];
+    for case in &before {
+        let (name, body) = (case["service"].as_str().unwrap(), &case["body"]);
+        let http = usize::try_from(case["http"].as_u64().unwrap()).unwrap();
+        let body = body.as_str().unwrap();
+        let mut now = serde_json::to_value(heard(name, http, body).await).unwrap();
+        now.as_object_mut().unwrap().remove("at");
+        let mut meant = case["word"].clone();
+        if let Some(rivals) = meant.get("rivals").and_then(Value::as_array).cloned() {
+            let document: Value = serde_json::from_str(body).unwrap();
+            let mut named = document["competingTxs"].as_array().unwrap().clone();
+            named.retain(|rival| rival.as_str() != Some(&txid));
+            own += usize::from(rivals.contains(&json!(txid)));
+            let mut once: Vec<Value> = Vec::new();
+            for rival in named {
+                if once.contains(&rival) {
+                    twice += 1;
+                } else {
+                    once.push(rival);
+                }
+            }
+            once.truncate(RIVALS_MAX);
+            meant["rivals"] = json!(once);
+            if once.is_empty() {
+                meant.as_object_mut().unwrap().remove("rivals");
+            }
+        }
+        // The body itself was shown where it states no reason.
+        let shown = meant["text"]
+            .as_str()
+            .is_some_and(|text| body.starts_with(text));
+        let no_code = name == "ArcadeV2" && meant["kind"] == "refused" && meant["code"] == 400;
+        if shown || (no_code && body.is_empty()) {
+            meant.as_object_mut().unwrap().remove("text");
+            if no_code {
+                meant["kind"] = json!("unclear");
+            }
+            unclear += usize::from(no_code);
+            no_text += usize::from(!no_code);
+        }
+        assert_eq!(now, meant, "{name} {http} {body}");
+    }
+    assert_eq!((before.len(), own, twice), (222, 12, 4));
+    assert_eq!((unclear, no_text), (6, 9));
 }
 
 /// The members of a batch: the word is the one the question after the post
