@@ -4,49 +4,47 @@
 //! picked coins stand on holds two of them, one is kept, the coins that stand
 //! on the others are passed over, and the pick goes on (`Door::precheck`).
 //!
-//! WHICH ARE KEPT: the transactions are walked in one order, and each is kept
-//! unless a coin it spends, or something it stands on spends, is spent by one
-//! kept before it. One that is not kept wins nothing, so none is passed over
-//! but for one that is kept. The order: what the call itself brings or names,
-//! then one a proof proves, then by what the coins met so far that stand on it
-//! are worth, the most first, and between equals the first picked. What the
-//! call brings is never picked around: two spenders of one coin in it, or a
-//! proven one against it, are refused (`beef::judge_caller_beef`).
+//! WHICH ARE KEPT (`Rivals::kept`): the transactions are walked once, in one
+//! order, and one is kept unless it spends a coin that one kept before it
+//! spends, or is built on one not kept. The order: what the call itself
+//! brings or names; then one a proof proves; then as they came to stand in the
+//! store, the lower row of `transactions` first. This is the order of #1090:
+//! of several spenders of one coin the one that stood first has it, and the
+//! later one's coins wait, until a proof decides. What a transaction is built
+//! on stands no later than it does: one that came later, or that the store
+//! holds no row of, is walked just ahead of the first that is built on it.
+//!
+//! One not kept wins nothing, and one kept has its coins whatever becomes of
+//! what is built on it. What the call brings is never picked around: two
+//! spenders of one coin in it, or a proven one against it, are refused
+//! (`beef::judge_caller_beef`).
 //!
 //! WHAT THE ORDER DOES NOT FIND: one that is kept may conflict with several
-//! that are worth more together. No search is made for the best set, and the
+//! that cover more together. No search is made for the best set, and the
 //! answer is then short of funds.
 
 use super::beef_verification::{Coin, CoinSpends};
 use super::AllocatedChangeInput;
+use crate::error::Result;
+use crate::storage::sqlx::stored_rows::get;
 use crate::txid_text::txid_of;
 use bsv_rs::transaction::beef_stream::Hash32;
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use bsv_rs::transaction::Txid;
+use sqlx::sqlite::SqliteConnection;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// A coin and the transaction that spends it.
-type Spend = (Coin, Hash32);
-
-/// A picked coin met beside a rival.
-struct Met {
-    output_id: i64,
-    satoshis: u64,
-    /// The transaction whose coin it is.
-    of: Hash32,
-    /// Every spend among the transactions it stands on, each transaction's
-    /// together and after those of what it is built on, a proven one the first
-    /// of its line.
-    stands_on: Vec<Spend>,
-    /// It stands on two spenders of one coin itself: nothing makes it good.
-    never: bool,
-}
-
-/// The coins one call's pick has met beside a rival, and those it passes over.
+/// What one call's pick has met since it first met two spenders of one coin,
+/// and the coins it passes over.
 #[derive(Default)]
 pub(super) struct Rivals {
-    met: Vec<Met>,
+    /// The coins each transaction met spends.
+    spent: HashMap<Hash32, Vec<Coin>>,
     proven: HashSet<Hash32>,
-    passed: HashSet<i64>,
+    /// The row of each that stands in the store.
+    stood: HashMap<Hash32, i64>,
+    /// The wallet's coins met, each with its transaction.
+    coins: BTreeMap<i64, Hash32>,
+    passed: BTreeSet<i64>,
 }
 
 impl Rivals {
@@ -55,179 +53,116 @@ impl Rivals {
         self.passed.iter().copied()
     }
 
-    /// Passes over the `picked` coins that stand on a rival of what is kept.
-    /// `spends` is what the assembly and the caller's bundle spend, `brought`
-    /// the transactions the call names or its bundle carries. `false` where
-    /// no pick can mend it: the rivals are in what the call brings.
-    ///
-    /// Each `true` met a coin not met before, so the pick's loop ends within
-    /// the number of coins: of the coins already met, those not passed over
-    /// all stand on what is kept.
-    pub(super) fn pass_over(
-        &mut self,
-        spends: &CoinSpends,
-        brought: &[Hash32],
-        picked: &[&AllocatedChangeInput],
-    ) -> bool {
-        let lines = Lines::of(spends);
-        self.proven.extend(&lines.proven);
-        let Some(brought) = self.brought(&lines, brought) else {
-            return false;
-        };
-        for coin in picked {
-            let Some(txid) = txid_of(&coin.txid) else {
-                continue;
-            };
-            let of = *txid.as_wire_bytes();
-            let stands_on = lines.under([of]);
-            let contested = |(coin, _): &Spend| lines.contested.contains(coin);
-            let new = self.met.iter().all(|met| met.output_id != coin.output_id);
-            if new && stands_on.iter().any(contested) {
-                let mut one = HashMap::new();
-                let never = stands_on.iter().any(|(coin, by)| {
-                    let other = *one.entry(*coin).or_insert(*by);
-                    other != *by && !(self.proven.contains(by) && self.proven.contains(&other))
-                });
-                self.met.push(Met {
-                    output_id: coin.output_id,
-                    satoshis: coin.satoshis,
-                    of,
-                    stands_on,
-                    never,
-                });
-            }
-        }
-        self.passed = self.falling(&brought);
-        picked.iter().any(|c| self.passed.contains(&c.output_id))
+    pub(super) fn has_met(&self, output_id: i64) -> bool {
+        self.coins.contains_key(&output_id)
     }
 
-    /// Who spends each coin under what the call brings; `None` where two do,
-    /// or where a proven transaction has a coin one of them spends.
-    fn brought(&self, lines: &Lines, brought: &[Hash32]) -> Option<HashMap<Coin, Hash32>> {
-        let mut kept = HashMap::new();
-        for (coin, by) in lines.under(brought.iter().copied()) {
-            let other = *kept.entry(coin).or_insert(by);
-            let beaten = !self.proven.contains(&by)
-                && lines.proven_spender.get(&coin).is_some_and(|p| *p != by);
-            if beaten || (other != by && !self.proven.contains(&by)) {
-                return None;
+    /// Takes in `coins` and what they stand on, `spends`.
+    pub(super) fn meet(&mut self, spends: &CoinSpends, coins: &[AllocatedChangeInput]) {
+        self.proven.extend(spends.proven().map(|(_, by)| by));
+        let known: HashSet<Hash32> = self.spent.keys().copied().collect();
+        let spends = spends.proven().chain(spends.unproven());
+        for (coin, by) in spends.filter(|(_, by)| !known.contains(by)) {
+            self.spent.entry(by).or_default().push(coin);
+        }
+        let of = |coin: &AllocatedChangeInput| Some((coin.output_id, wire(&coin.txid)?));
+        self.coins.extend(coins.iter().filter_map(of));
+    }
+
+    /// Reads when the transactions met came to stand.
+    pub(super) async fn read_stood(&mut self, conn: &mut SqliteConnection) -> Result<()> {
+        let asked = self.spent.keys().filter(|by| !self.stood.contains_key(*by));
+        let asked: Vec<String> = asked
+            .map(|by| Txid::from_wire_bytes(*by).to_string())
+            .collect();
+        let rows = sqlx::query(
+            "SELECT txid, MIN(transaction_id) AS stood FROM transactions \
+             WHERE txid IN (SELECT value FROM json_each(?)) AND status <> 'failed' GROUP BY txid",
+        )
+        .bind(serde_json::to_string(&asked)?)
+        .fetch_all(conn)
+        .await?;
+        for row in rows {
+            if let Some(by) = wire(&get::<String>(&row, "txid")?) {
+                self.stood.insert(by, get(&row, "stood")?);
             }
+        }
+        Ok(())
+    }
+
+    /// Passes over the coins met that stand on a rival of what is kept beside
+    /// `brought`, the transactions the call names or its bundle carries.
+    /// `true` where that changed which are passed over, so the pick is made
+    /// again; it changes only once more is met, so the pick's loop ends.
+    /// `false` too where what the call brings holds the rivals itself.
+    pub(super) fn pass_over(&mut self, brought: &[Hash32]) -> bool {
+        let Some(kept) = self.kept(brought) else {
+            return false;
+        };
+        let falls = |(_, of): &(&i64, &Hash32)| self.spent.contains_key(*of) && !kept.contains(*of);
+        let passed = self.coins.iter().filter(falls).map(|(id, _)| *id).collect();
+        std::mem::replace(&mut self.passed, passed) != self.passed
+    }
+
+    /// The transactions kept, by the order at the head of this file; `None`
+    /// where two of what the call brings, or one and a proven one, spend one
+    /// coin.
+    fn kept(&self, brought: &[Hash32]) -> Option<HashSet<Hash32>> {
+        let (mut kept, mut has) = (HashSet::new(), HashMap::new());
+        let mut keeps = |by: &Hash32| {
+            let coins = &self.spent[by];
+            let free = |coin: &Coin| {
+                has.get(coin).is_none_or(|other: &Hash32| other == by)
+                    && (kept.contains(&coin.0) || !self.spent.contains_key(&coin.0))
+            };
+            let keeps = self.proven.contains(by) || coins.iter().all(free);
+            if keeps {
+                has.extend(coins.iter().map(|coin| (*coin, *by)));
+                kept.insert(*by);
+            }
+            keeps
+        };
+        // What is brought is never beside a proven rival, so either goes first.
+        for by in self.spent.keys().filter(|by| self.proven.contains(*by)) {
+            keeps(by);
+        }
+        if !self.lines(brought).iter().all(&mut keeps) {
+            return None;
+        }
+        let met: Vec<Hash32> = self.coins.values().copied().collect();
+        let mut standing = self.lines(&met);
+        standing.sort_by_key(|by| self.stood.get(by).copied().unwrap_or(i64::MAX));
+        for by in self.lines(&standing) {
+            keeps(&by);
         }
         Some(kept)
     }
 
-    /// The transactions the met coins stand on, each with the coins it spends,
-    /// in the order they are walked: a proven one first, then by worth, then
-    /// as they were met. What one is built on is worth no less than it and was
-    /// met no later, so it comes first.
-    fn ranked(&self) -> Vec<(Hash32, Vec<Coin>)> {
-        let mut at: HashMap<Hash32, usize> = HashMap::new();
-        let mut ranked: Vec<(u64, Hash32, Vec<Coin>)> = Vec::new();
-        for met in self.met.iter().filter(|met| !met.never) {
-            for spends in met.stands_on.chunk_by(|a, b| a.1 == b.1) {
-                let by = spends[0].1;
-                let new = ranked.len();
-                let place = *at.entry(by).or_insert_with(|| {
-                    let coins = spends.iter().map(|(coin, _)| *coin).collect();
-                    ranked.push((0, by, coins));
-                    new
-                });
-                let worth = &mut ranked[place].0;
-                *worth = worth.saturating_add(met.satoshis);
-            }
-        }
-        ranked.sort_by_key(|(worth, by, _)| Reverse((self.proven.contains(by), *worth)));
-        let walked = ranked.into_iter().map(|(_, by, coins)| (by, coins));
-        walked.collect()
-    }
-
-    /// The met coins to pass over beside `brought`, who spends each coin under
-    /// what the call brings.
-    fn falling(&self, brought: &HashMap<Coin, Hash32>) -> HashSet<i64> {
-        let lost = |kept: &HashMap<Coin, Hash32>, coin: &Coin, by: &Hash32| {
-            kept.get(coin).is_some_and(|other| other != by) && !self.proven.contains(by)
-        };
-        let ranked = self.ranked();
-        let (mut kept, mut fell) = (brought.clone(), HashSet::new());
-        for (by, coins) in &ranked {
-            let falls = |coin: &Coin| fell.contains(&coin.0) || lost(&kept, coin, by);
-            if !self.proven.contains(by) && coins.iter().any(falls) {
-                fell.insert(*by);
-            } else {
-                kept.extend(coins.iter().map(|coin| (*coin, *by)));
-            }
-        }
-        // One kept for the worth of coins that all fell in the end is spent by
-        // nothing, and wins nothing: the coins that stand are taken first, and
-        // each that fell is asked again beside them alone.
-        let place: HashMap<Hash32, usize> = ranked.iter().map(|(by, _)| *by).zip(0..).collect();
-        let mut coins: Vec<&Met> = self.met.iter().collect();
-        coins.sort_by_key(|met| {
-            let falls = met.stands_on.iter().any(|(_, by)| fell.contains(by));
-            (falls, place.get(&met.of))
-        });
-        let (mut kept, mut passed) = (brought.clone(), HashSet::new());
-        for met in coins {
-            if met.never || met.stands_on.iter().any(|(coin, by)| lost(&kept, coin, by)) {
-                passed.insert(met.output_id);
-            } else {
-                kept.extend(met.stands_on.iter().copied());
-            }
-        }
-        passed
-    }
-}
-
-/// The transactions of an assembly by what they spend.
-struct Lines {
-    spent: HashMap<Hash32, Vec<Coin>>,
-    proven: HashSet<Hash32>,
-    proven_spender: HashMap<Coin, Hash32>,
-    /// The coins two of the transactions spend.
-    contested: HashSet<Coin>,
-}
-
-impl Lines {
-    fn of(spends: &CoinSpends) -> Self {
-        let proven_spender: HashMap<Coin, Hash32> = spends.proven().collect();
-        let proven: HashSet<Hash32> = spends.proven().map(|(_, by)| by).collect();
-        let mut spent: HashMap<Hash32, Vec<Coin>> = HashMap::new();
-        let mut spender = HashMap::new();
-        let mut contested = HashSet::new();
-        for (coin, by) in spends.proven().chain(spends.unproven()) {
-            spent.entry(by).or_default().push(coin);
-            if *spender.entry(coin).or_insert(by) != by {
-                contested.insert(coin);
-            }
-        }
-        Self {
-            spent,
-            proven,
-            proven_spender,
-            contested,
-        }
-    }
-
-    /// Every spend among `roots` and what they stand on, down to a proven one:
-    /// each transaction's together, after those of what it is built on.
-    fn under(&self, roots: impl IntoIterator<Item = Hash32>) -> Vec<Spend> {
+    /// `of` in their order, each just after what it is built on, down to a
+    /// proven one.
+    fn lines(&self, of: &[Hash32]) -> Vec<Hash32> {
         // Each is come to twice: for what it is built on, then for itself.
-        let mut next: Vec<(Hash32, bool)> = roots.into_iter().map(|by| (by, false)).collect();
-        let mut seen = HashSet::new();
-        let mut spends = Vec::new();
+        let mut next: Vec<(Hash32, bool)> = of.iter().rev().map(|by| (*by, false)).collect();
+        let (mut seen, mut lines) = (HashSet::new(), Vec::new());
         while let Some((by, below_done)) = next.pop() {
-            let coins = self.spent.get(&by).into_iter().flatten();
+            let Some(coins) = self.spent.get(&by) else {
+                continue;
+            };
             if below_done {
-                spends.extend(coins.map(|coin| (*coin, by)));
+                lines.push(by);
             } else if seen.insert(by) {
                 next.push((by, true));
                 if !self.proven.contains(&by) {
-                    next.extend(coins.map(|coin| (coin.0, false)));
+                    next.extend(coins.iter().rev().map(|coin| (coin.0, false)));
                 }
             }
         }
-        spends
+        lines
     }
+}
+
+fn wire(txid: &str) -> Option<Hash32> {
+    Some(*txid_of(txid)?.as_wire_bytes())
 }
 
 #[cfg(test)]

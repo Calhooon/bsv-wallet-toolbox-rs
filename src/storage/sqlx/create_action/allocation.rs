@@ -35,7 +35,7 @@ pub(in crate::storage::sqlx) const MANAGED_CHANGE_CLAUSE: &str = "AND o.type = '
      AND COALESCE(o.derivation_suffix, '') <> ''";
 
 /// An allocated change input.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(in crate::storage::sqlx) struct AllocatedChangeInput {
     #[allow(dead_code)]
     pub(super) output_id: i64,
@@ -531,6 +531,25 @@ pub(super) async fn coin_script(
         .ok_or_else(|| not_held(&output_id.to_string()))
 }
 
+/// The coins `taken`, each by its id and its transaction alone.
+async fn coins_of(conn: &mut SqliteConnection, taken: &[i64]) -> Result<Vec<AllocatedChangeInput>> {
+    let rows = sqlx::query(
+        "SELECT output_id, txid FROM outputs \
+         WHERE output_id IN (SELECT value FROM json_each(?)) ORDER BY output_id",
+    )
+    .bind(serde_json::to_string(taken)?)
+    .fetch_all(conn)
+    .await?;
+    let coin = |row| {
+        Ok(AllocatedChangeInput {
+            output_id: get(row, "output_id")?,
+            txid: get(row, "txid")?,
+            ..AllocatedChangeInput::default()
+        })
+    };
+    rows.iter().map(coin).collect()
+}
+
 /// `?, ?, ?` for `n` binds.
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
@@ -539,17 +558,37 @@ impl Door<'_> {
     /// Of two transactions that spend one coin in what the action would hold,
     /// passes over the `picked` coins that stand on the one not kept; `false`
     /// where what the call names or brings holds both (`Rivals::pass_over`).
-    fn pass_over(
+    async fn pass_over(
         &self,
+        conn: &mut SqliteConnection,
         rivals: &mut Rivals,
         spends: &CoinSpends,
         inputs: &[ExtendedInput],
         picked: &[AllocatedChangeInput],
     ) -> Result<bool> {
+        rivals.meet(spends, picked);
+        rivals.read_stood(conn).await?;
+        let passed = rivals.pass_over(&self.brought(inputs, picked)?);
+        if passed {
+            tracing::info!(
+                passed_over = ?rivals.passed().collect::<Vec<_>>(),
+                marker = "create_action_rival_passed_over",
+                "create_action: two of the coins picked stand on transactions that spend one coin; picking again without the one side"
+            );
+        }
+        Ok(passed)
+    }
+
+    /// The transactions the call names, by an input or a coin it must spend,
+    /// and those its bundle carries.
+    fn brought(
+        &self,
+        inputs: &[ExtendedInput],
+        picked: &[AllocatedChangeInput],
+    ) -> Result<Vec<Hash32>> {
         let named = |coin: &&AllocatedChangeInput| self.must_spend.contains(&coin.output_id);
-        let (named, picked): (Vec<_>, Vec<_>) = picked.iter().partition(named);
-        let names = inputs.iter().map(|input| &input.txid);
-        let names = names.chain(named.iter().map(|coin| &coin.txid));
+        let named = picked.iter().filter(named).map(|coin| &coin.txid);
+        let names = inputs.iter().map(|input| &input.txid).chain(named);
         let mut brought: Vec<Hash32> = names
             .filter_map(|txid| txid_of(txid))
             .map(|txid| *txid.as_wire_bytes())
@@ -559,15 +598,40 @@ impl Door<'_> {
             theirs.add_bytes(caller)?;
             brought.extend(theirs.proven().chain(theirs.unproven()).map(|(_, by)| by));
         }
-        let passed = rivals.pass_over(spends, &brought, &picked);
-        if passed {
-            tracing::info!(
-                passed_over = ?rivals.passed().collect::<Vec<_>>(),
-                marker = "create_action_rival_passed_over",
-                "create_action: two of the coins picked stand on transactions that spend one coin; picking again without the one side"
-            );
+        Ok(brought)
+    }
+
+    /// Short of funds with coins passed over: whether the coins `taken` that
+    /// no pick had set beside them change which are. One that stood before
+    /// what they lost to may give them back.
+    async fn meet_the_rest(
+        &self,
+        conn: &mut SqliteConnection,
+        rivals: &mut Rivals,
+        trackers: AssemblyTrackers<'_>,
+        inputs: &[ExtendedInput],
+        taken: &[i64],
+    ) -> Result<bool> {
+        if rivals.passed().next().is_none() {
+            return Ok(false);
         }
-        Ok(passed)
+        let coins = coins_of(conn, taken).await?;
+        for coin in &coins {
+            if rivals.has_met(coin.output_id) {
+                continue;
+            }
+            let coin = std::slice::from_ref(coin);
+            let writer = Some(self.storage.writer());
+            // One whose ancestry cannot be built tells nothing.
+            let built = assemble_beef(conn, writer, trackers, &[], coin, None, false).await;
+            if let Ok(Some(beef)) = built {
+                let mut spends = CoinSpends::default();
+                spends.add_held(&beef)?;
+                rivals.meet(&spends, coin);
+            }
+        }
+        rivals.read_stood(conn).await?;
+        Ok(rivals.pass_over(&self.brought(inputs, &coins)?))
     }
 
     /// The pre-check's pick: a dry run within the host's offer, never `skip`,
@@ -638,6 +702,12 @@ impl Door<'_> {
         let own = own.as_ref().map(|t| t as &dyn ChainTracker);
         let roots = roots.as_ref().map(|t| t as &dyn ChainTracker);
 
+        let trackers = AssemblyTrackers {
+            verify: caller,
+            read_check: own,
+            roots,
+        };
+
         // The change coins whose BEEF cannot be built from what this wallet
         // stores (review 2 F2: a reorg-demoted received coin, its parents
         // never stored). Each is skipped and the coins picked again; every
@@ -695,6 +765,14 @@ impl Door<'_> {
                         reason: StoreBusyReason::InFlight,
                     });
                 }
+                let taken = reserved.mine();
+                let inputs = &extended_inputs;
+                if self
+                    .meet_the_rest(&mut conn, &mut rivals, trackers, inputs, taken)
+                    .await?
+                {
+                    continue;
+                }
             }
             let change_result = match planned {
                 Ok((change_result, _)) => change_result,
@@ -712,11 +790,6 @@ impl Door<'_> {
 
             // The pre-check's BEEF is judged, never returned: no known txid
             // is trimmed, so the word reads every ancestry whole.
-            let trackers = AssemblyTrackers {
-                verify: caller,
-                read_check: own,
-                roots,
-            };
             let built = assemble_beef(
                 &mut conn,
                 Some(self.storage.writer()),
@@ -739,7 +812,11 @@ impl Door<'_> {
                         return Ok(reserved.mine().to_vec());
                     };
                     let picked = &change_result.allocated_change_inputs;
-                    if self.pass_over(&mut rivals, &spends, &extended_inputs, picked)? {
+                    let inputs = &extended_inputs;
+                    if self
+                        .pass_over(&mut conn, &mut rivals, &spends, inputs, picked)
+                        .await?
+                    {
                         continue;
                     }
                     return Err(refuse_one_coin(refusal, assembled.as_mut(), caller_beef));

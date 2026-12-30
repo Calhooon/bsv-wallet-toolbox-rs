@@ -269,9 +269,9 @@ async fn two_groups_of_payments_each_over_one_coin_are_worth_one_payment_each() 
     }
 }
 
-/// Equal in worth, the first the pick came to is kept: the older coin.
+/// Equal in worth, the one that stood first is kept.
 #[tokio::test]
-async fn of_two_payments_of_equal_worth_the_first_picked_is_taken() {
+async fn of_two_payments_of_equal_worth_the_one_that_stood_first_is_taken() {
     let (w, other) = World::with_a_pair(&[WORTH], false).await;
     let third = w.receives(good(&w.root, 5)).await;
     let spends = w.makes(paying_out(6_000, &[])).await.unwrap();
@@ -295,24 +295,36 @@ async fn a_payment_that_only_the_two_together_would_cover_is_short_of_funds() {
     assert_eq!(w.makes(paying_out(1_000, &[])).await.unwrap().len(), 1);
 }
 
-/// The side kept is the one worth more: the two coins of one payment
-/// together, though each is less than the other payment's one.
+/// The one that stood first is kept, though the two coins of the other would
+/// cover and it does not; where the other stood first it is spent.
 #[tokio::test]
-async fn the_payment_worth_more_is_kept_where_the_other_would_not_cover() {
-    let (w, other) = World::with_a_pair(&[2_450, 2_450], false).await;
+async fn the_payment_that_stood_first_is_kept_whatever_the_other_would_cover() {
+    let (w, _) = World::with_a_pair(&[2_450, 2_450], false).await;
+    let short = w.makes(paying_out(4_600, &[])).await.unwrap_err();
+    assert!(short.contains("Insufficient funds"), "{short}");
+    assert!(short.contains("have 4500"), "{short}");
+
+    let w = World::new(&[NODE], &["unknown"]).await;
+    let other = w.receives(rival(&w.root, &[2_450, 2_450], false)).await;
+    w.presented().await;
+    w.push().await;
     let spends = w.makes(paying_out(4_600, &[])).await;
     assert_eq!(spends, Ok(vec![other.clone(), other]));
 }
 
-/// The wallet's own small change, built on one of the pair, is picked ahead
-/// of a received coin and does not cost the wallet the larger one.
+/// The wallet's own change is built on the one that stood first: the other's
+/// coin waits, and what the change does not cover is paid from other coins.
 #[tokio::test]
-async fn change_built_on_one_of_the_pair_does_not_block_the_other() {
+async fn beside_change_built_on_one_of_the_pair_the_other_waits() {
     let (w, other) = World::with_a_pair(&[WORTH], false).await;
     let first = w.makes(paying_out(3_500, &[])).await.unwrap();
     assert_eq!(first, std::slice::from_ref(&w.paid.txid));
-    let second = w.makes(paying_out(3_000, &[])).await;
-    assert_eq!(second, Ok(vec![other]));
+    let short = w.makes(paying_out(3_000, &[])).await.unwrap_err();
+    assert!(short.contains("Insufficient funds"), "{short}");
+    let third = w.receives(good(&w.root, 5)).await;
+    let second = w.makes(paying_out(3_000, &[])).await.unwrap();
+    assert!(second.contains(&third), "{second:?}");
+    assert!(!second.contains(&other), "{second:?}");
 }
 
 /// A named coin is never picked around. One of the pair named, in `inputs` or

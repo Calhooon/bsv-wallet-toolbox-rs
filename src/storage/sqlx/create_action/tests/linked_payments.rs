@@ -14,6 +14,7 @@ use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{
     Beef, MerklePath, MockChainTracker, Transaction, TransactionInput, TransactionOutput,
 };
+use bsv_rs::wallet::CreateActionArgs;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
@@ -23,60 +24,128 @@ const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
 /// The coins the payments can share.
 const COINS: u32 = 24;
 
-/// A payment to the wallet: the coins it spends by their numbers, the payment
-/// it is built on with the output of that (1 or 2), and what it is worth
+/// A payment to the wallet: the coins it spends by their numbers, the payments
+/// it is built on, each with the output of that (1 or 2), and what it is worth
 /// (nothing: its coin is not held).
 #[derive(Clone, Debug)]
 struct Paid {
     worth: u64,
     coins: Vec<u32>,
-    on: Option<(usize, u32)>,
+    on: Vec<(usize, u32)>,
     proven: bool,
+    /// Its place among the arrivals, those of one place as they are listed;
+    /// `None` where the store has no row of it, only the bundles of what is
+    /// built on it.
+    stood: Option<usize>,
 }
 
 fn paid(worth: u64, coins: &[u32]) -> Paid {
     Paid {
         worth,
         coins: coins.to_vec(),
-        on: None,
+        on: Vec::new(),
         proven: false,
+        stood: Some(0),
     }
 }
 
-/// Every coin the payment `at` stands on, and who spends it: its own and those
-/// of the payments below it, down to a proven one.
-fn line(group: &[Paid], at: usize) -> Vec<(u32, usize)> {
-    let mut spends = Vec::new();
-    let mut next = Some(at);
-    while let Some(by) = next {
-        let one = &group[by];
-        spends.extend(one.coins.iter().map(|coin| (*coin, by)));
-        // The coin of the payment below.
-        let below = |(on, vout)| (100 * vout + u32::try_from(on).unwrap(), by);
-        spends.extend(one.on.map(below));
-        next = one.on.filter(|_| !one.proven).map(|(on, _)| on);
+/// [`paid`], built on output 1 of `parents`.
+fn built(worth: u64, parents: &[usize], coins: &[u32]) -> Paid {
+    Paid {
+        on: parents.iter().map(|on| (*on, 1)).collect(),
+        ..paid(worth, coins)
     }
-    spends
 }
 
-fn conflict(group: &[Paid], a: usize, b: usize) -> bool {
-    let (a, b) = (line(group, a), line(group, b));
-    let two = |(coin, by): &(u32, usize)| b.iter().any(|(c, other)| c == coin && other != by);
-    a.iter().any(two)
+fn proven(one: Paid) -> Paid {
+    Paid {
+        proven: true,
+        ..one
+    }
 }
 
-/// No two of `kept` conflict, and each payment not in `offered` conflicts with
-/// one of them.
-fn passed_over(group: &[Paid], kept: &BTreeSet<usize>, offered: &BTreeSet<usize>) -> bool {
-    let beside = |at: usize| kept.iter().any(|k| *k != at && conflict(group, at, *k));
-    let out = |at: &usize| !offered.contains(at);
-    !kept.iter().any(|at| beside(*at)) && (0..group.len()).filter(out).all(beside)
+/// `group` with its payments arriving in the order `arrivals`.
+fn arriving<const N: usize>(mut group: [Paid; N], arrivals: [usize; N]) -> [Paid; N] {
+    for (place, at) in arrivals.into_iter().enumerate() {
+        group[at].stood = Some(place);
+    }
+    group
 }
 
-/// Every set of some of `group`.
-fn sets(group: &[Paid]) -> impl Iterator<Item = BTreeSet<usize>> {
-    let len = group.len();
-    (0u32..1 << len).map(move |bits| (0..len).filter(|at| bits & (1 << at) != 0).collect())
+/// The payments with a row, in the order of the rows.
+fn arrivals(group: &[Paid]) -> Vec<usize> {
+    let mut rows: Vec<usize> = (0..group.len()).collect();
+    rows.retain(|at| group[*at].stood.is_some());
+    rows.sort_by_key(|at| group[*at].stood);
+    rows
+}
+
+/// Every coin the payment `by` spends, that of a payment below it included.
+fn spends(group: &[Paid], by: usize) -> Vec<u32> {
+    let below = |(on, vout): &(usize, u32)| 100 * vout + u32::try_from(*on).unwrap();
+    let one = &group[by];
+    let coins = one.coins.iter().copied();
+    coins.chain(one.on.iter().map(below)).collect()
+}
+
+/// Puts `at` in `line` after the payments it stands on, down to a proven one.
+fn put(group: &[Paid], at: usize, line: &mut Vec<usize>) {
+    if line.contains(&at) {
+        return;
+    }
+    for (on, _) in group[at].on.iter().filter(|_| !group[at].proven) {
+        put(group, *on, line);
+    }
+    line.push(at);
+}
+
+/// The payment `at` and those it stands on.
+fn line(group: &[Paid], at: usize) -> Vec<usize> {
+    let mut line = Vec::new();
+    put(group, at, &mut line);
+    line
+}
+
+/// Whether two payments of `a` and `b` spend one coin.
+fn conflict(group: &[Paid], a: &[usize], b: &[usize]) -> bool {
+    let two = |(x, y): (&usize, &usize)| {
+        let theirs = spends(group, *y);
+        x != y && spends(group, *x).iter().any(|coin| theirs.contains(coin))
+    };
+    a.iter().any(|x| b.iter().any(|y| two((x, y))))
+}
+
+/// The payments the wallet's coins stand on, in the order they are walked:
+/// `first`, the proven ones, then by arrival, each after what it is built on.
+fn walked(group: &[Paid], first: Option<usize>) -> Vec<usize> {
+    let mut met = Vec::new();
+    for at in arrivals(group) {
+        if group[at].worth > 0 {
+            put(group, at, &mut met);
+        }
+    }
+    let mut order = Vec::new();
+    first.iter().for_each(|at| put(group, *at, &mut order));
+    let of_met = |at: &usize| met.contains(at);
+    let proven = (0..group.len()).filter(|at| group[*at].proven);
+    proven
+        .filter(of_met)
+        .chain(arrivals(group).into_iter().filter(of_met))
+        .for_each(|at| put(group, at, &mut order));
+    order
+}
+
+/// Those of `order` that are kept.
+fn kept(group: &[Paid], order: &[usize]) -> BTreeSet<usize> {
+    let mut kept = BTreeSet::new();
+    for at in order {
+        let beaten = kept.iter().any(|k| conflict(group, &[*at], &[*k]));
+        let stands = group[*at].on.iter().all(|(on, _)| kept.contains(on));
+        if group[*at].proven || (stands && !beaten) {
+            kept.insert(*at);
+        }
+    }
+    kept
 }
 
 fn worth(group: &[Paid], set: &BTreeSet<usize>) -> u64 {
@@ -106,7 +175,8 @@ fn made(group: &[Paid]) -> Made {
     let mut txs: Vec<Transaction> = Vec::new();
     for (at, one) in group.iter().enumerate() {
         let coins = one.coins.iter().map(|coin| spending(maker.txid(), *coin));
-        let on = one.on.map(|(on, vout)| spending(txs[on].txid(), vout));
+        let on = one.on.iter();
+        let on = on.map(|(on, vout)| spending(txs[*on].txid(), *vout));
         // The second output tells two payments apart; it and the third are
         // built on.
         let second = output(1 + u64::try_from(at).unwrap());
@@ -170,10 +240,16 @@ async fn hold(
     }
     let basket = storage.find_or_create_default_basket(user_id).await;
     let basket = basket.unwrap().basket_id;
-    let mut beef = made.proof.clone();
-    for ((at, one), tx) in group.iter().enumerate().zip(&made.txs) {
-        let (txid, raw) = (tx.id(), tx.to_binary());
+    // Each payment's bundle: every one listed before it.
+    let mut bundles = vec![made.proof.clone()];
+    for (tx, at) in made.txs.iter().zip(0..) {
+        let mut next = bundles[at].clone();
+        next.merge_raw_tx(tx.to_binary(), None).unwrap();
+        bundles.push(next);
+    }
+    for (at, (one, tx)) in group.iter().zip(&made.txs).enumerate() {
         if one.proven {
+            let (txid, raw) = (tx.id(), tx.to_binary());
             let height = HEIGHT + 1 + u32::try_from(at).unwrap();
             let path = MerklePath::from_coinbase_txid(tx.txid(), height);
             let root = path.compute_root(None).unwrap().to_string();
@@ -191,6 +267,10 @@ async fn hold(
             .await
             .unwrap();
         }
+    }
+    for at in arrivals(group) {
+        let (one, tx) = (&group[at], &made.txs[at]);
+        let (txid, raw) = (tx.id(), tx.to_binary());
         sqlx::query(
             "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
              version, lock_time, description, txid, raw_tx, proven_tx_id, created_at, updated_at) \
@@ -213,11 +293,10 @@ async fn hold(
         .bind(&txid)
         .bind(if one.proven { "completed" } else { "unmined" })
         .bind(&raw)
-        .bind(beef.to_binary().unwrap())
+        .bind(bundles[at].to_binary().unwrap())
         .execute(storage.writer())
         .await
         .unwrap();
-        beef.merge_raw_tx(raw, None).unwrap();
         if one.worth == 0 {
             continue;
         }
@@ -269,31 +348,46 @@ async fn rows(storage: &StorageSqlx) -> (i64, i64) {
     .unwrap()
 }
 
-/// A payment of `need` by the wallet that holds `group`, the coin of `named`
-/// among its inputs: the payments it spends, or what the refusal says can be
-/// spent. Never built over two spenders of one coin; short of funds, nothing
-/// written and no coin held.
+/// What a payment out names of the wallet's group: a coin among its inputs,
+/// and one its `inputBEEF` brings with what it stands on.
+#[derive(Clone, Copy, Debug, Default)]
+struct Names {
+    input: Option<usize>,
+    brings: Option<usize>,
+}
+
+/// A payment of `need` by the wallet that holds `group`: the payments it
+/// spends, or what the refusal says can be spent. Never built over two
+/// spenders of one coin, nor refused for them; short of funds, nothing written
+/// and no coin held.
 async fn pays(
     (storage, user_id): &(StorageSqlx, i64),
     group: &[Paid],
     need: u64,
-    named: Option<usize>,
+    names: Names,
 ) -> Result<BTreeSet<usize>, u64> {
     let made = made(group);
-    hold(storage, *user_id, group, &made, named).await;
+    hold(storage, *user_id, group, &made, names.input).await;
     let before = rows(storage).await;
     let input = |at: usize| {
         json!({ "outpoint": format!("{}.0", made.txs[at].id()),
             "inputDescription": "a coin", "unlockingScriptLength": 1 })
     };
-    let inputs: Vec<_> = named.into_iter().map(input).collect();
-    let args = serde_json::from_value(json!({
+    let inputs: Vec<_> = names.input.into_iter().map(input).collect();
+    let mut args: CreateActionArgs = serde_json::from_value(json!({
         "description": "a payment out",
         "inputs": inputs,
         "outputs": [{ "lockingScript": "51", "satoshis": need,
             "outputDescription": "the recipient" }],
     }))
     .unwrap();
+    args.input_beef = names.brings.map(|at| {
+        let mut bundle = made.proof.clone();
+        for at in line(group, at) {
+            bundle.merge_raw_tx(made.txs[at].to_binary(), None).unwrap();
+        }
+        bundle.to_binary().unwrap()
+    });
     let answer = create_action_internal(storage, Some(&made.tracker), *user_id, args).await;
     assert!(storage.in_flight_picks().reserved().is_empty());
     match answer {
@@ -314,24 +408,31 @@ async fn pays(
             assert_eq!(rows(storage).await, before, "{group:?}");
             Err(available)
         }
-        Err(other) => panic!("{other:?}: {need} of {group:?}"),
+        Err(other) => panic!("{other}: {need} of {group:?}"),
     }
 }
 
 /// A payment of `need` out of `group` alone.
 async fn once(group: &[Paid], need: u64) -> Result<Vec<usize>, u64> {
-    let answer = pays(&store().await, group, need, None).await;
+    let answer = pays(&store().await, group, need, Names::default()).await;
     answer.map(|spent| spent.into_iter().collect())
 }
 
-/// The one in the middle conflicts with a kept one, and what it alone
-/// conflicted with is spent beside that.
+/// Of three in a row the middle one conflicts with both: where an end stood
+/// first both ends are spent, where the middle stood first it alone is.
 #[tokio::test]
-async fn a_payment_that_conflicts_with_none_that_is_kept_is_spent() {
-    let free = [paid(4_000, &[3]), paid(4_000, &[4]), paid(4_000, &[5])];
-    let mut group = vec![paid(5_000, &[1]), paid(10_000, &[1, 2]), paid(11_000, &[2])];
-    group.extend(free);
+async fn of_three_payments_in_a_row_the_one_that_stood_first_is_kept() {
+    let group = [
+        paid(5_000, &[1]),
+        paid(10_000, &[1, 2]),
+        paid(11_000, &[2]),
+        paid(4_000, &[3]),
+        paid(4_000, &[4]),
+        paid(4_000, &[5]),
+    ];
     assert_eq!(once(&group, 25_000).await, Ok(vec![0, 2, 3, 4, 5]));
+    let middle_first = arriving(group, [1, 0, 2, 3, 4, 5]);
+    assert_eq!(once(&middle_first, 25_000).await, Err(22_000));
 }
 
 #[tokio::test]
@@ -345,48 +446,72 @@ async fn every_second_payment_of_a_chain_is_spent_beside_a_free_one() {
     ];
     assert_eq!(once(&group, 9_400).await, Ok(vec![0, 2, 4]));
     assert_eq!(once(&group, 9_600).await, Err(9_500));
+    // The two between them first: they conflict, and the first of them is
+    // kept with the end it leaves alone.
+    let between_first = arriving(group, [1, 2, 0, 3, 4]);
+    assert_eq!(once(&between_first, 6_600).await, Ok(vec![1, 3, 4]));
+    assert_eq!(once(&between_first, 9_400).await, Err(6_700));
 }
 
 #[tokio::test]
-async fn a_chain_of_four_worth_more_at_each_step_is_spent_from_its_end() {
-    let group = [
-        paid(3_000, &[1]),
-        paid(4_000, &[1, 2]),
-        paid(5_000, &[2, 3]),
-        paid(6_000, &[3]),
-    ];
-    assert_eq!(once(&group, 9_900).await, Ok(vec![1, 3]));
-    assert_eq!(once(&group, 10_100).await, Err(10_000));
-}
-
-#[tokio::test]
-async fn of_a_ring_of_three_the_one_worth_most_is_spent() {
-    let group = [
+async fn of_a_ring_of_three_one_is_kept_and_of_a_ring_of_four_two() {
+    let three = [
         paid(3_000, &[1, 2]),
         paid(4_000, &[2, 3]),
         paid(5_000, &[3, 1]),
     ];
-    assert_eq!(once(&group, 4_900).await, Ok(vec![2]));
-    assert_eq!(once(&group, 5_100).await, Err(5_000));
+    assert_eq!(once(&three, 5_100).await, Err(3_000));
+    let last_first = arriving(three, [2, 0, 1]);
+    assert_eq!(once(&last_first, 5_100).await, Err(5_000));
+
+    let four = [
+        paid(6_000, &[1, 2]),
+        paid(5_000, &[2, 3]),
+        paid(4_000, &[3, 4]),
+        paid(3_000, &[4, 1]),
+    ];
+    assert_eq!(once(&four, 9_900).await, Ok(vec![0, 2]));
+    assert_eq!(once(&four, 10_100).await, Err(10_000));
+    let second_first = arriving(four, [1, 0, 2, 3]);
+    assert_eq!(once(&second_first, 8_100).await, Err(8_000));
 }
 
-/// Whatever the others are worth, the proven one has its coins, and so has the
-/// one the call names; what only a payment passed over conflicted with is
-/// spent.
 #[tokio::test]
-async fn a_proven_payment_and_a_named_one_inside_a_chain_are_kept() {
+async fn of_two_payments_worth_the_same_the_one_that_stood_first_is_spent() {
+    let group = [paid(3_000, &[1]), paid(3_000, &[1]), paid(4_000, &[2])];
+    assert_eq!(once(&group, 6_900).await, Ok(vec![0, 2]));
+    let second_first = arriving(group, [1, 0, 2]);
+    assert_eq!(once(&second_first, 6_900).await, Ok(vec![1, 2]));
+    assert_eq!(once(&second_first, 7_100).await, Err(7_000));
+}
+
+/// Though the others stood first, the proven one has its coins, and so has the
+/// one the call names or its bundle brings; what only a payment passed over
+/// conflicted with is spent.
+#[tokio::test]
+async fn a_proven_payment_and_a_named_or_brought_one_inside_a_chain_are_kept() {
     let mut group = [
         paid(5_000, &[1]),
         paid(1_000, &[1, 2]),
         paid(4_000, &[2, 3]),
         paid(3_000, &[3]),
     ];
-    let named = pays(&store().await, &group, 3_900, Some(1)).await;
-    assert_eq!(named, Ok(BTreeSet::from([1, 3])));
-    // At once with all the others, and one after another.
-    for need in [4_100, 12_500] {
-        let short = pays(&store().await, &group, need, Some(1)).await;
-        assert_eq!(short, Err(4_000));
+    let named = Names {
+        input: Some(1),
+        ..Names::default()
+    };
+    let brought = Names {
+        brings: Some(1),
+        ..Names::default()
+    };
+    for names in [named, brought] {
+        let covered = pays(&store().await, &group, 3_900, names).await;
+        assert_eq!(covered, Ok(BTreeSet::from([1, 3])));
+        // At once with all the others, and one after another.
+        for need in [4_100, 12_500] {
+            let short = pays(&store().await, &group, need, names).await;
+            assert_eq!(short, Err(4_000));
+        }
     }
     group[1].proven = true;
     assert_eq!(once(&group, 3_900).await, Ok(vec![1, 3]));
@@ -395,42 +520,117 @@ async fn a_proven_payment_and_a_named_one_inside_a_chain_are_kept() {
     }
 }
 
-/// The first, whose own coin the wallet does not hold, is worth most by the two
-/// payments built on it, and both of them lose a coin to others: it is spent by
-/// nothing, and wins nothing.
+/// The payment at 2, its coin not held, is built on by two that lose a coin
+/// each to others. It holds its own coin all the same where it stood before
+/// the last one, whose coin waits.
 #[tokio::test]
-async fn a_payment_none_of_whose_coins_can_be_spent_wins_nothing() {
+async fn a_payment_none_of_whose_coins_can_be_spent_keeps_the_coin_it_had_first() {
     let mut group = [
-        paid(0, &[1]),
-        paid(2_500, &[2]),
-        paid(2_400, &[3]),
-        paid(4_500, &[1]),
         paid(2_600, &[2]),
         paid(2_700, &[3]),
+        paid(0, &[1]),
+        built(2_500, &[2], &[2]),
+        built(2_400, &[2], &[3]),
+        paid(4_500, &[1]),
     ];
-    group[1].on = Some((0, 1));
-    group[2].on = Some((0, 2));
-    assert_eq!(once(&group, 9_700).await, Ok(vec![3, 4, 5]));
-    assert_eq!(once(&group, 14_400).await, Err(9_800));
+    group[4].on = vec![(2, 2)];
+    assert_eq!(once(&group, 12_000).await, Err(5_300));
+    let last_first = arriving(group, [5, 0, 1, 2, 3, 4]);
+    assert_eq!(once(&last_first, 12_000).await, Err(9_800));
 }
 
-/// WHAT THE ORDER DOES NOT FIND: the one worth most is kept, though the two it
-/// conflicts with are worth more together. No search is made for them.
+/// The payment at 3 stands on a proven one and on the one at 2, whose rival at
+/// 4 has a payment built on it that loses its own coin. The one at 1 spends
+/// the coin the proven one has: it is passed over whatever becomes of them.
 #[tokio::test]
-async fn two_payments_worth_more_together_than_the_one_kept_are_not_searched_for() {
+async fn a_rival_of_a_proven_payment_is_never_kept_beside_what_is_built_on_that() {
     let group = [
-        paid(6_000, &[1]),
+        proven(paid(0, &[1])),
+        paid(3_200, &[1]),
+        paid(0, &[2]),
+        built(3_000, &[0, 2], &[]),
+        paid(0, &[2]),
+        built(3_600, &[4], &[3]),
+        paid(3_700, &[3]),
+        paid(1_200, &[5]),
+    ];
+    assert_eq!(once(&group, 7_000).await, Ok(vec![3, 6, 7]));
+    assert_eq!(once(&group, 8_000).await, Err(7_900));
+    let rival_first = arriving(group, [0, 1, 4, 5, 2, 3, 6, 7]);
+    assert_eq!(once(&rival_first, 7_000).await, Err(4_800));
+}
+
+#[tokio::test]
+async fn of_two_built_on_a_proven_payment_and_on_one_not_held_the_first_is_kept() {
+    let group = [
+        proven(paid(0, &[1])),
+        paid(3_000, &[1]),
+        built(2_000, &[0], &[4]),
+        paid(0, &[4]),
+        built(2_500, &[3], &[2]),
+        paid(2_600, &[2]),
+        paid(2_000, &[5]),
+    ];
+    assert_eq!(once(&group, 5_600).await, Ok(vec![2, 5, 6]));
+    assert_eq!(once(&group, 7_000).await, Err(6_600));
+    let others_first = arriving(group, [0, 1, 3, 4, 2, 5, 6]);
+    assert_eq!(once(&others_first, 5_600).await, Err(4_500));
+}
+
+/// The payment at 2 stands on a proven one and on one the store holds no row
+/// of, or a later row: that one stood when the payment built on it came.
+#[tokio::test]
+async fn a_parent_stands_from_when_the_first_built_on_it_came() {
+    let mut group = [
+        proven(paid(0, &[1])),
+        paid(0, &[2]),
+        built(3_000, &[0, 1], &[]),
+        paid(3_100, &[2]),
+        paid(4_000, &[3]),
+    ];
+    let (child_and_free, rival_and_free) = (7_000, 7_100);
+    for (parent, child, rival, left) in [
+        (None, 1, 2, child_and_free),
+        (None, 2, 1, rival_and_free),
+        (Some(3), 1, 2, child_and_free),
+        (Some(3), 2, 1, rival_and_free),
+        (Some(1), 3, 2, child_and_free),
+    ] {
+        group[1].stood = parent;
+        group[2].stood = Some(child);
+        group[3].stood = Some(rival);
+        assert_eq!(once(&group, 7_200).await, Err(left), "{group:?}");
+    }
+}
+
+/// The pick comes to the last and to the middle one, and the middle one stood
+/// first; the one it has not come to stood before both and has the middle
+/// one's coin, so the last is given back.
+#[tokio::test]
+async fn a_payment_passed_over_for_one_that_has_lost_its_coin_is_spent() {
+    let group = [paid(5_000, &[1]), paid(3_000, &[1, 2]), paid(40_000, &[2])];
+    assert_eq!(once(&group, 40_600).await, Ok(vec![0, 2]));
+    assert_eq!(once(&group, 45_100).await, Err(45_000));
+}
+
+/// WHAT THE ORDER DOES NOT FIND: the one that stood first is kept, though the
+/// two it conflicts with cover more together. No search is made for them.
+#[tokio::test]
+async fn two_payments_that_cover_more_than_the_one_kept_are_not_searched_for() {
+    let group = [
         paid(10_000, &[1, 2]),
+        paid(6_000, &[1]),
         paid(6_000, &[2]),
         paid(1_000, &[3]),
     ];
     assert_eq!(once(&group, 11_500).await, Err(11_000));
-    assert_eq!(once(&group, 10_800).await, Ok(vec![1, 3]));
+    assert_eq!(once(&group, 10_800).await, Ok(vec![0, 3]));
 }
 
-/// Up to six payments, most of them linked: by a coin they share, or one built
-/// on another. No two proven ones conflict, and a proven one stands on proven
-/// ones.
+/// Up to six payments in any order of arrival, most of them linked: by a coin
+/// they share, or one built on others. Of some the wallet does not hold the
+/// coin, and of some of those the store has no row; any may be proven, and no
+/// two proven ones conflict.
 fn a_group(rng: &mut StdRng) -> Vec<Paid> {
     let mut group: Vec<Paid> = Vec::new();
     for at in 0..rng.gen_range(2..=6) {
@@ -439,22 +639,32 @@ fn a_group(rng: &mut StdRng) -> Vec<Paid> {
             coins.insert(rng.gen_range(0..6));
         }
         let coins: Vec<u32> = coins.into_iter().collect();
-        let on = rng.gen_bool(0.2) && at > 0;
-        group.push(Paid {
-            on: on.then(|| (rng.gen_range(0..at), rng.gen_range(1..=2))),
-            ..paid(rng.gen_range(1_000..12_000), &coins)
-        });
-        let below = group[at].on.is_none_or(|(on, _)| group[on].proven);
-        let proven = |other: usize| group[other].proven && conflict(&group, at, other);
-        group[at].proven = below && !(0..at).any(proven) && rng.gen_bool(0.15);
+        let mut one = paid(rng.gen_range(1_000..12_000), &coins);
+        for _ in 0..2 {
+            if at > 0 && rng.gen_bool(0.25) {
+                let on = rng.gen_range(0..at);
+                one.on.retain(|(other, _)| *other != on);
+                one.on.push((on, rng.gen_range(1..=2)));
+            }
+        }
+        one.stood = Some(rng.gen_range(0..100));
+        if rng.gen_bool(0.25) {
+            one.worth = 0;
+            one.stood = one.stood.filter(|_| rng.gen_bool(0.5));
+        }
+        group.push(one);
+        group[at].proven = true;
+        let proven = |other: usize| group[other].proven && conflict(&group, &[at], &[other]);
+        group[at].proven = !(0..at).any(proven) && rng.gen_bool(0.2);
     }
     group
 }
 
-/// What the pick keeps of the whole group at once.
-fn kept_of(group: &[Paid], made: &Made) -> BTreeSet<usize> {
+/// What the pick keeps of the whole group, all its coins met at once.
+fn kept_at_once(group: &[Paid], made: &Made) -> BTreeSet<usize> {
     let mut bundle = made.proof.clone();
-    for (at, tx) in made.txs.iter().enumerate() {
+    for at in walked(group, None) {
+        let tx = &made.txs[at];
         let height = HEIGHT + 1 + u32::try_from(at).unwrap();
         let path = MerklePath::from_coinbase_txid(tx.txid(), height);
         let bump = group[at].proven.then(|| bundle.merge_bump(path));
@@ -462,81 +672,101 @@ fn kept_of(group: &[Paid], made: &Made) -> BTreeSet<usize> {
     }
     let mut spends = CoinSpends::default();
     spends.add_held(&bundle).unwrap();
-    let coins: Vec<AllocatedChangeInput> = made
-        .txs
-        .iter()
-        .zip(0..)
-        .map(|(tx, output_id)| AllocatedChangeInput {
-            output_id,
-            satoshis: tx.outputs()[0].satoshis.unwrap(),
-            txid: tx.id(),
-            vout: 0,
-            locking_script: Vec::new(),
-            derivation_prefix: None,
-            derivation_suffix: None,
-            sender_identity_key: None,
-            received: true,
+    let held = (0..group.len()).filter(|at| group[*at].worth > 0);
+    let coins: Vec<AllocatedChangeInput> = held
+        .map(|at| AllocatedChangeInput {
+            output_id: i64::try_from(at).unwrap(),
+            txid: made.txs[at].id(),
+            ..AllocatedChangeInput::default()
         })
         .collect();
-    let picked: Vec<&AllocatedChangeInput> = coins.iter().collect();
     let mut rivals = Rivals::default();
-    rivals.pass_over(&spends, &[], &picked);
+    rivals.meet(&spends, &coins);
+    for (at, row) in arrivals(group).into_iter().zip(1..) {
+        let by = *made.txs[at].txid().as_wire_bytes();
+        rivals.stood.insert(by, row);
+    }
+    rivals.pass_over(&[]);
     let passed: HashSet<i64> = rivals.passed().collect();
     let kept = coins.iter().filter(|c| !passed.contains(&c.output_id));
     kept.map(|c| usize::try_from(c.output_id).unwrap())
         .collect()
 }
 
-/// 800 made groups of the fixed `seed`.
+/// 1,000 made groups of the fixed `seed`.
 async fn any_linked_payments(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let store = store().await;
     let (mut paid_out, mut short, mut linked) = (0, 0, 0);
-    for round in 0..800 {
+    for round in 0..1_000 {
         let group = a_group(&mut rng);
-        let kept = kept_of(&group, &made(&group));
         let case = format!("{round}: {group:?}");
-        assert!(passed_over(&group, &kept, &kept), "{kept:?} of {case}");
-        linked += i32::from(kept.len() < group.len());
+        let order = walked(&group, None);
+        let stay = kept(&group, &order);
+        let mut coins: BTreeSet<usize> = (0..group.len()).collect();
+        coins.retain(|at| group[*at].worth > 0);
+        let taken: BTreeSet<usize> = coins.intersection(&stay).copied().collect();
+        assert_eq!(kept_at_once(&group, &made(&group)), taken, "{case}");
+        // No two that are kept spend one coin; one passed over, or something
+        // it stands on, spends a coin of one kept that stood before that.
+        let stay: Vec<usize> = stay.into_iter().collect();
+        assert!(!conflict(&group, &stay, &stay), "{case}");
+        let place = |at: &usize| order.iter().position(|other| other == at);
+        let beaten = |at: &usize| {
+            let first = |k: &&usize| group[**k].proven || place(k) < place(at);
+            let mut before = stay.iter().filter(first);
+            before.any(|k| conflict(&group, &[*at], &[*k]))
+        };
+        for passed in coins.difference(&taken) {
+            assert!(line(&group, *passed).iter().any(beaten), "{passed} {case}");
+        }
+        linked += i32::from(taken.len() < coins.len());
 
-        let all = worth(&group, &(0..group.len()).collect());
-        let need = rng.gen_range(all / 4..=all);
-        match pays(&store, &group, need, None).await {
-            Ok(_) => paid_out += 1,
+        // One of five names a coin that no proven payment is against.
+        let named = rng.gen_range(0..group.len());
+        let of_named = line(&group, named);
+        let mut mined: Vec<usize> = (0..group.len()).collect();
+        mined.retain(|at| group[*at].proven);
+        let free = group[named].worth > 0
+            && !conflict(&group, &of_named, &of_named)
+            && !conflict(&group, &of_named, &mined);
+        let names = Names {
+            input: (free && rng.gen_bool(0.3)).then_some(named),
+            ..Names::default()
+        };
+        let all = worth(&group, &coins);
+        let need = rng.gen_range(all / 4..=all).max(1);
+        let covers = worth(&group, &kept(&group, &walked(&group, names.input)));
+        match pays(&store, &group, need, names).await {
+            Ok(spent) => {
+                paid_out += 1;
+                assert!(names.input.is_none_or(|at| spent.contains(&at)), "{case}");
+            }
             Err(available) => {
                 short += 1;
+                // What is kept is short; or all the coins together are, and no
+                // two were ever set side by side.
+                let figure = available == covers || available == all;
+                assert!(figure, "{available} of {covers}, {names:?}, {case}");
                 assert!(available < need + 300, "{available} covers {need}: {case}");
-                assert!(
-                    worth(&group, &kept) < need + 300,
-                    "{kept:?} covers {need}: {case}"
-                );
-                // What is offered to the end: each payment out of it conflicts
-                // with one of those in it that can be spent together.
-                let mut offered = sets(&group).filter(|set| worth(&group, set) == available);
-                let holds = |offered: BTreeSet<usize>| {
-                    let within = |kept: &BTreeSet<usize>| kept.is_subset(&offered);
-                    let mut kept = sets(&group).filter(within);
-                    kept.any(|kept| passed_over(&group, &kept, &offered))
-                };
-                assert!(offered.any(holds), "{available}: {case}");
             }
         }
     }
     println!("GROUPS {linked} with one passed over; {paid_out} paid, {short} short");
-    assert!(paid_out > 150 && short > 150 && linked > 300);
+    assert!(paid_out > 200 && short > 200 && linked > 300);
 }
 
 #[tokio::test]
-async fn of_any_linked_payments_what_is_kept_is_apart_and_whole() {
+async fn of_any_linked_payments_the_first_that_stood_are_kept() {
     any_linked_payments(1_086).await;
 }
 
 #[tokio::test]
-async fn of_any_other_linked_payments_what_is_kept_is_apart_and_whole() {
+async fn of_any_other_linked_payments_the_first_that_stood_are_kept() {
     any_linked_payments(1_087).await;
 }
 
 #[tokio::test]
-async fn of_a_third_draw_of_linked_payments_what_is_kept_is_apart_and_whole() {
+async fn of_a_third_draw_of_linked_payments_the_first_that_stood_are_kept() {
     any_linked_payments(1_088).await;
 }
