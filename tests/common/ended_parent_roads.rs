@@ -1,0 +1,478 @@
+//! THE ROADS OF AN ACTION over a store in which a payment C stands on the
+//! ended P (`ended_parent.rs`), each run whole over a store of its own and
+//! told in words: what the call answered, what its caller was handed, what
+//! the store then says of the action, the coins it holds, and every call made
+//! of the services.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bsv_rs::primitives::{to_base64, PrivateKey};
+use bsv_rs::script::template::{SignOutputs, SigningContext};
+use bsv_rs::script::templates::P2PKH;
+use bsv_rs::script::Script;
+use bsv_rs::transaction::{Beef, Transaction, TransactionInput};
+use bsv_rs::wallet::*;
+use bsv_rs::Txid;
+use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet};
+
+use super::standing::*;
+
+/// A satoshi figure one good coin covers, one that only C's change covers, and
+/// one that takes every coin of the store.
+pub const SMALL: u64 = 1_000;
+pub const LARGE: u64 = 5_000;
+pub const ALL: u64 = 20_000;
+
+/// The larger of C's two coins of change, and the good coin.
+pub const OF_C: i64 = 7;
+pub const OF_G: i64 = 8;
+
+/// The coin of C's that a scene keeps in a basket, by its row.
+pub const KEPT: i64 = 6;
+
+/// Keeps one of C's coins in a basket of its own: an output that is no change,
+/// which an action spends by naming it.
+pub const KEEP: &str =
+    "INSERT INTO output_baskets (basket_id, user_id, name) VALUES (9, 1, 'kept'); \
+     UPDATE outputs SET change = 0, basket_id = 9, purpose = '', provided_by = 'you' \
+     WHERE output_id = 6;";
+
+/// A wallet over the store, and the names its transactions go by.
+pub struct Run {
+    pub store: StorageSqlx,
+    pub w: W,
+}
+
+/// What a caller was handed.
+#[derive(Default)]
+pub struct Made {
+    pub answer: String,
+    pub txid: Option<String>,
+    pub reference: Option<String>,
+}
+
+pub fn root() -> PrivateKey {
+    PrivateKey::from_hex(&"11".repeat(32)).unwrap()
+}
+
+/// The action's arguments: `satoshis` out, and the three words a host sets.
+pub fn args(satoshis: u64, no_send: bool, sign: bool, delayed: bool) -> CreateActionArgs {
+    let mut args = payment_of(satoshis, no_send, sign);
+    args.labels = None;
+    args.options.as_mut().unwrap().accept_delayed_broadcast = Some(delayed);
+    args
+}
+
+/// The arguments of a host that sets no option.
+pub fn plain(satoshis: u64) -> CreateActionArgs {
+    let mut args = args(satoshis, false, true, false);
+    args.options = None;
+    args
+}
+
+impl Run {
+    pub async fn over(store: StorageSqlx) -> Self {
+        let w: W = Wallet::new(Some(root()), store.clone(), unspent())
+            .await
+            .unwrap();
+        store.set_chain_tracker(Arc::new(Headers)).await;
+        MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
+            .await
+            .unwrap();
+        Self { store, w }
+    }
+
+    /// Each transaction's txid and its name: FUND, P, C and G, then T1, T2, ...
+    async fn names(&self) -> BTreeMap<String, String> {
+        let rows: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT txid FROM transactions ORDER BY transaction_id")
+                .fetch_all(self.store.pool())
+                .await
+                .unwrap();
+        let name = |at: usize| match at {
+            0..=3 => ["FUND", "P", "C", "G"][at].to_string(),
+            _ => format!("T{}", at - 3),
+        };
+        let named = rows.into_iter().enumerate();
+        named
+            .filter_map(|(at, txid)| Some((txid?, name(at))))
+            .collect()
+    }
+
+    /// `text` with each txid the store holds as its name.
+    pub async fn told(&self, text: &str) -> String {
+        let names = self.names().await;
+        let told = names.iter();
+        told.fold(text.to_string(), |text, (txid, name)| {
+            text.replace(txid, name)
+        })
+    }
+
+    async fn error(&self, e: bsv_rs::Error) -> String {
+        let text = match e {
+            bsv_rs::Error::WalletRefusal { class, message } => format!("{class:?}: {message}"),
+            bsv_rs::Error::AbortAccepted(kept) => {
+                format!("AbortAccepted {:?}: {}", kept.class, kept.message)
+            }
+            bsv_rs::Error::WalletFault(fault) => format!("{:?}: {}", fault.family, fault.message),
+            e => format!("{e:?}"),
+        };
+        self.told(&text).await
+    }
+
+    /// The transactions the bundle `beef` carries whole.
+    async fn carried(&self, beef: &[u8]) -> String {
+        let beef = Beef::from_binary(beef).unwrap();
+        let names = self.names().await;
+        let whole = beef.txs().iter().filter(|tx| !tx.is_txid_only());
+        let whole = whole.map(|tx| tx.txid().to_string());
+        let whole: BTreeSet<String> = whole.map(|txid| names[&txid].clone()).collect();
+        whole.into_iter().collect::<Vec<_>>().join("+")
+    }
+
+    fn sent(results: &Option<Vec<SendWithResult>>) -> String {
+        let results = results.iter().flatten();
+        let words: Vec<String> = results.map(|r| format!("{:?}", r.status)).collect();
+        words.join(",").to_lowercase()
+    }
+
+    pub async fn create(&self, args: CreateActionArgs) -> Made {
+        let made = self.w.create_action(args, APP).await;
+        self.made(made).await
+    }
+
+    pub async fn offering(&self, args: CreateActionArgs, offer: &[i64], must: &[i64]) -> Made {
+        let made = self.w.create_action_offering(args, APP, offer, must).await;
+        self.made(made).await
+    }
+
+    async fn made(&self, made: bsv_rs::Result<CreateActionResult>) -> Made {
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => {
+                let answer = self.error(e).await;
+                return Made {
+                    answer,
+                    ..Made::default()
+                };
+            }
+        };
+        if let Some(signable) = made.signable_transaction {
+            return Made {
+                answer: "an unsigned template".to_string(),
+                txid: None,
+                reference: Some(to_base64(&signable.reference)),
+            };
+        }
+        let mut answer = match (&made.tx, &made.beef) {
+            (Some(raw), Some(beef)) => {
+                let tx = Transaction::from_binary(raw).unwrap().id();
+                let (tx, carried) = (self.told(&tx).await, self.carried(beef).await);
+                format!("SIGNED BYTES of {tx}, a BEEF of {carried}")
+            }
+            (None, None) => "no bytes".to_string(),
+            _ => unreachable!("the bytes and their BEEF go together"),
+        };
+        let sent = Self::sent(&made.send_with_results);
+        if !sent.is_empty() {
+            answer.push_str(&format!(", sendWith {sent}"));
+        }
+        Made {
+            answer,
+            txid: made.txid.map(|txid| txid.to_string()),
+            reference: None,
+        }
+    }
+
+    /// Signs a template, the caller's own input 0 with `script` where given.
+    pub async fn sign(
+        &self,
+        made: &Made,
+        no_send: Option<bool>,
+        delayed: Option<bool>,
+        script: Option<Vec<u8>>,
+    ) -> String {
+        let Some(reference) = made.reference.clone() else {
+            return "nothing to sign".to_string();
+        };
+        let spend = script.map(|unlocking_script| SignActionSpend {
+            unlocking_script,
+            sequence_number: None,
+        });
+        let args = SignActionArgs {
+            spends: spend.into_iter().map(|spend| (0, spend)).collect(),
+            reference,
+            options: Some(SignActionOptions {
+                accept_delayed_broadcast: delayed,
+                return_txid_only: None,
+                no_send,
+                send_with: None,
+            }),
+        };
+        match self.w.sign_action(args, APP).await {
+            Ok(signed) => {
+                let carried = self.carried(&signed.tx.unwrap()).await;
+                let bytes = format!("SIGNED BYTES, a BEEF of {carried}");
+                let sent = Self::sent(&signed.send_with_results);
+                match sent.is_empty() {
+                    true => bytes,
+                    false => format!("{bytes}, sendWith {sent}"),
+                }
+            }
+            Err(e) => self.error(e).await,
+        }
+    }
+
+    /// A later call that names `made` in `sendWith` and makes nothing itself.
+    pub async fn send_with(&self, made: &Made, delayed: bool) -> String {
+        let Some(txid) = &made.txid else {
+            return "nothing to send".to_string();
+        };
+        let mut args = args(SMALL, false, true, delayed);
+        args.outputs = None;
+        let options = args.options.as_mut().unwrap();
+        options.send_with = Some(vec![Txid::from_hex(txid).unwrap()]);
+        self.create(args).await.answer
+    }
+
+    pub async fn abort(&self, reference: &str) -> String {
+        let reference = reference.to_string();
+        match self
+            .w
+            .abort_action(AbortActionArgs { reference }, APP)
+            .await
+        {
+            Ok(_) => "granted".to_string(),
+            Err(e) => self.error(e).await,
+        }
+    }
+
+    /// The abort of the newest action.
+    pub async fn abort_last(&self) -> String {
+        let last = "SELECT reference FROM transactions WHERE transaction_id > 4 \
+                    ORDER BY transaction_id DESC LIMIT 1";
+        let last: Option<String> = sqlx::query_scalar(last)
+            .fetch_optional(self.store.pool())
+            .await
+            .unwrap();
+        match last {
+            Some(reference) => self.abort(&reference).await,
+            None => "nothing to abort".to_string(),
+        }
+    }
+
+    /// Each action of this version: its word, its request's, and the coins it
+    /// holds, each by its maker's name and its output.
+    pub async fn stands(&self) -> String {
+        let names = "CASE maker.transaction_id WHEN 1 THEN 'FUND' WHEN 2 THEN 'P' WHEN 3 THEN 'C' \
+                     WHEN 4 THEN 'G' ELSE 'T' || (maker.transaction_id - 4) END";
+        let sql = format!(
+            "SELECT 'T' || (t.transaction_id - 4) || ' ' || t.status || '/' || \
+             COALESCE((SELECT r.status FROM proven_tx_reqs r WHERE r.txid = t.txid), 'none') \
+             || ' holds ' || COALESCE((SELECT group_concat(coin, ' ') FROM \
+               (SELECT {names} || '.' || o.vout AS coin FROM outputs o \
+                JOIN transactions maker ON maker.transaction_id = o.transaction_id \
+                WHERE o.spent_by = t.transaction_id ORDER BY o.output_id)), 'nothing') \
+             FROM transactions t WHERE t.transaction_id > 4 ORDER BY t.transaction_id"
+        );
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(self.store.pool())
+            .await
+            .unwrap();
+        match rows.is_empty() {
+            true => "no action".to_string(),
+            false => rows.join("; "),
+        }
+    }
+
+    /// Every call made of the services since the last time this was asked, by
+    /// its name, how often.
+    pub fn calls(&self) -> String {
+        let mut calls: BTreeMap<String, usize> = BTreeMap::new();
+        for call in self.w.services().call_history() {
+            *calls.entry(call.method).or_default() += 1;
+        }
+        self.w.services().reset_history();
+        let calls: Vec<String> = calls
+            .iter()
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect();
+        match calls.is_empty() {
+            true => "no call".to_string(),
+            false => calls.join(", "),
+        }
+    }
+
+    /// The answer, the store and the calls, as one row.
+    pub async fn row(&self, road: &str, answer: &str) -> String {
+        format!(
+            "{road}: {answer} | {} | {}",
+            self.stands().await,
+            self.calls()
+        )
+    }
+
+    /// A send pass, an hour on.
+    pub async fn send_pass(&self) -> String {
+        pass(&self.store, 60).await;
+        match self.store.send_waiting_transactions(Duration::ZERO).await {
+            Ok(None) => "nothing due".to_string(),
+            Ok(Some(done)) => {
+                let results = done.send_with_results.into_iter().flatten();
+                let words: Vec<String> = results.map(|r| r.status).collect();
+                format!("sent [{}]", words.join(","))
+            }
+            Err(e) => self.told(&e.to_string()).await,
+        }
+    }
+
+    /// The status review the monitor runs.
+    pub async fn review(&self) -> String {
+        match MonitorStorage::review_status(&self.store).await {
+            Ok(_) => "reviewed".to_string(),
+            Err(e) => self.told(&e.to_string()).await,
+        }
+    }
+
+    /// The monitor's age-out of what is not signed or not processed, a day on.
+    pub async fn age_out(&self) -> String {
+        pass(&self.store, 24 * 60).await;
+        match self.store.abort_abandoned(Duration::from_secs(3_600)).await {
+            Ok(_) => "aged out".to_string(),
+            Err(e) => self.told(&e.to_string()).await,
+        }
+    }
+
+    /// The kept coin, its row's own script and derivation read, as an input
+    /// the caller names; signed `NONE|ANYONECANPAY`, which commits to it alone.
+    pub async fn kept(&self, signed: bool) -> (CreateActionInput, Vec<u8>) {
+        type Row = (String, u32, i64, Vec<u8>, String, String);
+        let (txid, vout, satoshis, lock, prefix, suffix): Row = sqlx::query_as(
+            "SELECT txid, vout, satoshis, locking_script, derivation_prefix, derivation_suffix \
+             FROM outputs WHERE output_id = ?",
+        )
+        .bind(KEPT)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        let protocol = Protocol::new(SecurityLevel::Counterparty, "3241645161d8");
+        let key = KeyDeriver::new(Some(root()));
+        let key = key.derive_private_key(
+            &protocol,
+            &format!("{prefix} {suffix}"),
+            &Counterparty::Self_,
+        );
+        let txid = Txid::from_hex(&txid).unwrap();
+        let mut draft = Transaction::new();
+        let input = TransactionInput::new(txid, vout);
+        draft.inputs_mut().push(input);
+        let raw = draft.to_binary();
+        let lock = Script::from_binary(&lock).unwrap();
+        let context = SigningContext::new(&raw, 0, satoshis.unsigned_abs(), &lock);
+        let unlock = P2PKH::unlock(&key.unwrap(), SignOutputs::None, true);
+        let script = unlock.sign(&context).unwrap().to_binary();
+        let input = CreateActionInput {
+            outpoint: Outpoint::new(txid, vout),
+            input_description: "a coin kept".into(),
+            unlocking_script: signed.then(|| script.clone()),
+            unlocking_script_length: (!signed).then_some(108),
+            sequence_number: None,
+        };
+        (input, script)
+    }
+
+    /// The payment of 7,700 that the kept coin, 7,831, covers whole.
+    pub async fn naming_the_kept(
+        &self,
+        no_send: bool,
+        signed: bool,
+        delayed: bool,
+    ) -> (Made, Vec<u8>) {
+        let (input, script) = self.kept(signed).await;
+        let mut args = args(7_700, no_send, true, delayed);
+        args.inputs = Some(vec![input]);
+        (self.create(args).await, script)
+    }
+
+    /// ONE ROAD WHOLE: the action of `satoshis`, what follows it on that road,
+    /// the abort of what it left and the next `noSend` action of 1,000; a row
+    /// each.
+    pub async fn road(&self, road: &str, satoshis: u64) -> Vec<String> {
+        let made = match road {
+            "noSend" | "noSend, sendWith" | "noSend, sendWith later" => {
+                self.create(args(satoshis, true, true, false)).await
+            }
+            "unsigned noSend" => self.create(args(satoshis, true, false, false)).await,
+            "unsigned" => self.create(args(satoshis, false, false, false)).await,
+            "default" => self.create(plain(satoshis)).await,
+            "delayed" => self.create(args(satoshis, false, true, true)).await,
+            "must spend noSend" | "must spend" => {
+                let args = args(satoshis, road.ends_with("noSend"), true, false);
+                self.offering(args, &[KEPT, OF_C, OF_G], &[OF_C]).await
+            }
+            _ => unreachable!("{road}"),
+        };
+        let mut rows = vec![self.row(road, &made.answer).await];
+        match road {
+            "noSend, sendWith" => {
+                let sent = self.send_with(&made, false).await;
+                rows.push(self.row("- sendWith", &sent).await);
+            }
+            "noSend, sendWith later" => {
+                let sent = self.send_with(&made, true).await;
+                rows.push(self.row("- sendWith", &sent).await);
+            }
+            "unsigned" | "unsigned noSend" => {
+                let no_send = (road == "unsigned noSend").then_some(true);
+                let signed = self.sign(&made, no_send, None, None).await;
+                rows.push(self.row("- sign", &signed).await);
+            }
+            _ => {}
+        }
+        if ["noSend", "noSend, sendWith later", "delayed"].contains(&road) {
+            self.passes(&mut rows).await;
+        }
+        let ended = self.abort_last().await;
+        rows.push(self.row("- abort", &ended).await);
+        let next = self.create(args(SMALL, true, true, false)).await.answer;
+        rows.push(self.row("- next", &next).await);
+        rows
+    }
+
+    /// What the monitor runs: two send passes, the status review, the age-out.
+    async fn passes(&self, rows: &mut Vec<String>) {
+        for _ in 0..2 {
+            let sent = self.send_pass().await;
+            rows.push(self.row("- send pass", &sent).await);
+        }
+        let reviewed = self.review().await;
+        rows.push(self.row("- review", &reviewed).await);
+        let aged = self.age_out().await;
+        rows.push(self.row("- age-out", &aged).await);
+    }
+
+    /// ONE ROAD OF THE KEPT COIN, named in `inputs`, whole.
+    pub async fn kept_road(&self, road: &str) -> Vec<String> {
+        let signed = !road.contains("unsigned");
+        let (no_send, delayed) = (road.contains("noSend"), road.contains("delayed"));
+        let (made, script) = self.naming_the_kept(no_send, signed, delayed).await;
+        let mut rows = vec![self.row(road, &made.answer).await];
+        if !signed {
+            let signed = self.sign(&made, None, None, Some(script)).await;
+            rows.push(self.row("- sign", &signed).await);
+        }
+        if no_send && signed {
+            let sent = self.send_with(&made, true).await;
+            rows.push(self.row("- sendWith", &sent).await);
+        }
+        if signed && (no_send || delayed) {
+            self.passes(&mut rows).await;
+        }
+        let ended = self.abort_last().await;
+        rows.push(self.row("- abort", &ended).await);
+        rows
+    }
+}

@@ -8,7 +8,9 @@ use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts::{self, IS_COIN};
-use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
+use crate::storage::sqlx::contested_change::{
+    free_change_over, leaving_out, withheld_change_on, ANY_RECORD,
+};
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::{self, fits, get};
@@ -16,7 +18,7 @@ use bsv_rs::transaction::beef_stream::Hash32;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 // #295: the reference's managed-change filters, its WHERE at ts-stack edf6e03
 // `StorageKnex.allocateChangeInput` 2241-2250 (`o.type`, `o.change`,
@@ -54,22 +56,25 @@ pub(super) async fn count_change_inputs(
     user_id: i64,
     basket_id: i64,
 ) -> Result<usize> {
-    count_change_inputs_under_rule(conn, user_id, basket_id, ReceivedRule::default()).await
+    count_change_inputs_under_rule(conn, user_id, basket_id, ReceivedRule::default(), &[]).await
 }
 
 /// Counts change inputs eligible under this action's received rule: only
 /// coins the store holds as spendable, whether or not the action accepts
-/// delayed broadcast, as the pick takes them.
+/// delayed broadcast, as the pick takes them, but `over_failed`, those the
+/// pre-check found to stand on a failed payment.
 pub(super) async fn count_change_inputs_under_rule(
     conn: &mut SqliteConnection,
     user_id: i64,
     basket_id: i64,
     rule: ReceivedRule,
+    over_failed: &[i64],
 ) -> Result<usize> {
     // The records of withheld change are asked in the count itself: a wallet
     // with none pays no query of its own for them.
     let mut not_withheld = String::new();
     let received = rule.offered_clause();
+    let over_failed = leaving_out(over_failed);
     loop {
         let sql = format!(
             r#"
@@ -84,6 +89,7 @@ pub(super) async fn count_change_inputs_under_rule(
           {MANAGED_CHANGE_CLAUSE}
           AND {IS_COIN}
           {received}
+          {over_failed}
           {not_withheld}
         "#
         );
@@ -102,6 +108,15 @@ pub(super) async fn count_change_inputs_under_rule(
         let count: i64 = get(&row, "count")?;
         return fits("the count of coins", "count", count);
     }
+}
+
+/// What the pre-check read for the write-locked step.
+#[derive(Default)]
+pub(super) struct Prechecked {
+    /// The coins picked: the step takes no other.
+    pub(super) coins: Vec<i64>,
+    /// The free change that stands on a failed payment, as far as it was met.
+    pub(super) over_failed: Vec<i64>,
 }
 
 /// How `generate_change` takes a change coin (bsv-wallet-cli #44, the door
@@ -603,13 +618,18 @@ impl Door<'_> {
     /// The walk's read checks are written through the writer, one short
     /// write each, as before. Returns the coins picked; an error is the
     /// call's refusal, and the action wrote nothing.
+    ///
+    /// A coin that stands on a payment `failed` in this wallet is never among
+    /// them, whether or not a record withholds it: the assembly refuses it by
+    /// `over_failed::failed_in`, all the change built on that payment is left
+    /// out at once, and the coins are picked again.
     pub(super) async fn precheck(
         &self,
         chain_tracker: Option<&dyn ChainTracker>,
         storage_tracker: Option<&dyn ChainTracker>,
         reserved: &mut PickReservation,
         scripts: &mut KeptScripts,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<Prechecked> {
         // A second pre-check picks afresh: the first one's coins go back.
         reserved.release_all();
         let mut conn = self.storage.pool().acquire().await?;
@@ -624,11 +644,12 @@ impl Door<'_> {
             scripts,
         )
         .await?;
-        let available_change_count = count_change_inputs_under_rule(
+        let mut available_change_count = count_change_inputs_under_rule(
             &mut conn,
             self.user_id,
             self.change_basket.basket_id,
             rule,
+            &[],
         )
         .await?;
         let caller = chain_tracker.map(|inner| RecordingTracker {
@@ -653,9 +674,11 @@ impl Door<'_> {
         // round skips at least one more coin, so the loop ends within the
         // number of coins.
         let mut unspendable: Vec<(AllocatedChangeInput, CoinGap)> = Vec::new();
+        let mut over_failed: Vec<i64> = Vec::new();
         loop {
             reserved.release_all();
-            let skip: Vec<i64> = unspendable.iter().map(|(c, _)| c.output_id).collect();
+            let skip = unspendable.iter().map(|(c, _)| c.output_id);
+            let skip: Vec<i64> = skip.chain(over_failed.iter().copied()).collect();
             let planned = plan_change(
                 &mut conn,
                 self.user_id,
@@ -740,13 +763,32 @@ impl Door<'_> {
                     let (assembled, named) = (assembled.as_deref(), self.named_in_inputs());
                     judge_caller_beef(&mut conn, assembled, caller_beef, &named, &self.word)
                         .await?;
-                    return Ok(reserved.mine().to_vec());
+                    return Ok(Prechecked {
+                        coins: reserved.mine().to_vec(),
+                        over_failed,
+                    });
                 }
                 Err(refusal) => refusal,
             };
+            // An input the caller named that stands on a failed payment is the
+            // call's refusal, whatever coins are picked beside it.
+            if matches!(refusal, Error::FailedAncestor { .. }) && !extended_inputs.is_empty() {
+                assemble_input_beef(
+                    &mut conn,
+                    Some(self.storage.writer()),
+                    trackers,
+                    &extended_inputs,
+                    &[],
+                    self.args.input_beef.as_deref(),
+                    &[],
+                    self.trust_self(),
+                )
+                .await?;
+            }
             // Which of the picked coins cannot be built on its own? None:
             // the refusal is the caller's inputs', and it stands.
-            let before = unspendable.len();
+            let before = skip.len();
+            let mut failed: BTreeSet<String> = BTreeSet::new();
             for coin in &change_result.allocated_change_inputs {
                 if let Some(gap) = change_coin_gap(
                     &mut conn,
@@ -760,6 +802,17 @@ impl Door<'_> {
                     if self.must_spend.contains(&coin.output_id) {
                         return Err(gap.into_error(coin));
                     }
+                    if let Some(txid) = gap.failed() {
+                        tracing::info!(
+                            outpoint = %format!("{}.{}", coin.txid, coin.vout),
+                            failed = %txid,
+                            marker = "create_action_coin_over_failed_skipped",
+                            "create_action: a change coin stands on a payment that failed in this wallet; picking again without it"
+                        );
+                        failed.insert(txid.clone());
+                        over_failed.push(coin.output_id);
+                        continue;
+                    }
                     tracing::info!(
                         outpoint = %format!("{}.{}", coin.txid, coin.vout),
                         missing = ?gap.missing(),
@@ -770,7 +823,20 @@ impl Door<'_> {
                     unspendable.push((coin.clone(), gap));
                 }
             }
-            if unspendable.len() == before {
+            if !failed.is_empty() {
+                over_failed.extend(free_change_over(&mut conn, self.user_id, &failed).await?);
+                over_failed.sort_unstable();
+                over_failed.dedup();
+                available_change_count = count_change_inputs_under_rule(
+                    &mut conn,
+                    self.user_id,
+                    self.change_basket.basket_id,
+                    rule,
+                    &over_failed,
+                )
+                .await?;
+            }
+            if unspendable.len().saturating_add(over_failed.len()) == before {
                 return Err(refusal);
             }
         }
@@ -827,7 +893,7 @@ mod received_rule_tests {
         let (storage, user_id, basket_id) = received_change().await;
         let mut conn = storage.pool().acquire().await.unwrap();
         let rule = strict(false);
-        let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
+        let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule, &[])
             .await
             .unwrap();
         let mut reserved = PickReservation::new(Default::default());
@@ -888,7 +954,7 @@ mod received_rule_tests {
                 .unwrap();
             let mut conn = storage.pool().acquire().await.unwrap();
             let rule = strict(allow_received);
-            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
+            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule, &[])
                 .await
                 .unwrap();
             let mut reserved = PickReservation::new(Default::default());

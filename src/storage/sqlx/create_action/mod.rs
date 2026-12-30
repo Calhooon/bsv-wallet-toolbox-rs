@@ -231,7 +231,26 @@ pub async fn create_action_at_door_internal(
                 &mut reserved,
                 &mut scripts,
             )
-            .await?;
+            .await;
+        let prechecked = match prechecked {
+            Ok(prechecked) => prechecked,
+            Err(refusal) => {
+                // Refused for its coins while records are owed, which its step
+                // would write: they are written, and what they say is met.
+                let for_its_coins = matches!(
+                    refusal,
+                    Error::FailedAncestor { .. }
+                        | Error::InsufficientFunds { .. }
+                        | Error::StoreBusy {
+                            reason: StoreBusyReason::InFlight
+                        }
+                );
+                if for_its_coins && matches!(storage.record_what_was_left().await, Ok(true)) {
+                    continue;
+                }
+                return Err(refusal.into());
+            }
+        };
         let mut reviews = review_beef::PreparedReviews::read(storage, user_id, &args).await?;
         let step = match door.step(&prechecked, seen, &mut scripts).await {
             Err(DoorRefusal::Create(Error::ReviewActions(mut refusal))) => {
@@ -382,7 +401,7 @@ impl Door<'_> {
     /// nothing written.
     async fn step(
         &self,
-        prechecked: &[i64],
+        prechecked: &Prechecked,
         seen: u64,
         scripts: &mut KeptScripts,
     ) -> std::result::Result<Step, DoorRefusal> {
@@ -393,6 +412,7 @@ impl Door<'_> {
         // The coins the allocation may take: the pre-checked ones, within
         // the host's offer.
         let allowed: Vec<i64> = prechecked
+            .coins
             .iter()
             .copied()
             .filter(|id| self.offer.is_none_or(|offer| offer.contains(id)))
@@ -414,8 +434,14 @@ impl Door<'_> {
             validate_and_extend_inputs(self.storage, &mut tx, user_id, args, rule, scripts).await?;
 
         // Step 5: Count available change outputs for targeting
-        let available_change_count =
-            count_change_inputs_under_rule(&mut tx, user_id, change_basket.basket_id, rule).await?;
+        let available_change_count = count_change_inputs_under_rule(
+            &mut tx,
+            user_id,
+            change_basket.basket_id,
+            rule,
+            &prechecked.over_failed,
+        )
+        .await?;
 
         // Step 6: Create transaction record in DB
         let transaction_id =
