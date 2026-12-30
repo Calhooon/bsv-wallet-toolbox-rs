@@ -242,8 +242,8 @@ pub(crate) async fn settle_first_node_words_on(
     Ok(())
 }
 
-/// A purge: no time and no place is kept of a payment that no longer stands,
-/// nor a time of one that is mined.
+/// The rows of `monitor_state` a purge takes: no time and no place is kept of a
+/// payment that no longer stands, nor a time of one that is mined.
 pub(crate) fn stray_first_node_words() -> String {
     let stray = |prefix: &str, over: &str| {
         let txid = format!("substr(key, {})", prefix.len().saturating_add(1));
@@ -254,7 +254,7 @@ pub(crate) fn stray_first_node_words() -> String {
         )
     };
     format!(
-        "DELETE FROM monitor_state WHERE ({}) OR ({})",
+        "monitor_state WHERE ({}) OR ({})",
         stray(FIRST_NODE_WORD_PREFIX, "'failed', 'completed'"),
         stray(KEPT_PLACE_PREFIX, "'failed'")
     )

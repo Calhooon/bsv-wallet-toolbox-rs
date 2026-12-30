@@ -12,7 +12,7 @@ use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::amounts::IS_COIN;
 use super::beaten::beaten_condition;
-use super::contested_change::{leaving_out, withheld_of, Makers};
+use super::contested_change::{leaving_out, withheld_of, Makers, ANY_RECORD};
 use super::held_receipts::{checked_proof_condition, node_condition, take_of, RECEIVED_TAKE_KEY};
 use super::received_rule::{spend_columns, spends_of};
 use super::storage_sqlx::Withheld;
@@ -48,14 +48,22 @@ fn state_of(row: &SqliteRow) -> Result<ReceivedState> {
     })
 }
 
-/// Whether the received row `transaction_id`, which but for what the
-/// store withholds, is taken: what [`standing_on`] reads of it, and no more.
-pub(super) async fn is_taken_on(conn: &mut SqliteConnection, transaction_id: i64) -> Result<bool> {
-    let row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = +?")
+/// Whether the received row `transaction_id` is taken, but for what the store
+/// withholds: what [`standing_on`] reads of it, and no more; and whether the
+/// store may withhold anything at all, asked with it since every receive asks.
+pub(super) async fn is_taken_on(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+) -> Result<(bool, bool)> {
+    let sql = format!(
+        "SELECT status, {ANY_RECORD} AS recorded FROM transactions WHERE transaction_id = +?"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(transaction_id)
         .fetch_one(&mut *conn)
         .await?;
-    Ok(state_of(&row)? == ReceivedState::Taken)
+    let taken = state_of(&row)? == ReceivedState::Taken;
+    Ok((taken, get(&row, "recorded")?))
 }
 
 fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {

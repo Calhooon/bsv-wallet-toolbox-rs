@@ -108,10 +108,14 @@ pub(super) async fn as_the_store_holds(
     heard: ReceivedAnswer,
 ) -> ReceivedAnswer {
     let said = async {
-        let withheld = storage.withheld_change_of(user_id).await?;
-        let withheld = withheld.makers.get(&transaction_id);
         let mut conn = storage.pool().acquire().await?;
-        let taken = super::received_standing::is_taken_on(&mut conn, transaction_id).await?;
+        let (taken, recorded) =
+            super::received_standing::is_taken_on(&mut conn, transaction_id).await?;
+        let withheld = match recorded {
+            true => storage.withheld_change_of(user_id).await?,
+            false => Default::default(),
+        };
+        let withheld = withheld.makers.get(&transaction_id);
         if taken && withheld.is_none() {
             return Ok(ReceivedAnswer::Taken);
         }

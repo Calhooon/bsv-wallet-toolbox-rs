@@ -137,7 +137,7 @@ async fn a_received_payment_that_comes_back_waits_beside_one_spent_meanwhile() {
     scene.ends(1).await;
     assert_eq!(scene.times_kept().await, [""; 0], "it ended");
     let action = scene.spends_what_is_offered(1_000).await;
-    let known = TxStatusDetail::new(&scene.txid(1), "known", None);
+    let known = TxStatusDetail::new(scene.txid(1), "known", None);
     let known = GetStatusForTxidsResult {
         heard: Vec::new(),
         name: "status".into(),
@@ -248,7 +248,7 @@ async fn a_child_named_on_the_payment_that_waits_moves_nothing() {
     let mut scene = Scene::new().await;
     for minute in 0..2 {
         let at = scene.made(&[1], &[]);
-        scene.arrives_as(at, Some("kept").filter(|_| at == 1)).await;
+        scene.arrives_as(at, (at == 1).then_some("kept")).await;
         scene.node_word(at, minute).await;
     }
     let action = scene.spends_what_is_offered(1_000).await;
@@ -378,7 +378,7 @@ async fn a_payment_a_node_takes_at_the_door_is_held_beside_one_offered() {
         name: "status".into(),
         status: "success".into(),
         error: None,
-        results: vec![TxStatusDetail::new(&scene.txid(second), "known", None)],
+        results: vec![TxStatusDetail::new(scene.txid(second), "known", None)],
     };
     let services = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(known))
