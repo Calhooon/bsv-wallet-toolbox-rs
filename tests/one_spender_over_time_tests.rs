@@ -15,7 +15,7 @@ mod standing;
 
 use std::sync::Arc;
 
-use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput};
+use bsv_rs::transaction::{Beef, MerklePath, MockChainTracker, Transaction, TransactionInput};
 use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::{ReviewActionResultStatus, StorageProcessActionArgs};
@@ -392,6 +392,67 @@ async fn a_payment_a_node_takes_at_the_door_is_held_beside_one_offered() {
     };
     assert_eq!(answer, held);
     assert_eq!(word(&scene.store, &scene.txid(second)).await, "unproven");
+}
+
+/// The status review checks a proof the store held unchecked and completes the
+/// payment on it: the other payment of the coin is held in that write, not
+/// counted again until the proof task's next pass, whichever was offered.
+#[tokio::test]
+async fn a_proof_the_status_review_checks_holds_the_other_payment_in_that_write() {
+    for mined in [0, 1] {
+        let mut scene = Scene::new().await;
+        for minute in 0..2 {
+            let at = scene.received(&[1], &[]).await;
+            scene.node_word(at, minute).await;
+        }
+        let (won, lost) = (scene.txid(mined), scene.txid(1 - mined));
+        holds_an_unchecked_proof(&scene, mined).await;
+        MonitorStorage::review_status(&scene.store).await.unwrap();
+        assert_eq!(word(&scene.store, &won).await, "completed");
+        let counted = scene.counted().await;
+        println!(
+            "the payment {mined} mined: {counted:?}, records {}",
+            scene.records().await
+        );
+        assert!(!counted.contains(&lost), "mined {mined}");
+        assert_eq!(word(&scene.store, &lost).await, "sending", "mined {mined}");
+        let taken = scene.taken(true).await;
+        assert!(!taken.contains(&(1 - mined)), "mined {mined}: {taken:?}");
+    }
+}
+
+/// A proof of the payment `at` stored and linked with its root not checked, as
+/// a sync brings one, and headers that have it.
+async fn holds_an_unchecked_proof(scene: &Scene, at: usize) {
+    let height = HEIGHT + 70;
+    let tx = &scene.paid[at];
+    let path = MerklePath::from_coinbase_txid(tx.txid(), height);
+    let root = path.compute_root(None).unwrap().to_string();
+    sqlx::query(
+        "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, \
+         raw_tx, created_at, updated_at) \
+         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    )
+    .bind(tx.id())
+    .bind(height)
+    .bind("cc".repeat(32))
+    .bind(&root)
+    .bind(path.to_binary().unwrap())
+    .bind(tx.to_binary())
+    .execute(scene.store.writer())
+    .await
+    .unwrap();
+    for linked in [
+        "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = \
+         (SELECT proven_tx_id FROM proven_txs p WHERE p.txid = ?1) WHERE txid = ?1",
+        "UPDATE transactions SET proven_tx_id = \
+         (SELECT proven_tx_id FROM proven_txs p WHERE p.txid = ?1) WHERE txid = ?1",
+    ] {
+        scene.sql(linked, &tx.id()).await;
+    }
+    let mut headers = MockChainTracker::new(height + 100);
+    headers.add_root(height, root);
+    scene.store.set_chain_tracker(Arc::new(headers)).await;
 }
 
 /// A coin of a withheld action of the wallet's own, kept in a basket, is no

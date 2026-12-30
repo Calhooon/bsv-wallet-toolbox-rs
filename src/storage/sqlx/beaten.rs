@@ -251,8 +251,7 @@ type Beaten = (i64, i64, String, String);
 impl StorageSqlx {
     /// Holds each live received payment a proof in this store has beaten that
     /// no write has met: one a sync brought, one an earlier version counted,
-    /// one that ended and lives again, one beside a proof the status review
-    /// checked. Any of them may be old, and a sync keeps the times of the
+    /// one that ended and lives again. Any of them may be old, and a sync keeps the times of the
     /// store it reads, so no mark of the last pass names them: the pass reads
     /// every live received payment, at a read of its bytes and of each coin.
     pub(super) async fn hold_beaten_received(&self) -> Result<()> {
