@@ -311,6 +311,8 @@ impl Tally {
         let kind = match answer {
             Ok(kind) => kind,
             Err(text) if text.contains(RULE) => "refused: one coin once",
+            // Kept beside the one the store offers of the two (#1090).
+            Err(text) if text.contains("The payment is valid and held") => "held",
             Err(text) if text.contains("carried by txid alone") => "refused: a txid alone",
             Err(text) if text.contains("DuplicateInput") => "refused: one coin twice",
             Err(text) if text.contains("Invalid BEEF") => "refused: the structure",
@@ -433,7 +435,8 @@ async fn two_proven_spenders_of_one_coin_are_the_proofs_own_check() {
 
 /// The bundle carries one of the two and the store holds the other: no door
 /// refuses it for that, whatever the store holds of the other. The payment or
-/// the action is in the store after, and the other has not failed.
+/// the action is in the store after, and the other has not failed; a payment
+/// beside which, or beside whose parent, the store offers the other is held.
 #[tokio::test]
 async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alone() {
     let mut tally = Tally::default();
@@ -477,8 +480,17 @@ async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alon
                         assert_eq!(wrote, 0, "{case}");
                         continue;
                     }
-                    let said = if door == Create { "stored" } else { "taken" };
-                    assert_eq!(answer, Ok(said), "{case}");
+                    // Held where the other is offered: it is proven, or the
+                    // store held it first and holds this one's parent beside it.
+                    let waits = !ours && if built { let_in } else { theirs };
+                    match door {
+                        Store if waits => {
+                            let held = "The payment is valid and held";
+                            assert!(answer.is_err_and(|e| e.contains(held)), "{case}");
+                        }
+                        Create => assert_eq!(answer, Ok("stored"), "{case}"),
+                        _ => assert_eq!(answer, Ok("taken"), "{case}"),
+                    }
                     // The far store of the wallet's own door is a stand-in.
                     assert_eq!(wrote > 0, door != Wallet, "{case}");
                     let other = match theirs {
@@ -742,5 +754,24 @@ async fn an_action_over_a_stored_transaction_that_names_one_coin_twice_is_refuse
         assert!(answer.is_err(), "{answer:?}");
         assert_eq!(w.rows().await - before, 0);
         assert_eq!(w.reserved().await, 0);
+    }
+}
+
+/// An action that names a coin the store holds free, and one built on a
+/// transaction of its own bundle that spends that coin, is itself its second
+/// spender.
+#[tokio::test]
+async fn an_action_over_a_free_coin_and_what_spends_it_is_refused() {
+    for trust_self in [false, true] {
+        let Coin { mut ahead, two } = coin(Maker::Proven, true);
+        let made = ahead[0].0.clone();
+        let [spends, _] = two;
+        ahead.push(Row(spends.clone(), false, true));
+        let w = World::new(Create).await;
+        w.holds(&made, true).await;
+        w.has_coin(&made).await;
+        let args = action_over(&[&made, &spends], bundle(&ahead), trust_self);
+        w.assert_refused(&format!("free, known {trust_self}"), args)
+            .await;
     }
 }

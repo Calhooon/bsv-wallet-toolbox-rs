@@ -115,7 +115,7 @@ fn paying(root: &PrivateKey, suffix: &str) -> (InternalizeActionArgs, String) {
     let sender = PrivateKey::random().public_key();
     let key = common::derived_key(root, &sender, PREFIX, suffix);
     let lock = LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap();
-    let (beef, txid) = common::beef_paying(lock);
+    let (beef, txid) = common::spend_beef_apart(5, lock);
     let mut args = common::args(beef, common::payment(&sender, PREFIX, suffix));
     args.description = "a received payment".to_string();
     args.labels = Some(vec![LABEL.to_string()]);

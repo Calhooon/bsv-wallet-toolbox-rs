@@ -2,7 +2,7 @@
 //! commit, whoever made it.
 
 use super::super::StorageSqlx;
-use crate::storage::sqlx::contested_change::withheld_change_on;
+use crate::storage::sqlx::contested_change::WithheldOnce;
 use crate::storage::WalletStorageWriter;
 
 /// A failed payment, one built on its change, and the change of that one:
@@ -89,7 +89,8 @@ async fn follows_every_commit(s: &StorageSqlx, other: &StorageSqlx) {
             .unwrap();
         let fresh = {
             let mut c = s.pool().acquire().await.unwrap();
-            withheld_change_on(&mut c, user).await.unwrap()
+            let mut once = WithheldOnce::default();
+            once.read(&mut c, user).await.unwrap().to_vec()
         };
         assert_eq!(fresh.is_empty(), status == "completed");
         let kept = s.withheld_change_of(user).await.unwrap();
@@ -112,6 +113,44 @@ async fn what_was_kept_follows_every_commit_to_a_file() {
     s.migrate("w", &"1".repeat(64)).await.unwrap();
     let other = StorageSqlx::open(path).await.unwrap();
     follows_every_commit(&s, &other).await;
+}
+
+/// An action not signed that names an output of a withheld payment, one the
+/// store holds no row of, is withheld with it: the kept answer goes with the
+/// write that starts it.
+#[tokio::test]
+async fn an_action_that_names_an_output_with_no_row_is_read_with_the_payment() {
+    let s = crate::storage::sqlx::reorg_tests::storage().await;
+    let (user, _) = withholding(&s).await;
+    let first = s.withheld_change_of(user).await.unwrap();
+    assert_eq!(
+        first.makers.len(),
+        2,
+        "the payment that ended and the one on it"
+    );
+    let mut write = s.write_tx().await.unwrap();
+    let action: i64 = sqlx::query_scalar(
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+           description, created_at, updated_at) \
+         VALUES (?, 'unsigned', 'r2', 1, 0, 'an action', '2026-01-01', '2026-01-01') \
+         RETURNING transaction_id",
+    )
+    .bind(user)
+    .fetch_one(&mut *write)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO action_relations (transaction_id, other_txid, kind, holds) \
+         VALUES (?, ?, 'names:5', 1)",
+    )
+    .bind(action)
+    .bind(format!("{:064x}", 2))
+    .execute(&mut *write)
+    .await
+    .unwrap();
+    write.commit().await.unwrap();
+    let kept = s.withheld_change_of(user).await.unwrap();
+    assert!(kept.makers.contains_key(&action), "{:?}", kept.makers);
 }
 
 /// An ordinary write keeps what was read: another payment, its request, a

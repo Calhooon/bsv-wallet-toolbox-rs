@@ -150,7 +150,9 @@ async fn what_is_built_on_a_beaten_payment_is_offered_to_no_action() {
         assert_eq!(w.word_of(&last).await, "unproven", "{name}: not ended yet");
         w.paid.txid = last.clone();
         w.asserts_nothing_is_offered(&name).await;
-        assert_eq!(w.shown().await, before, "{name}: counted as it was");
+        // The other is the mined one of two payments the store holds: what is
+        // built on the beaten one is held back with it.
+        assert_eq!(w.shown().await, (0, 0), "{name}: held back");
 
         // The write that ends the line is where it was.
         let depth = w.store().set_max_acceptable_proof_height(RIVAL_HEIGHT);

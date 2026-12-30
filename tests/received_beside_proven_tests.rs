@@ -210,13 +210,11 @@ async fn cell(pays: Pays, depth: Depth, when: When, least: ReceivedTake) {
         When::BeforeThePayment => {
             let args = w.paid.unmined.clone();
             let answer = w.wallet.internalize_action(args, Some(ORIGIN)).await;
-            let unchecked = (Pays::Others, Depth::Below, ReceivedTake::Node);
             let said = match depth {
                 Depth::At => "review [DoubleSpend] [Failed]",
-                // A proof above the depth, of a payment that beats nothing in
-                // the store, was not checked: it is when it is met again.
-                _ if (pays, depth, least) == unchecked => "accepted",
-                Depth::Below => "review [ServiceError] [Sending]",
+                // Q is the one offered, and this one waits beside it, whether
+                // or not a node has it and Q's proof was checked.
+                Depth::Below => "review [DoubleSpend] [Sending]",
             };
             assert_eq!(common::read_answer(answer), said, "{cell}");
             if (pays, depth) == (Pays::Others, Depth::Below) {
@@ -379,7 +377,12 @@ async fn a_payment_whose_proof_is_taken_back_is_held_and_ended_beside_a_proven_o
         }
         assert!(store.demote_stale_proof(&w.paid.txid).await.unwrap());
         if !q_first {
-            assert_eq!(w.standing().await.state, ReceivedState::Taken, "{cell}");
+            // An action of the wallet's own that spends its coin stands ahead.
+            let state = match pays {
+                Pays::Us => ReceivedState::Taken,
+                Pays::Others => ReceivedState::Held,
+            };
+            assert_eq!(w.standing().await.state, state, "{cell}");
             assert_eq!(w.standing().await.word, ReceivedWord::Node, "{cell}");
             proven(&w, &q, pays).await;
         }

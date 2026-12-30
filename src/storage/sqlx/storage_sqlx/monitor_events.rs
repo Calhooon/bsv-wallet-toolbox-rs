@@ -89,12 +89,13 @@ impl StorageSqlx {
         let result = sqlx::query(
             r#"
             DELETE FROM monitor_events
-            WHERE created_at < ? AND event NOT IN (?, ?)
+            WHERE created_at < ? AND event NOT IN (?, ?, ?)
             "#,
         )
         .bind(cutoff)
         .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
         .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
+        .bind(super::shared_coins::LOOKED_FOR)
         .write_on(self)
         .await?;
 

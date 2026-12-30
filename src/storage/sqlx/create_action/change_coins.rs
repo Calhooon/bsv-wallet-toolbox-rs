@@ -9,11 +9,14 @@
 //! again by its id before it is taken. That reading asks every clause the one
 //! reading asked ([`free_change`], what is withheld, and its [`Rank`]), so a
 //! coin that is no longer on offer is passed over, and one whose proof was
-//! taken back since waits its turn among those with none.
+//! taken back since waits its turn among those with none. What is withheld is
+//! read once for the action's pass (`contested_change::WithheldOnce`), the
+//! first time a reading says that there may be any.
 //!
 //! WHAT THE PRE-CHECK DOES NOT SEE. It holds no lock, and the one reading is of
 //! one moment: a coin that arrives after it, or that another call lets go, is
-//! not picked, and one proven after it keeps its place among the unproven. The
+//! not picked, one proven after it keeps its place among the unproven, and one
+//! withheld after what is withheld was read is refused by the write alone. The
 //! coins picked are on offer all the same; another might have come first. Under
 //! the write nothing moves: its one reading is of the coins as they stand, and
 //! its pick is the query's, among the coins the pre-check took. A coin the
@@ -25,12 +28,12 @@ use super::allocation::{
 };
 use crate::error::Result;
 use crate::storage::sqlx::amounts;
-use crate::storage::sqlx::contested_change::{withheld_change_on, ANY_RECORD};
+use crate::storage::sqlx::contested_change::{WithheldOnce, ANY_RECORD};
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::get;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 /// The picks an action makes by query. A small action over a large basket
 /// never pays for reading the basket into memory.
@@ -92,7 +95,8 @@ impl ChangeCoins {
     }
 
     /// The coin [`allocate_change_input_by`] picks, for the user, the basket
-    /// and the transaction of `ids`. Past the first picks a dry run, which
+    /// and the transaction of `ids`, for an amount and whether the action is
+    /// `covered`. Past the first picks a dry run, which
     /// holds no lock, does not see a coin that arrived, was let go or was
     /// proven since the one reading; the pick under the write does, among the
     /// coins it may take (see the module).
@@ -100,12 +104,13 @@ impl ChangeCoins {
         &mut self,
         conn: &mut SqliteConnection,
         ids: (i64, i64, i64),
-        target_satoshis: u64,
-        covered: bool,
+        wanted: (u64, bool),
         pick: &mut ChangePick<'_>,
         scripts: &mut KeptScripts,
+        withheld: &mut WithheldOnce,
     ) -> Result<Option<AllocatedChangeInput>> {
         let (user_id, basket_id, transaction_id) = ids;
+        let (target_satoshis, covered) = wanted;
         if self.by_query > 0 {
             self.by_query = self.by_query.saturating_sub(1);
             return allocate_change_input_by(
@@ -117,13 +122,14 @@ impl ChangeCoins {
                 covered,
                 pick,
                 scripts,
+                withheld,
             )
             .await;
         }
         let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
         let rule = pick.rule();
         if self.on_offer.is_none() {
-            self.on_offer = Some(OnOffer::read(conn, user_id, basket_id, pick).await?);
+            self.on_offer = Some(OnOffer::read(conn, user_id, basket_id, pick, withheld).await?);
         }
         let Some(on_offer) = &mut self.on_offer else {
             return Ok(None);
@@ -153,9 +159,10 @@ impl ChangeCoins {
                 if now > rank {
                     // Its proof was taken back since: its turn is a later one.
                     on_offer.of_rank(now).insert(coin);
-                } else if !withheld_now(conn, user_id, &row)
+                } else if withheld_now(conn, user_id, &row, withheld)
                     .await?
-                    .contains(&output_id)
+                    .binary_search(&output_id)
+                    .is_err()
                 {
                     return take_coin(conn, transaction_id, &row, pick, scripts)
                         .await
@@ -177,6 +184,7 @@ impl OnOffer {
         user_id: i64,
         basket_id: i64,
         pick: &ChangePick<'_>,
+        withheld: &mut WithheldOnce,
     ) -> Result<Self> {
         let mut on_offer = Self::default();
         let Some((clause, ids)) = pick.offers() else {
@@ -198,12 +206,12 @@ impl OnOffer {
         note_statement();
         let rows = query.fetch_all(&mut *conn).await?;
         let withheld = match rows.first() {
-            Some(row) => withheld_now(conn, user_id, row).await?,
-            None => HashSet::new(),
+            Some(row) => withheld_now(conn, user_id, row, withheld).await?,
+            None => &[],
         };
         for row in &rows {
             let coin: (i64, i64) = (get(row, "satoshis")?, get(row, "output_id")?);
-            if withheld.contains(&coin.1) {
+            if withheld.binary_search(&coin.1).is_ok() {
                 continue;
             }
             on_offer.of_rank(Rank::of(row, rule)?).insert(coin);
@@ -236,21 +244,22 @@ impl OnOffer {
     }
 }
 
-/// The change withheld now, read where `row` says that there may be any.
-async fn withheld_now(
+/// The change withheld, by `output_id` in order, where `row` says that there may
+/// be any: read once for the action's pass ([`WithheldOnce`]).
+async fn withheld_now<'w>(
     conn: &mut SqliteConnection,
     user_id: i64,
     row: &SqliteRow,
-) -> Result<HashSet<i64>> {
+    withheld: &'w mut WithheldOnce,
+) -> Result<&'w [i64]> {
     if !get(row, "may_withhold")? {
-        return Ok(HashSet::new());
+        return Ok(&[]);
     }
     #[cfg(test)]
-    note_statement();
-    Ok(withheld_change_on(conn, user_id)
-        .await?
-        .into_iter()
-        .collect())
+    if withheld.known().is_none() {
+        note_statement();
+    }
+    withheld.read(conn, user_id).await
 }
 
 /// Takes out of `sets`, each preferred to the next at one side of `target`,

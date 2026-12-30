@@ -179,7 +179,6 @@ fn cell(road: Road, least: ReceivedTake) -> (Fields, Stands) {
         ATakeThatWasNotWritten | AgainATakeThatWasNotWritten => {
             (waits, Some((Held, NoBroadcaster)))
         }
-        ANodesWordCameFirstBesideARival if by_proof_alone => (waits, Some((Held, Node))),
         ANodesWordCameFirstBesideARival => (SendingBeside, Some((Held, Node))),
         OverATakenOneBesideARival => (SendingBeside, Some((Held, NoBroadcaster))),
         // A block holds it, so a node does; the rival's proof stands, and the
@@ -441,7 +440,8 @@ async fn ahead_of(road: Road, least: ReceivedTake) -> (World, InternalizeActionA
             let from = World::over(store, root, paid, posts, statuses, ReceivedTake::Node).await;
             answered(&from, &args).await;
             w.brought_by_a_sync(&from).await;
-            assert_eq!(stands(&w).await, Some((Taken, NoBroadcaster)));
+            // The mined one has its coin.
+            assert_eq!(stands(&w).await, Some((Held, NoBroadcaster)));
         }
     }
     (w, args, named)
@@ -528,6 +528,10 @@ async fn cleared(w: &World, road: Road) {
     w.store().set_chain_tracker(headers_of(&w.paid)).await;
     let done = reprove_anchor(w.store(), w.wallet.services(), &anchors[0]).await;
     assert!(matches!(done, ReproveOutcome::Demoted { .. }), "{done:?}");
+    // Nor does a node hold it any more: the payment's word is the one there is.
+    let sql = "DELETE FROM broadcast_seen WHERE txid <> ?";
+    let of_the_rival = sqlx::query(sql).bind(&w.paid.txid);
+    of_the_rival.execute(w.store().writer()).await.unwrap();
 }
 
 /// The wallet refuses the payment on each of these roads, as it refuses

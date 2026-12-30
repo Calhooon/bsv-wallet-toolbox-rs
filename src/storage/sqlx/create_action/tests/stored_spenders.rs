@@ -1,13 +1,18 @@
 //! What `createAction` answers and writes where the wallet holds two or more
 //! received payments that spend one coin, each on a node's word or with its
-//! proof, and the call names none of them and brings none. Which of them is
-//! counted and offered is no question of this door: it answers here as it did
-//! before the check of one coin once. The answers in
-//! `tests/fixtures/data/stored_spenders.txt` were recorded from the version
-//! ahead of that check (`c57411e5`), by this file:
+//! proof, and the call names none of them and brings none: it is built over
+//! those the store offers (`contested_change`), of which no two spend one
+//! coin, and is refused for none of the pairs. The words are of one moment, so
+//! the payment with the lower row is the one that stood first. The answers are
+//! recorded in `tests/fixtures/data/stored_spenders.txt`:
 //! `UPDATE_STORED_SPENDERS=<folder>` writes those of the version under test.
+//!
+//! Beside them, over made groups with words of any time: what is offered.
 
 use super::create_action_internal;
+use crate::storage::sqlx::contested_change::withheld_makers_on;
+use crate::storage::sqlx::recovery_records::record_inputs_on;
+use crate::storage::sqlx::which_wait::{which_wait, One};
 use crate::storage::sqlx::{StorageSqlx, StorageSqlxOptions};
 use crate::storage::WalletStorageWriter;
 use crate::Error;
@@ -20,7 +25,7 @@ use bsv_rs::wallet::CreateActionArgs;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
 /// The coins the payments can share, and one more that no payment spends.
@@ -130,8 +135,9 @@ fn root(path: &MerklePath) -> String {
     path.compute_root(None).unwrap().to_string()
 }
 
-fn made(group: &[Paid]) -> Made {
-    let first = spending(crate::tid(&"11".repeat(32)), 0);
+/// `group`, of whose coins the maker is that of `draw`: two draws share none.
+fn made(group: &[Paid], draw: u32) -> Made {
+    let first = spending(crate::tid(&"11".repeat(32)), draw);
     let coins = (0..COINS).map(|_| output(50_000)).collect();
     let maker = Transaction::with_params(1, vec![first], coins, 0);
     let mut txs: Vec<Transaction> = Vec::new();
@@ -210,13 +216,14 @@ async fn store() -> (StorageSqlx, i64) {
     (storage, user.user_id)
 }
 
-/// The store holds the payments of `cell`, each on a node's word or with its
-/// proof.
-async fn hold(storage: &StorageSqlx, user_id: i64, cell: &Cell, made: &Made) {
+/// The store holds the payments of `group`, each on a node's word or with its
+/// proof. `over`: each arrived over a parent with no proof. Which of them share
+/// a coin is on record once `record_shared_coins` is called.
+async fn hold(storage: &StorageSqlx, user_id: i64, group: &[Paid], over: bool, made: &Made) {
     let basket = storage.find_or_create_default_basket(user_id).await;
     let basket = basket.unwrap().basket_id;
-    for at in arrivals(&cell.group) {
-        let (one, tx) = (&cell.group[at], &made.txs[at]);
+    for at in arrivals(group) {
+        let (one, tx) = (&group[at], &made.txs[at]);
         let (txid, raw) = (tx.id(), tx.to_binary());
         if one.proven {
             let path = path(tx, at);
@@ -253,7 +260,7 @@ async fn hold(storage: &StorageSqlx, user_id: i64, cell: &Cell, made: &Made) {
         .bind(&txid)
         .bind(if one.proven { "completed" } else { "unmined" })
         .bind(&raw)
-        .bind(bundle(&cell.group, made, at))
+        .bind(bundle(group, made, at))
         .execute(storage.writer())
         .await
         .unwrap();
@@ -273,38 +280,51 @@ async fn hold(storage: &StorageSqlx, user_id: i64, cell: &Cell, made: &Made) {
             .await
             .unwrap();
         }
+        let mut write = storage.write_tx().await.unwrap();
+        record_inputs_on(&mut write, &txid, &raw).await.unwrap();
+        write.commit().await.unwrap();
     }
     run(
         storage,
-        "INSERT INTO proof_root_checks (txid, height, merkle_root, checked_at) \
+        "INSERT OR IGNORE INTO proof_root_checks (txid, height, merkle_root, checked_at) \
          SELECT txid, height, merkle_root, CURRENT_TIMESTAMP FROM proven_txs",
     )
     .await;
     run(
         storage,
-        "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+        "INSERT OR IGNORE INTO broadcast_seen (txid, provider, status, seen_at) \
          SELECT txid, 'a node', 'seen', CURRENT_TIMESTAMP FROM transactions",
     )
     .await;
     sqlx::query(
-        "INSERT INTO action_records (transaction_id, over_unproven) \
+        "INSERT OR IGNORE INTO action_records (transaction_id, over_unproven) \
          SELECT transaction_id, ? FROM transactions",
     )
-    .bind(cell.named)
+    .bind(over)
     .execute(storage.writer())
     .await
     .unwrap();
 }
 
-/// Everything the store holds of its actions and coins, but for the times.
-async fn held(storage: &StorageSqlx) -> String {
+/// The rows of the index of inputs.
+async fn indexed(storage: &StorageSqlx) -> i64 {
+    let count = sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs");
+    count.fetch_one(storage.pool()).await.unwrap()
+}
+
+/// Everything the store holds of its actions and coins, but for the times. Of
+/// the random words it has the lengths: how many are drawn goes with how many
+/// coins are counted. Of the index of inputs it has how many rows there are
+/// beyond `indexed`.
+async fn held(storage: &StorageSqlx, indexed: i64) -> String {
     sqlx::query_scalar(
         "SELECT (SELECT json_group_array(json_array(transaction_id, proven_tx_id, status, \
-          reference, is_outgoing, satoshis, version, lock_time, description, txid, \
-          hex(input_beef), hex(raw_tx))) FROM (SELECT * FROM transactions ORDER BY transaction_id)) \
+          iif(is_outgoing, length(reference), reference), is_outgoing, satoshis, version, \
+          lock_time, description, txid, hex(input_beef), hex(raw_tx))) FROM (SELECT * FROM transactions ORDER BY transaction_id)) \
          || (SELECT json_group_array(json_array(output_id, transaction_id, basket_id, spendable, \
           change, vout, satoshis, provided_by, purpose, type, output_description, txid, \
-          sender_identity_key, derivation_prefix, derivation_suffix, custom_instructions, spent_by, \
+          sender_identity_key, length(derivation_prefix), length(derivation_suffix), \
+          custom_instructions, spent_by, \
           sequence_number, spending_description, script_length, script_offset, \
           hex(locking_script))) FROM (SELECT * FROM outputs ORDER BY output_id)) \
          || (SELECT json_group_array(json_array(txid, status, attempts, history, notify, \
@@ -314,9 +334,10 @@ async fn held(storage: &StorageSqlx) -> String {
          || (SELECT json_group_array(json_array(label, transaction_id)) FROM (SELECT label, \
           transaction_id FROM tx_labels_map JOIN tx_labels USING (tx_label_id) ORDER BY 1, 2)) \
          || (SELECT json_array(COUNT(*)) FROM proven_txs) \
-         || (SELECT json_array(COUNT(*)) FROM tx_inputs) \
+         || (SELECT json_array(COUNT(*) - ?) FROM tx_inputs) \
          || (SELECT json_array(COUNT(*)) FROM action_relations)",
     )
+    .bind(indexed)
     .fetch_one(storage.pool())
     .await
     .unwrap()
@@ -325,9 +346,11 @@ async fn held(storage: &StorageSqlx) -> String {
 /// What the door answers `cell`, and a digest of all the store holds after.
 async fn answer(cell: &Cell) -> String {
     let (storage, user_id) = store().await;
-    let made = made(&cell.group);
-    hold(&storage, user_id, cell, &made).await;
-    let before = held(&storage).await;
+    let made = made(&cell.group, 0);
+    hold(&storage, user_id, &cell.group, cell.named, &made).await;
+    storage.record_shared_coins().await;
+    let indexed = indexed(&storage).await;
+    let before = held(&storage, indexed).await;
     let mut args: CreateActionArgs = serde_json::from_value(json!({
         "description": "a payment out",
         "outputs": [{ "lockingScript": "51", "satoshis": cell.need,
@@ -345,7 +368,7 @@ async fn answer(cell: &Cell) -> String {
     });
     let answer = create_action_internal(&storage, Some(&made.tracker), user_id, args).await;
     assert!(storage.in_flight_picks().reserved().is_empty());
-    let after = held(&storage).await;
+    let after = held(&storage, indexed).await;
     let place = |txid: &str| made.txs.iter().position(|tx| tx.id() == txid);
     match answer {
         Ok(action) => {
@@ -403,7 +426,7 @@ async fn answered_as_recorded(part: &str, cells: Vec<Cell>) {
 /// Two or three payments of one coin, in either order of arrival, beside none
 /// or some that share none; the call brings a bundle of another's or none.
 #[tokio::test]
-async fn beside_two_or_three_stored_spenders_of_one_coin_nothing_is_answered_anew() {
+async fn beside_two_or_three_stored_spenders_of_one_coin_the_answer_is_the_recorded_one() {
     let rivals: [&[&[u64]]; 6] = [
         &[&[4_500]],
         &[&[1_200]],
@@ -590,7 +613,7 @@ fn proven_in_one_bundle(rows: bool, action_needs: u64) -> Cell {
 }
 
 #[tokio::test]
-async fn beside_stored_payments_linked_by_their_coins_nothing_is_answered_anew() {
+async fn beside_stored_payments_linked_by_their_coins_the_answer_is_the_recorded_one() {
     let mut cells = Vec::new();
     for (name, group, needs) in linked() {
         for need in needs {
@@ -677,16 +700,148 @@ async fn any_linked(part: &str, seed: u64) {
 }
 
 #[tokio::test]
-async fn beside_any_linked_stored_payments_nothing_is_answered_anew() {
+async fn beside_any_linked_stored_payments_the_answer_is_the_recorded_one() {
     any_linked("any", 1_086).await;
 }
 
 #[tokio::test]
-async fn beside_any_other_linked_stored_payments_nothing_is_answered_anew() {
+async fn beside_any_other_linked_stored_payments_the_answer_is_the_recorded_one() {
     any_linked("any other", 1_087).await;
 }
 
 #[tokio::test]
-async fn beside_a_third_draw_of_linked_stored_payments_nothing_is_answered_anew() {
+async fn beside_a_third_draw_of_linked_stored_payments_the_answer_is_the_recorded_one() {
     any_linked("a third", 1_088).await;
+}
+
+/// How many made groups a test of what is offered draws, and how many of them
+/// one store holds.
+const DRAWN: u32 = 3_000;
+const A_STORE: u32 = 100;
+
+/// The payments with a row that are in the chain: the proven ones and what
+/// they are built on.
+fn mined(group: &[Paid]) -> BTreeSet<usize> {
+    let mut mined = BTreeSet::new();
+    let mut next: Vec<usize> = (0..group.len()).filter(|at| group[*at].proven).collect();
+    while let Some(at) = next.pop() {
+        if group[at].stood.is_some() && mined.insert(at) {
+            next.extend(group[at].on.iter().map(|(on, _)| *on));
+        }
+    }
+    mined
+}
+
+/// Of any linked payments, whatever is proven, whichever the store has no row
+/// of and whenever a node's word of each was heard: no two that are offered
+/// spend one coin, and those held back are the ones the order says, however
+/// they are linked (`which_wait`): one is only where one THAT IS OFFERED spends
+/// a coin it spends, or where a payment it is built on is held back.
+#[tokio::test]
+async fn no_two_payments_that_are_offered_spend_one_coin() {
+    let mut rng = StdRng::seed_from_u64(1_090);
+    let (mut withheld_in, mut pairs, mut payments) = (0, 0, 0);
+    let mut unfounded = 0;
+    let mut draw = 0;
+    while draw < DRAWN {
+        let (storage, user_id) = store().await;
+        let mut groups = Vec::new();
+        while groups.len() < usize::try_from(A_STORE).unwrap() {
+            let group = a_group(&mut rng);
+            let mined = mined(&group);
+            let share = |a: usize, b: usize| {
+                let theirs = spends(&group, b);
+                a != b && spends(&group, a).iter().any(|coin| theirs.contains(coin))
+            };
+            // No chain holds two that spend one coin.
+            if mined.iter().any(|a| mined.iter().any(|b| share(*a, *b))) {
+                continue;
+            }
+            let words: Vec<Option<u32>> = (0..group.len())
+                .map(|_| rng.gen_bool(0.8).then(|| rng.gen_range(0..4)))
+                .collect();
+            let made = made(&group, draw);
+            hold(&storage, user_id, &group, false, &made).await;
+            for (tx, word) in made.txs.iter().zip(&words) {
+                let word = word.map(|minute| format!("2026-01-01 00:0{minute}:00"));
+                sqlx::query(match word {
+                    Some(_) => "UPDATE broadcast_seen SET seen_at = ? WHERE txid = ?",
+                    None => "DELETE FROM broadcast_seen WHERE ? IS NULL AND txid = ?",
+                })
+                .bind(word)
+                .bind(tx.id())
+                .execute(storage.writer())
+                .await
+                .unwrap();
+            }
+            groups.push((group, words, made));
+            draw += 1;
+        }
+        storage.record_shared_coins().await;
+        let mut conn = storage.pool().acquire().await.unwrap();
+        let withheld = withheld_makers_on(&mut conn, user_id).await.unwrap();
+        let (withheld, _) = withheld.expect("payments that share a coin");
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT txid, transaction_id FROM transactions")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let rows: std::collections::HashMap<String, i64> = rows.into_iter().collect();
+        for (group, words, made) in &groups {
+            let held = arrivals(group);
+            let mined = mined(group);
+            let is_withheld = |at: usize| withheld.contains_key(&rows[&made.txs[at].id()]);
+            let row = |at: usize| rows[&made.txs[at].id()];
+            let ones = held.iter().map(|at| {
+                let on = group[*at].on.iter().map(|(on, _)| *on);
+                let on = on.filter(|on| group[*on].stood.is_some());
+                let one = One {
+                    ended: false,
+                    proven: group[*at].proven,
+                    mined: mined.contains(at),
+                    spends: spends(group, *at).into_iter().collect(),
+                    on: on.map(row).collect(),
+                };
+                (row(*at), one)
+            });
+            let word: BTreeMap<i64, Option<u32>> =
+                held.iter().map(|at| (row(*at), words[*at])).collect();
+            let said = which_wait(&ones.collect(), |id, _: Option<&u32>| {
+                (word[&id].is_none(), word[&id], id)
+            });
+            let waits = held.iter().copied().filter(|at| is_withheld(*at));
+            let waits: BTreeSet<i64> = waits.map(row).collect();
+            assert_eq!(waits, said, "{group:?}, words {words:?}, rows {word:?}");
+            let shares = |a: usize, b: usize| {
+                let theirs = spends(group, b);
+                a != b && spends(group, a).iter().any(|coin| theirs.contains(coin))
+            };
+            payments += held.len();
+            for at in held.iter().copied() {
+                let rivals = || held.iter().copied().filter(|other| shares(at, *other));
+                pairs += rivals().count();
+                if is_withheld(at) {
+                    withheld_in += 1;
+                    let below = group[at].on.iter().map(|(on, _)| *on);
+                    let below = below.filter(|on| group[*on].stood.is_some());
+                    let below = below.into_iter().any(is_withheld);
+                    assert!(!mined.contains(&at), "{at} of {group:?}");
+                    let why = rivals().any(|other| !is_withheld(other)) || below;
+                    unfounded += usize::from(!why);
+                    if !why && unfounded == 1 {
+                        println!("held back for none: {at} of {group:?}, words {words:?}");
+                    }
+                } else {
+                    let both = rivals().find(|other| !is_withheld(*other));
+                    assert_eq!(both, None, "{at} of {group:?}, words {words:?}");
+                }
+            }
+        }
+    }
+    println!(
+        "{draw} groups, {payments} payments, {} pairs, {withheld_in} held back, \
+         {unfounded} of them for none that is offered",
+        pairs / 2
+    );
+    assert_eq!(unfounded, 0);
 }

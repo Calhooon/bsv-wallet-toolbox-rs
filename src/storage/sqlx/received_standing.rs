@@ -12,18 +12,19 @@ use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::amounts::IS_COIN;
 use super::beaten::beaten_condition;
-use super::contested_change::{leaving_out, withheld_of};
+use super::contested_change::{leaving_out, withheld_of, Makers, ANY_RECORD};
 use super::held_receipts::{checked_proof_condition, node_condition, take_of, RECEIVED_TAKE_KEY};
 use super::received_rule::{spend_columns, spends_of};
+use super::storage_sqlx::Withheld;
 use super::stored_rows::{fits, get, Unreadable};
 use crate::storage::{
     ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord,
 };
 use crate::Result;
 
-/// What [`standing_of`] reads of a received row `t`; `withheld` is the change
-/// the store holds back.
-fn columns(withheld: &[i64]) -> String {
+/// What [`standing_of`] reads of a received row `t`; `withheld` are the
+/// transactions the store holds back.
+fn columns(withheld: &Makers) -> String {
     format!(
         "t.transaction_id, t.status, {} AS proven, {} AS node, \
          EXISTS (SELECT 1 FROM broadcast_seen \
@@ -47,14 +48,22 @@ fn state_of(row: &SqliteRow) -> Result<ReceivedState> {
     })
 }
 
-/// Whether the store holds the received row `transaction_id` as taken: the
-/// state [`standing_on`] reads of it, and no more.
-pub(super) async fn is_taken_on(conn: &mut SqliteConnection, transaction_id: i64) -> Result<bool> {
-    let row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = +?")
+/// Whether the received row `transaction_id` is taken, but for what the store
+/// withholds: what [`standing_on`] reads of it, and no more; and whether the
+/// store may withhold anything at all, asked with it since every receive asks.
+pub(super) async fn is_taken_on(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+) -> Result<(bool, bool)> {
+    let sql = format!(
+        "SELECT status, {ANY_RECORD} AS recorded FROM transactions WHERE transaction_id = +?"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(transaction_id)
         .fetch_one(&mut *conn)
         .await?;
-    Ok(state_of(&row)? == ReceivedState::Taken)
+    let taken = state_of(&row)? == ReceivedState::Taken;
+    Ok((taken, get(&row, "recorded")?))
 }
 
 fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
@@ -71,8 +80,13 @@ fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
         _ => ReceivedWord::NoBroadcaster,
     };
     let (plain, named) = spends_of(row, least, word)?;
+    let state = match state_of(row)? {
+        // Another that spends a coin of it is offered in its place.
+        ReceivedState::Taken if get(row, "withheld")? => ReceivedState::Held,
+        state => state,
+    };
     Ok(ReceivedStanding {
-        state: state_of(row)?,
+        state,
         word,
         taken_on: if beaten {
             ReceivedTake::CheckedProof
@@ -89,14 +103,14 @@ fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
 pub(super) async fn standing_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-    withheld: &[i64],
+    withheld: &Withheld,
     txid: &str,
 ) -> Result<Option<ReceivedStanding>> {
     let sql = format!(
         "SELECT {} FROM transactions t \
          WHERE t.user_id = +? AND t.txid = +? AND t.is_outgoing = 0 \
          ORDER BY t.status = 'failed', t.transaction_id DESC LIMIT 1",
-        columns(withheld)
+        columns(&withheld.makers)
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
@@ -112,9 +126,9 @@ pub(super) async fn standing_on(
 pub(super) async fn payments_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-    withheld: &[i64],
+    withheld: &Withheld,
 ) -> Result<Vec<ReceivedPayment>> {
-    let not_withheld = leaving_out(withheld);
+    let not_withheld = leaving_out(&withheld.ids);
     let sql = format!(
         "SELECT t.txid, \
            (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
@@ -124,7 +138,7 @@ pub(super) async fn payments_on(
          WHERE t.user_id = +? AND t.is_outgoing = 0 AND t.status <> 'failed' \
            AND t.txid IS NOT NULL \
          ORDER BY t.transaction_id",
-        columns(withheld)
+        columns(&withheld.makers)
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user_id)

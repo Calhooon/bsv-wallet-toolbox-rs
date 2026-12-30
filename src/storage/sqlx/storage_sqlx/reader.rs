@@ -70,9 +70,9 @@ impl WalletStorageReader for StorageSqlx {
         txid: &str,
     ) -> Result<Option<crate::storage::ReceivedStanding>> {
         let user_id = self.user_id_of(auth).await?;
-        let withheld = &self.withheld_change_of(user_id).await?.ids;
+        let withheld = self.withheld_change_of(user_id).await?;
         let mut conn = self.pool().acquire().await?;
-        super::super::received_standing::standing_on(&mut conn, user_id, withheld, txid).await
+        super::super::received_standing::standing_on(&mut conn, user_id, &withheld, txid).await
     }
 
     async fn received_payments(
@@ -80,9 +80,9 @@ impl WalletStorageReader for StorageSqlx {
         auth: &AuthId,
     ) -> Result<Vec<crate::storage::ReceivedPayment>> {
         let user_id = self.user_id_of(auth).await?;
-        let withheld = &self.withheld_change_of(user_id).await?.ids;
+        let withheld = self.withheld_change_of(user_id).await?;
         let mut conn = self.pool().acquire().await?;
-        super::super::received_standing::payments_on(&mut conn, user_id, withheld).await
+        super::super::received_standing::payments_on(&mut conn, user_id, &withheld).await
     }
 
     async fn find_proven_tx_reqs(

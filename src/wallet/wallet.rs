@@ -41,8 +41,8 @@ use crate::services::{Chain, WalletServices};
 use crate::storage::broadcast::BroadcastOutcome;
 use crate::storage::entities::{TableCertificate, TableCertificateField, TransactionStatus};
 use crate::storage::{
-    AuthId, FindOutputsArgs, ReceivedAnswer, ReceivedTake, Sends, StorageProcessActionArgs,
-    WalletStorageProvider,
+    AuthId, FindOutputsArgs, ReceivedAnswer, ReceivedTake, ReceivedWait, Sends,
+    StorageProcessActionArgs, WalletStorageProvider,
 };
 
 use super::draft;
@@ -873,7 +873,13 @@ where
                 let standing = standing.ok().flatten();
                 let word = standing.map(|standing| standing.word);
                 let least = standing.map_or_else(Default::default, |s| s.taken_on);
-                Some(super::internalize_answer::held_sentence(word, least))
+                let waits = standing.and_then(|standing| standing.plain.waits);
+                Some(match waits {
+                    Some(ReceivedWait::Withheld) => {
+                        super::internalize_answer::withheld_sentence(&answer)
+                    }
+                    _ => super::internalize_answer::held_sentence(word, least),
+                })
             } else {
                 None
             };
