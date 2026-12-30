@@ -260,7 +260,27 @@ impl Scene {
         Ok(to_base64(&made.signable_transaction.unwrap().reference))
     }
 
-    /// The action `reference` of [`Self::starts_own`] signed: its txid.
+    /// An action of the wallet that names the output `vout` of the payment `at`,
+    /// one the wallet holds no row of, brings the payment in its bundle and pays
+    /// `satoshis`, made and not signed: its reference.
+    pub async fn starts_over(&self, at: usize, vout: u32, satoshis: u64) -> Result<String, String> {
+        let mut args = payment_of(satoshis, false, true);
+        args.labels = Some(vec!["underReceivedRule".into()]);
+        args.input_beef = Some(self.bundle(at).to_binary().unwrap());
+        args.inputs = Some(vec![CreateActionInput {
+            outpoint: Outpoint::new(self.paid[at].txid(), vout),
+            input_description: "an output never the wallet's".into(),
+            unlocking_script: None,
+            unlocking_script_length: Some(1),
+            sequence_number: None,
+        }]);
+        let made = self.w.create_action(args, APP).await;
+        let made = made.map_err(|e| e.to_string())?;
+        Ok(to_base64(&made.signable_transaction.unwrap().reference))
+    }
+
+    /// The action `reference` of [`Self::starts_own`] or [`Self::starts_over`]
+    /// signed: its txid.
     pub async fn signs_own(&self, reference: &str, no_send: bool) -> String {
         let spend = SignActionSpend {
             unlocking_script: anyone_unlock().to_binary(),

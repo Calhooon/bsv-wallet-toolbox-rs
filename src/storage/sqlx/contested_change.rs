@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use sqlx::SqliteConnection;
 
 use super::competitor_proof::inputs_of;
-use super::spends::{self, Line, Outpoint};
+use super::spends::{self, named_unsigned, Line, Outpoint};
 use crate::error::{Error, Result};
 use crate::storage::sqlx::stored_rows::{fits, flag, get, whole};
 
@@ -135,18 +135,20 @@ impl WithheldOnce {
     }
 
     /// The action `id` was made over coins this pass offered, and is not
-    /// signed or not yet stored: each transaction it is built on that shares a
-    /// coin with another keeps its place from this write on
-    /// ([`Judged::keep_places_on`]).
-    pub async fn built_on(&self, conn: &mut SqliteConnection, id: i64) -> Result<()> {
+    /// signed or not yet stored; `outside` are the coins it names that have no
+    /// row. Each transaction it is built on that shares a coin with another
+    /// keeps its place from this write on ([`Judged::keep_places_on`]).
+    pub async fn built_on(
+        &self,
+        conn: &mut SqliteConnection,
+        user_id: i64,
+        id: i64,
+        outside: &[Outpoint],
+    ) -> Result<()> {
         let Some(judged) = &self.judged else {
             return Ok(());
         };
-        let makers = "SELECT DISTINCT transaction_id FROM outputs WHERE spent_by = ?";
-        let makers: Vec<i64> = sqlx::query_scalar(makers)
-            .bind(id)
-            .fetch_all(&mut *conn)
-            .await?;
+        let makers = spends::makers_of(conn, user_id, id, outside).await?;
         judged.keep_places_on(conn, &makers).await
     }
 }
@@ -195,12 +197,15 @@ pub(crate) struct Said {
     /// What each transaction spends whose bytes, or whose row, were written;
     /// `None` where no copy of its bytes can be read.
     spends: Vec<(String, Option<Vec<Outpoint>>)>,
+    /// The makers of the coins with no row that an action written names.
+    names: Vec<String>,
 }
 
 /// One statement, since a listing waits for it: SQLite's `data_version` (0),
 /// then the rows of [`Written`]: a record (1), an output and its maker (2),
 /// a proof's check or a service's word (3), a proof (4), a transaction (5) and
-/// a request (6), the last three with their bytes.
+/// a request (6), these three with their bytes, and whose output an action names
+/// that has no row (7), which is written with the action's own row.
 const WRITTEN_SQL: &str = "\
     SELECT 0, data_version, NULL, NULL, NULL FROM pragma_data_version \
     UNION ALL SELECT 1, event_id, NULL, NULL, NULL FROM json_each(?1) CROSS JOIN monitor_events \
@@ -216,7 +221,9 @@ const WRITTEN_SQL: &str = "\
     UNION ALL SELECT 5, 0, NULL, lower(txid), raw_tx FROM json_each(?5) \
       CROSS JOIN transactions ON transaction_id = value \
     UNION ALL SELECT 6, 0, NULL, lower(txid), raw_tx FROM json_each(?6) \
-      CROSS JOIN proven_tx_reqs ON proven_tx_req_id = value";
+      CROSS JOIN proven_tx_reqs ON proven_tx_req_id = value \
+    UNION ALL SELECT 7, 0, NULL, other_txid, NULL FROM json_each(?5) \
+      CROSS JOIN action_relations ON transaction_id = value AND kind >= 'names:' AND kind < 'names;'";
 
 /// What `written` says now, and the store's `data_version` on `conn`.
 pub(crate) async fn said_on(conn: &mut SqliteConnection, written: Written) -> Result<(i64, Said)> {
@@ -244,6 +251,7 @@ pub(crate) async fn said_on(conn: &mut SqliteConnection, written: Written) -> Re
             (1, ..) => said.record = true,
             (2, Some(maker), _) => said.outputs.push((id, maker)),
             (3, _, Some(txid)) => said.proofs.push(txid),
+            (7, _, Some(txid)) => said.names.push(txid),
             (4..=6, _, Some(txid)) => {
                 if what == 4 {
                     said.proofs.push(txid.clone());
@@ -314,6 +322,7 @@ impl ReadFrom {
         !said.record
             && !said.transactions.iter().any(|id| self.members.contains(id))
             && !said.proofs.iter().any(|txid| self.txids.contains(txid))
+            && !said.names.iter().any(|txid| self.open_txids.contains(txid))
             && !said
                 .outputs
                 .iter()
@@ -844,28 +853,30 @@ struct Input {
 /// its maker's txid (`idx_transactions_txid`, then the outputs' own key), each
 /// with its maker. One the store holds no row of is `shared` where two
 /// transactions name it by the index of inputs, which holds what the one asked
-/// for spends, or an action not signed yet names it; and `recorded` says
+/// for spends, or an action not signed yet names it ([`named_unsigned`]); and
+/// `recorded` says
 /// whether the store holds any record. All of it is asked here, in one pass
 /// that answers no row where there is nothing to say: every payment asks it
 /// and nearly always there is not.
-const INPUTS_SQL: &str = "\
-    SELECT c.key AS at, o.output_id, o.spendable, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
+const INPUTS_SQL: &str = concat!(
+    "SELECT c.key AS at, o.output_id, o.spendable, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
            maker.transaction_id AS maker, maker.txid AS maker_txid, maker.status AS maker_status, \
            EXISTS (SELECT 1 FROM monitor_events WHERE event = 'inputHeldByAnother') AS recorded, \
            o.output_id IS NULL AND ( \
              EXISTS (SELECT 1 FROM tx_inputs i \
                WHERE i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
                  AND i.vin IS NOT NULL LIMIT 1 OFFSET 1) \
-             OR EXISTS (SELECT 1 FROM action_relations r \
-               WHERE r.other_txid = c.value ->> 0 AND r.kind = 'names:' || (c.value ->> 1) \
-                 AND r.holds = 1)) AS shared \
+             OR EXISTS (SELECT 1 FROM (SELECT 1) ",
+    named_unsigned!("c.value ->> 0", "(c.value ->> 1)"),
+    ")) AS shared \
     FROM json_each(?1) c \
     LEFT JOIN transactions maker \
       ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) AND +maker.user_id = ?2 \
     LEFT JOIN outputs o ON o.transaction_id = maker.transaction_id AND o.vout = c.value ->> 1 \
       AND +o.user_id = ?2 \
     LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
-    WHERE recorded OR o.output_id IS NOT NULL OR maker.status <> 'completed' OR shared";
+    WHERE recorded OR o.output_id IS NOT NULL OR maker.status <> 'completed' OR shared"
+);
 
 /// What a transaction spends, as the store holds it.
 #[derive(Debug, Default)]

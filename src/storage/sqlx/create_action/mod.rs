@@ -484,7 +484,9 @@ impl Door<'_> {
                     .await?;
             }
         }
-        withheld.built_on(&mut tx, transaction_id).await?;
+        withheld
+            .built_on(&mut tx, user_id, transaction_id, &outside)
+            .await?;
         let now = Utc::now();
         super::contested_change::record_started_on(&mut tx, user_id, transaction_id, outside, now)
             .await?;

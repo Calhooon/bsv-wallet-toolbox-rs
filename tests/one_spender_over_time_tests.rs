@@ -581,3 +581,96 @@ async fn an_own_action_over_a_coin_a_mined_payment_spends_is_refused() {
     }
     assert_eq!(scene.records().await, 0, "nothing is written");
 }
+
+/// An action not signed yet names an output of the offered payment that was
+/// never the wallet's. It is built on that payment as one that spends its change
+/// is: the payment keeps its place beside an own action started later on the
+/// coin, and is offered still once each of them is signed.
+#[tokio::test]
+async fn an_action_over_an_output_with_no_row_keeps_its_payments_place() {
+    for pair_first in [true, false] {
+        let mut scene = Scene::new().await;
+        for minute in 0..2 {
+            let at = scene.received(&[1], &[]).await;
+            scene.node_word(at, minute).await;
+            if at == 0 && !pair_first {
+                break;
+            }
+        }
+        let over = scene.starts_over(0, 1, 5_000).await.unwrap();
+        if !pair_first {
+            // Offered by the order alone it would not be: it has no word.
+            let word = "UPDATE broadcast_seen SET status = 'unknown' WHERE txid = ?";
+            scene.sql(word, &scene.txid(0)).await;
+            scene.received(&[1], &[]).await;
+            scene.node_word(1, 1).await;
+        }
+        let own = scene.starts_own(1, 9_000).await.unwrap();
+        let own = scene.signs_own(&own, false).await;
+        seen(&scene.store, &own).await;
+        let counted = scene.counted().await;
+        println!(
+            "pair first {pair_first}: the payment built on counted {}, the own action {}, the other {}",
+            counted.contains(&scene.txid(0)),
+            counted.contains(&own),
+            counted.contains(&scene.txid(1)),
+        );
+        assert!(!counted.contains(&own), "it waits");
+        assert!(!counted.contains(&scene.txid(1)), "it waits");
+        let over = scene.signs_own(&over, false).await;
+        seen(&scene.store, &over).await;
+        let counted = scene.counted().await;
+        assert!(!counted.contains(&own), "it waits still");
+        assert!(counted.contains(&over), "over the one offered");
+    }
+}
+
+/// A mined child shows its parent through an output that was never the
+/// wallet's: one that ended, and one that waits. What else spends the parent's
+/// coin waits from the write in which the child completes.
+#[tokio::test]
+async fn a_mined_child_shows_its_parent_through_an_output_with_no_row() {
+    for ended in [true, false] {
+        let mut scene = Scene::new().await;
+        let parent = scene.received(&[1], &[]).await;
+        if ended {
+            scene.ends(parent).await;
+        }
+        let other = scene.received(&[1], &[]).await;
+        scene.node_word(other, 0).await;
+        if !ended {
+            scene.node_word(parent, 1).await;
+        }
+        let child = scene.received(&[2], &[parent]).await;
+        scene.node_word(child, 2).await;
+        let counted = scene.counted().await;
+        assert!(counted.contains(&scene.txid(other)), "offered until then");
+        mined_at(&scene.store, &scene.txid(child), HEIGHT + 70).await;
+        let counted = scene.counted().await;
+        println!(
+            "parent ended {ended}: the other counted {}, the child {}",
+            counted.contains(&scene.txid(other)),
+            counted.contains(&scene.txid(child))
+        );
+        assert!(!counted.contains(&scene.txid(other)), "ended {ended}");
+        assert!(counted.contains(&scene.txid(child)), "ended {ended}");
+        let asked = "SELECT status FROM proven_tx_reqs WHERE txid = ?";
+        let asked = sqlx::query_scalar::<_, String>(asked).bind(scene.txid(parent));
+        let asked = asked.fetch_one(scene.store.pool()).await.unwrap();
+        assert_eq!(asked, "unmined", "its own proof is asked for");
+    }
+}
+
+/// The time kept of a first word goes with the proof of its payment also where
+/// the only other that spends its coin is an action not signed yet.
+#[tokio::test]
+async fn the_time_kept_goes_with_the_proof_beside_an_unsigned_action() {
+    let mut scene = Scene::new().await;
+    scene.starts_own(1, 9_000).await.unwrap();
+    let paid = scene.received(&[1], &[]).await;
+    scene.node_word(paid, 0).await;
+    scene.word_by(paid, "a node", 9).await;
+    assert_eq!(scene.times_kept().await, [scene.txid(paid)]);
+    mined_at(&scene.store, &scene.txid(paid), HEIGHT + 70).await;
+    assert_eq!(scene.times_kept().await, [""; 0]);
+}
