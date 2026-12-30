@@ -147,7 +147,8 @@ const NAMES: &str = "names:";
 /// (`[txid, vout]` each), by the coin's place, then the actions not signed
 /// that name one: but for one that is `failed`, with no proof checked here, and
 /// that nothing was built on, by the index or a coin's row, which spends
-/// nothing.
+/// nothing. A bare `user_id = ?1` has the statement prepared again at every
+/// call, which costs eight times what it reads.
 const AT_COINS_SQL: &str = "\
     SELECT c.key, t.transaction_id, 1 AS signed FROM json_each(?2) c \
       CROSS JOIN tx_inputs i ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
@@ -162,7 +163,7 @@ const AT_COINS_SQL: &str = "\
       CROSS JOIN action_relations r \
         ON r.other_txid = c.value ->> 0 AND r.kind = 'names:' || (c.value ->> 1) AND r.holds = 1 \
       CROSS JOIN transactions t ON t.transaction_id = r.transaction_id \
-      WHERE t.user_id = ?1 AND t.status <> 'failed' AND COALESCE(length(t.raw_tx), 0) = 0 \
+      WHERE +t.user_id = ?1 AND t.status <> 'failed' AND COALESCE(length(t.raw_tx), 0) = 0 \
     ORDER BY 1, 3 DESC, 2";
 
 /// Records that the action `transaction_id` names the output `vout` of

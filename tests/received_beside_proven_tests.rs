@@ -214,8 +214,9 @@ async fn cell(pays: Pays, depth: Depth, when: When, least: ReceivedTake) {
             let said = match depth {
                 Depth::At => "review [DoubleSpend] [Failed]",
                 // A proof above the depth, of a payment that beats nothing in
-                // the store, was not checked: it is when it is met again.
-                _ if (pays, depth, least) == unchecked => "accepted",
+                // the store, was not checked: it is when it is met again. Until
+                // then the wallet's own payment is offered and this one waits.
+                _ if (pays, depth, least) == unchecked => "review [DoubleSpend] [Sending]",
                 Depth::Below => "review [ServiceError] [Sending]",
             };
             assert_eq!(common::read_answer(answer), said, "{cell}");

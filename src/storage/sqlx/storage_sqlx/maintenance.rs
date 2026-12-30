@@ -561,15 +561,22 @@ impl StorageSqlx {
             }
         }
 
-        self.drop_stray_first_words().await?;
+        if params.purge_failed || params.purge_completed {
+            self.drop_stray_first_words().await?;
+        }
         Ok(PurgeResults { count, log })
     }
 
     /// The times an older build kept of the first word of a payment that no
-    /// longer waits for a proof (`held_receipts`).
+    /// longer waits for a proof (`held_receipts`). With none nothing is written.
     async fn drop_stray_first_words(&self) -> Result<()> {
         let stray = super::super::held_receipts::stray_first_node_words();
-        sqlx::query(sqlx::AssertSqlSafe(stray))
+        let any = format!("SELECT EXISTS (SELECT 1 FROM {stray})");
+        let any = sqlx::query_scalar(sqlx::AssertSqlSafe(any)).fetch_one(self.pool());
+        if !any.await? {
+            return Ok(());
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {stray}")))
             .write_on(self)
             .await?;
         Ok(())
