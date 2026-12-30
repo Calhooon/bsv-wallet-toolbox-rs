@@ -1944,7 +1944,9 @@ pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> R
     }
     let mut line = super::spends::built_on(&mut tx, &ids).await?;
     let with = super::ended_line::With::WhatNobodyHolds;
-    let ended = super::ended_line::end_on(storage, &mut tx, &mut line, &ids, with, now).await?;
+    let why = super::end_record::Why::of(super::end_record::EndCause::PostFailed);
+    let ended =
+        super::ended_line::end_on(storage, &mut tx, &mut line, &ids, with, why, now).await?;
 
     // 2. Mark created outputs as unspendable
     // Use a subquery to find the transaction_id, then update outputs for that tx.

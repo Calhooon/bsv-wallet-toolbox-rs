@@ -496,6 +496,10 @@ pub async fn process_action_internal(
         inputs = ActionInputs::recorded_on(&mut tx, user_id, &args).await?;
     }
     let results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
+    // `signAction` answers with the signed bytes whatever its options say.
+    if let Some(txid) = args.returned_unsent() {
+        super::recovery_records::record_returned_on(&mut tx, user_id, txid).await?;
+    }
     super::storage_sqlx::commit(tx).await?;
     Ok(results)
 }
@@ -1307,7 +1311,7 @@ pub(super) async fn process_action_writes(
         .await?;
         super::recovery_records::record_inputs_on(&mut *tx, txid, raw_tx).await?;
 
-        if args.is_no_send && !args.is_send_with {
+        if args.returned_unsent().is_some() {
             txids_to_broadcast = Vec::new();
         } else {
             made = request.map(|id| {

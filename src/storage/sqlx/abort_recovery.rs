@@ -38,10 +38,10 @@
 //! `unmined` beside a `failed` row whose inputs are released never stands
 //! after a take: a coin offered while the network holds a spend of it.
 //!
-//! THE ABORT'S MARK: the abort writes, in its own write, the request's
-//! history key `abort` naming the transaction row it failed and the
-//! outputs it closed; the recovery reads it for those outputs and marks it
-//! recovered (once).
+//! THE ABORT'S MARK ([`AbortMark`]): the abort writes, in its own write, the
+//! request's history key `abort` naming who gave the payment up, the action
+//! and the outputs it closed; the recovery reads it for those outputs and
+//! marks it recovered (once).
 //!
 //! An input another action of the wallet spent meanwhile stays with that
 //! action: the two are competitors. The recovery queues the recovered txid
@@ -57,8 +57,11 @@
 //! (`TakeRows::LiftFailed`), each inside the take's write, and a checked
 //! proof's completion of a `failed` row (`proof_completion`).
 
+use chrono::{DateTime, Utc};
 use sqlx::SqliteConnection;
 
+use super::abort_action::AbortedBy;
+use super::end_record::{EndCause, Why};
 use super::storage_sqlx::StorageSqlx;
 use crate::storage::sqlx::stored_rows::{counted, flag, get};
 use crate::Result;
@@ -66,15 +69,100 @@ use crate::Result;
 /// The request's history key of the abort's mark.
 const ABORT_KEY: &str = "abort";
 
-/// The history with the abort's mark: `transaction_id` failed by the
-/// host's abort, `closed` the outputs of it the abort made unspendable, or
-/// left for the status review to.
-pub(crate) fn mark_abort(
-    history: &str,
-    transaction_id: i64,
-    closed: &[i64],
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
+/// THE ABORT'S MARK, on the request's history, which a sync carries (the
+/// record beside the row, `end_record.rs`, it does not). It means the same in
+/// every store that holds it: the action by its reference, the outputs by
+/// their indexes in the transaction.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AbortMark {
+    pub(crate) when: Option<DateTime<Utc>>,
+    /// Who gave the payment up; an earlier version did not say.
+    pub(crate) by: Option<AbortedBy>,
+    pub(crate) reference: Option<String>,
+    /// The action's row in the store that aborted it: what an earlier version
+    /// finds the mark by, and how one of its own marks is found.
+    pub(crate) transaction_id: Option<i64>,
+    /// The indexes of the outputs the abort made unspendable, or left for the
+    /// status review to.
+    pub(crate) outputs: Option<Vec<u32>>,
+    /// The same by their rows, as an earlier version names them.
+    pub(crate) closed: Vec<i64>,
+    /// A take has undone the abort.
+    pub(crate) recovered: bool,
+}
+
+/// The mark's word for each of who gives a payment up.
+const BY: [(&str, AbortedBy); 2] = [
+    ("user", AbortedBy::ItsUser),
+    ("monitor", AbortedBy::TheMonitor),
+];
+
+impl AbortMark {
+    /// The mark on a request's history, where there is one.
+    pub(crate) fn of(history: &str) -> Option<Self> {
+        let history: serde_json::Value = serde_json::from_str(history).ok()?;
+        let mark = history.get(ABORT_KEY)?;
+        let text = |key: &str| mark.get(key).and_then(serde_json::Value::as_str);
+        let list = |key: &str| mark.get(key).and_then(serde_json::Value::as_array);
+        let when = text("when").and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        let by = text("by").and_then(|by| BY.iter().find(|(word, _)| *word == by));
+        let index = |vout: &serde_json::Value| u32::try_from(vout.as_u64()?).ok();
+        let rows = |ids: &Vec<serde_json::Value>| ids.iter().filter_map(|id| id.as_i64()).collect();
+        Some(Self {
+            when: when.map(|at| at.with_timezone(&Utc)),
+            by: by.map(|(_, by)| *by),
+            reference: text("reference").map(str::to_string),
+            transaction_id: mark
+                .get("transactionId")
+                .and_then(serde_json::Value::as_i64),
+            outputs: list("outputs").map(|o| o.iter().filter_map(index).collect()),
+            closed: list("closed").map(rows).unwrap_or_default(),
+            recovered: mark.get("recovered").is_some(),
+        })
+    }
+
+    /// The mark as this build writes it: the closed outputs by their place in
+    /// the transaction (`outputs`), and no list of rows (`closed`), which an
+    /// earlier build of this line wrote and [`Self::of`] still reads. 0.14.0
+    /// is the first tagged version that reads a mark. A LATER CHANGE OF THIS
+    /// FORM WRITES THE OLD FIELDS BESIDE THE NEW ONES: a host may move a store
+    /// back between tagged versions, and the older one reads what it knows.
+    fn written(&self) -> serde_json::Value {
+        let by = self.by.and_then(|by| BY.iter().find(|(_, of)| *of == by));
+        serde_json::json!({
+            "when": self.when.map(|at| at.to_rfc3339()),
+            "by": by.map(|(word, _)| *word),
+            "reference": self.reference,
+            "transactionId": self.transaction_id,
+            "outputs": self.outputs,
+        })
+    }
+
+    /// Whether it stands and is of the action `reference`, as far as it says.
+    pub(crate) fn may_be_of(&self, reference: &str) -> bool {
+        let named = self.reference.as_deref();
+        !self.recovered && named.is_none_or(|named| named == reference)
+    }
+
+    /// Why the payment ended, by the mark.
+    pub(crate) fn cause(&self) -> EndCause {
+        match self.by {
+            Some(AbortedBy::ItsUser) => EndCause::AbortedByUser,
+            Some(AbortedBy::TheMonitor) => EndCause::AgedOut,
+            None => EndCause::Aborted,
+        }
+    }
+
+    pub(crate) fn why(&self) -> Why<'_> {
+        Why {
+            outputs: self.outputs.as_deref(),
+            ..Why::of(self.cause())
+        }
+    }
+}
+
+/// The history with the abort's `mark`.
+pub(crate) fn mark_abort(history: &str, mark: &AbortMark) -> String {
     let mut object = match serde_json::from_str::<serde_json::Value>(history) {
         Ok(serde_json::Value::Object(map)) => map,
         _ if history.trim().is_empty() => serde_json::Map::new(),
@@ -84,24 +172,17 @@ pub(crate) fn mark_abort(
             map
         }
     };
-    object.insert(
-        ABORT_KEY.to_string(),
-        serde_json::json!({
-            "when": now.to_rfc3339(),
-            "transactionId": transaction_id,
-            "closed": closed,
-        }),
-    );
+    object.insert(ABORT_KEY.to_string(), mark.written());
     serde_json::Value::Object(object).to_string()
 }
 
-/// Write the abort's mark on `txid`'s request, in the abort's write.
+/// Write the abort's `mark` on `txid`'s request, in the abort's write. The
+/// request's stamp moves with it, so the next sync carries the mark.
 pub(crate) async fn write_abort_mark(
     conn: &mut SqliteConnection,
     txid: &str,
-    transaction_id: i64,
-    closed: &[i64],
-    now: chrono::DateTime<chrono::Utc>,
+    mark: &AbortMark,
+    now: DateTime<Utc>,
 ) -> Result<()> {
     let row: Option<(i64, String)> =
         sqlx::query_as("SELECT proven_tx_req_id, history FROM proven_tx_reqs WHERE txid = ?")
@@ -111,8 +192,9 @@ pub(crate) async fn write_abort_mark(
     let Some((id, history)) = row else {
         return Ok(());
     };
-    sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
-        .bind(mark_abort(&history, transaction_id, closed, now))
+    sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+        .bind(mark_abort(&history, mark))
+        .bind(now)
         .bind(id)
         .execute(&mut *conn)
         .await?;
@@ -192,37 +274,43 @@ pub(crate) async fn failed_outgoing_rows(
     Ok(rows)
 }
 
-/// The outputs the abort's mark on `txid`'s request names as closed, when
-/// the mark names `transaction_id` and no take has recovered it.
+/// The rows of the outputs the abort's mark on `txid`'s request names as
+/// closed, when the mark is of the action `transaction_id` and no take has
+/// recovered it.
 async fn abort_mark_for(
     conn: &mut SqliteConnection,
     txid: &str,
     transaction_id: i64,
 ) -> Result<Option<Vec<i64>>> {
-    let history: Option<String> =
-        sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-            .bind(txid)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let history = history
-        .and_then(|h| serde_json::from_str::<serde_json::Value>(&h).ok())
-        .unwrap_or_default();
-    let Some(mark) = history.get(ABORT_KEY) else {
+    let held: Option<(String, String)> = sqlx::query_as(
+        "SELECT r.history, t.reference FROM proven_tx_reqs r, transactions t \
+         WHERE r.txid = ? AND t.transaction_id = ?",
+    )
+    .bind(txid)
+    .bind(transaction_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((history, reference)) = held else {
         return Ok(None);
     };
-    let names = mark
-        .get("transactionId")
-        .and_then(serde_json::Value::as_i64)
-        == Some(transaction_id);
-    if !names || mark.get("recovered").is_some() {
+    let Some(mark) = AbortMark::of(&history).filter(|mark| mark.may_be_of(&reference)) else {
+        return Ok(None);
+    };
+    if mark.reference.is_none() && mark.transaction_id != Some(transaction_id) {
         return Ok(None);
     }
-    Ok(Some(
-        mark.get("closed")
-            .and_then(|v| v.as_array())
-            .map(|ids| ids.iter().filter_map(serde_json::Value::as_i64).collect())
-            .unwrap_or_default(),
-    ))
+    let Some(outputs) = &mark.outputs else {
+        return Ok(Some(mark.closed));
+    };
+    let rows = sqlx::query_scalar(
+        "SELECT output_id FROM outputs WHERE transaction_id = ? \
+           AND vout IN (SELECT value FROM json_each(?)) ORDER BY output_id",
+    )
+    .bind(transaction_id)
+    .bind(serde_json::to_string(outputs)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Some(rows))
 }
 
 /// Append `note` to `txid`'s request's history, on the caller's write (no
@@ -323,6 +411,7 @@ impl StorageSqlx {
              WHERE instr(r.history, '\"recovered\"') > 0 \
                AND CASE WHEN json_valid(r.history) \
                    THEN json_extract(r.history, '$.abort.recovered') IS NOT NULL \
+                    AND json_type(r.history, '$.abort.outputs') IS NULL \
                     AND COALESCE(json_array_length(r.history, '$.abort.closed'), 0) = 0 END \
                AND EXISTS (SELECT 1 FROM transactions t CROSS JOIN outputs o \
                      ON o.transaction_id = t.transaction_id \
@@ -620,6 +709,7 @@ pub(crate) async fn recover_released_on(
         .bind(transaction_id)
         .execute(&mut *conn)
         .await?;
+        super::end_record::brought_back_on(conn, &[transaction_id], now).await?;
         let opens = !matches!(cause, RecoveryCause::Unfail(_));
         let closed = if opens {
             // A mark that names none is an earlier version's, whose review

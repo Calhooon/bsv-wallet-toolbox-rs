@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 
 use super::super::contested_change::ask_for_proof_on;
+use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
 use super::super::spends::built_on;
 use super::super::word_scope::BesideUnchecked;
 use super::stale_proofs::may_be_taken;
-use super::unfail::asked_about_by_unfail;
 use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
@@ -33,26 +33,6 @@ async fn invalid_word_rows_on(
     let unchecked = BesideUnchecked::Stands;
     super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
-
-/// Both purges' delete of ended requests, by their age, which runs from the end
-/// of the payment (`ended_line` stamps the request). The request of a
-/// payment that still stands is left, however old: one with a row that is
-/// live, neither `failed` nor `completed`, whoever's (the condition
-/// `held_receipts::only_held_receipts` counts live rows by). The proof or the
-/// word that ends the payment later is judged beside it. Left too, however
-/// old, is every request the unfail pass asks about
-/// (`unfail::asked_about_by_unfail`): it alone finds a failed payment that was
-/// mined after all. That is asked first: the rows it keeps are read again by
-/// every purge.
-const PURGE_ENDED_REQUESTS: &str = concat!(
-    "DELETE FROM proven_tx_reqs AS r \
-    WHERE status IN ('failed', 'invalid', 'doubleSpend') \
-      AND updated_at < ? \
-      AND NOT ",
-    asked_about_by_unfail!(),
-    " AND NOT EXISTS (SELECT 1 FROM transactions t \
-        WHERE t.txid = r.txid AND t.status NOT IN ('failed', 'completed'))",
-);
 
 /// Check 1's candidates: every row a broadcaster may have taken
 /// (`stale_proofs::may_be_taken`) of a txid whose request reads `invalid`
@@ -127,7 +107,8 @@ async fn fail_invalid_word_rows_on(
     }
     failed_ids.retain(|id| !left.contains(id));
     let with = With::WhatNobodyHolds;
-    let ended = end_on(storage, conn, &mut line, &failed_ids, with, now).await?;
+    let why = Why::of(EndCause::RequestInvalid);
+    let ended = end_on(storage, conn, &mut line, &failed_ids, with, why, now).await?;
     Ok((failed_ids, ended))
 }
 
@@ -344,24 +325,11 @@ impl StorageSqlx {
             });
         }
 
-        // 1. Clear raw_tx and input_beef on old completed transactions (TS pattern)
+        // 1. Clear raw_tx and input_beef of old completed transactions (`last_copy`)
         if params.purge_completed {
-            let result = sqlx::query(
-                r#"
-                UPDATE transactions
-                SET raw_tx = NULL, input_beef = NULL, updated_at = ?
-                WHERE user_id = ?
-                  AND status = 'completed'
-                  AND updated_at < ?
-                  AND (raw_tx IS NOT NULL OR input_beef IS NOT NULL)
-                "#,
-            )
-            .bind(chrono::Utc::now())
-            .bind(user_id)
-            .bind(cutoff)
-            .write_on(&store)
-            .await?;
-            let rows = counted(result.rows_affected());
+            let rows = store
+                .clear_completed_payments(cutoff, Some(user_id))
+                .await?;
             if rows > 0 {
                 log.push_str(&format!(
                     "Cleared raw_tx from {} completed transactions.\n",
@@ -373,11 +341,7 @@ impl StorageSqlx {
 
         // 2. Delete old ended proven_tx_reqs, but of what stands or is asked about
         if params.purge_failed {
-            let result = sqlx::query(PURGE_ENDED_REQUESTS)
-                .bind(cutoff)
-                .write_on(&store)
-                .await?;
-            let rows = counted(result.rows_affected());
+            let rows = store.delete_ended_requests(cutoff).await?;
             if rows > 0 {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
                 count = count.saturating_add(rows);
@@ -558,17 +522,14 @@ impl StorageSqlx {
     pub(super) async fn purge_data_impl(&self, params: PurgeParams) -> Result<PurgeResults> {
         let mut count = 0u32;
         let mut log = String::new();
-        let now = chrono::Utc::now();
-        let cutoff = super::before(now, chrono::Duration::days(i64::from(params.max_age_days)));
+        let cutoff = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::days(i64::from(params.max_age_days)),
+        );
 
         if params.purge_failed {
             // Delete old ended proven_tx_reqs, but of what stands or is asked about
-            let result = sqlx::query(PURGE_ENDED_REQUESTS)
-                .bind(cutoff)
-                .write_on(self)
-                .await?;
-
-            let deleted = counted(result.rows_affected());
+            let deleted = self.delete_ended_requests(cutoff).await?;
             count = count.saturating_add(deleted);
             log.push_str(&format!(
                 "Purged {} failed/invalid proven_tx_reqs\n",
@@ -577,45 +538,15 @@ impl StorageSqlx {
         }
 
         if params.purge_completed {
-            // DELETE old completed proven_tx_reqs entirely (TS reference pattern).
-            // The proof is stored in proven_txs; the request row is disposable.
-            // TS uses DELETE (not UPDATE SET NULL) because raw_tx is NOT NULL.
-            let result = sqlx::query(
-                r#"
-                DELETE FROM proven_tx_reqs
-                WHERE status = 'completed'
-                  AND proven_tx_id IS NOT NULL
-                  AND updated_at < ?
-                "#,
-            )
-            .bind(cutoff)
-            .write_on(self)
-            .await?;
-
-            let deleted = counted(result.rows_affected());
+            // The reference's delete: the proof is in its own row, the request is
+            // done with.
+            let deleted = self.delete_completed_requests(cutoff).await?;
             count = count.saturating_add(deleted);
             if deleted > 0 {
                 log.push_str(&format!("Deleted {} completed proven_tx_reqs\n", deleted));
             }
 
-            // Also clear raw_tx and input_beef on old completed transactions
-            // (TS: sets rawTx=null, inputBEEF=null on transactions table)
-            let result = sqlx::query(
-                r#"
-                UPDATE transactions
-                SET raw_tx = NULL, input_beef = NULL, updated_at = ?
-                WHERE status = 'completed'
-                  AND proven_tx_id IS NOT NULL
-                  AND updated_at < ?
-                  AND (raw_tx IS NOT NULL OR input_beef IS NOT NULL)
-                "#,
-            )
-            .bind(now)
-            .bind(cutoff)
-            .write_on(self)
-            .await?;
-
-            let cleaned = counted(result.rows_affected());
+            let cleaned = self.clear_completed_payments(cutoff, None).await?;
             count = count.saturating_add(cleaned);
             if cleaned > 0 {
                 log.push_str(&format!(
@@ -636,134 +567,6 @@ mod tests {
     // =========================================================================
     // purge_data — monitor-level SQL correctness tests
     // =========================================================================
-
-    /// Monitor-level purge_data DELETEs completed proven_tx_reqs (not UPDATE SET NULL).
-    /// This matches the TS reference pattern where the row is deleted entirely
-    /// because the proof is stored in proven_txs and the request is disposable.
-    #[test]
-    fn test_monitor_purge_deletes_completed_proven_tx_reqs() {
-        let sql = r#"
-                DELETE FROM proven_tx_reqs
-                WHERE status = 'completed'
-                  AND proven_tx_id IS NOT NULL
-                  AND updated_at < ?
-                "#;
-        assert!(sql.contains("DELETE FROM proven_tx_reqs"));
-        assert!(sql.contains("status = 'completed'"));
-        assert!(sql.contains("proven_tx_id IS NOT NULL"));
-        assert!(sql.contains("updated_at < ?"));
-        // Must NOT be an UPDATE — the whole row is deleted
-        assert!(!sql.contains("UPDATE"));
-        assert!(!sql.contains("SET"));
-    }
-
-    /// Monitor-level purge_data clears BOTH raw_tx AND input_beef on completed
-    /// transactions. Previously only raw_tx was cleared; now input_beef is also
-    /// set to NULL to match the TS reference.
-    #[test]
-    fn test_monitor_purge_nulls_raw_tx_and_input_beef_on_transactions() {
-        let sql = r#"
-                UPDATE transactions
-                SET raw_tx = NULL, input_beef = NULL, updated_at = ?
-                WHERE status = 'completed'
-                  AND proven_tx_id IS NOT NULL
-                  AND updated_at < ?
-                  AND (raw_tx IS NOT NULL OR input_beef IS NOT NULL)
-                "#;
-        assert!(sql.contains("UPDATE transactions"));
-        assert!(sql.contains("SET raw_tx = NULL, input_beef = NULL"));
-        assert!(sql.contains("status = 'completed'"));
-        assert!(sql.contains("proven_tx_id IS NOT NULL"));
-        // Only targets rows that still have data to clear
-        assert!(sql.contains("raw_tx IS NOT NULL OR input_beef IS NOT NULL"));
-    }
-
-    /// When purge_completed is false, the monitor purge skips BOTH the
-    /// proven_tx_reqs DELETE and the transactions UPDATE.
-    #[test]
-    fn test_monitor_purge_completed_false_skips_both_operations() {
-        let params = PurgeParams {
-            max_age_days: 30,
-            purge_completed: false,
-            purge_failed: true,
-        };
-        assert!(!params.purge_completed);
-        // The purge_failed branch (DELETE failed/invalid/doubleSpend) should still run
-        assert!(params.purge_failed);
-    }
-
-    /// When purge_failed is false, the failed proven_tx_reqs DELETE is skipped.
-    #[test]
-    fn test_monitor_purge_failed_false_skips_failed_delete() {
-        let params = PurgeParams {
-            max_age_days: 30,
-            purge_completed: true,
-            purge_failed: false,
-        };
-        assert!(params.purge_completed);
-        assert!(!params.purge_failed);
-    }
-
-    /// When both flags are false, nothing is purged.
-    #[test]
-    fn test_monitor_purge_both_disabled_skips_all() {
-        let params = PurgeParams {
-            max_age_days: 30,
-            purge_completed: false,
-            purge_failed: false,
-        };
-        assert!(!params.purge_completed);
-        assert!(!params.purge_failed);
-    }
-
-    /// The failed proven_tx_reqs DELETE targets the correct statuses.
-    #[test]
-    fn test_monitor_purge_failed_delete_targets_correct_statuses() {
-        let sql = super::PURGE_ENDED_REQUESTS;
-        assert!(sql.contains("DELETE FROM proven_tx_reqs"));
-        assert!(sql.contains("'failed'"));
-        assert!(sql.contains("'invalid'"));
-        assert!(sql.contains("'doubleSpend'"));
-        assert!(sql.contains("updated_at < ?"));
-    }
-
-    /// Per-user purge_data also clears both raw_tx AND input_beef on transactions.
-    #[test]
-    fn test_user_purge_nulls_raw_tx_and_input_beef_on_transactions() {
-        let sql = r#"
-                UPDATE transactions
-                SET raw_tx = NULL, input_beef = NULL, updated_at = ?
-                WHERE user_id = ?
-                  AND status = 'completed'
-                  AND updated_at < ?
-                  AND (raw_tx IS NOT NULL OR input_beef IS NOT NULL)
-                "#;
-        assert!(sql.contains("UPDATE transactions"));
-        assert!(sql.contains("SET raw_tx = NULL, input_beef = NULL"));
-        assert!(sql.contains("user_id = ?"));
-        assert!(sql.contains("status = 'completed'"));
-        assert!(sql.contains("raw_tx IS NOT NULL OR input_beef IS NOT NULL"));
-    }
-
-    /// The purge_completed branch produces two operations: DELETE reqs + UPDATE txs.
-    /// Simulate the log building to verify both are tracked.
-    #[test]
-    fn test_monitor_purge_completed_branch_logs_both_operations() {
-        let mut log = String::new();
-        let deleted = 5u32;
-        let cleaned = 3u32;
-        if deleted > 0 {
-            log.push_str(&format!("Deleted {} completed proven_tx_reqs\n", deleted));
-        }
-        if cleaned > 0 {
-            log.push_str(&format!(
-                "Cleaned raw data from {} completed transactions\n",
-                cleaned
-            ));
-        }
-        assert!(log.contains("Deleted 5 completed proven_tx_reqs"));
-        assert!(log.contains("Cleaned raw data from 3 completed transactions"));
-    }
 
     /// Integration-style: build full purge with both branches enabled.
     #[tokio::test]

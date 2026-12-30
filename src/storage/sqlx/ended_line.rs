@@ -18,12 +18,13 @@
 
 use crate::storage::sqlx::amounts::and_held;
 use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sqlx::SqliteConnection;
 
 use super::contested_change::shown_mined_on;
+use super::end_record::{record_ends_on, Turned, Why};
 use super::held::{lost_on, Lost};
 use super::kept_script::KeptScripts;
 use super::locked_inputs::{
@@ -82,8 +83,8 @@ pub(crate) struct Settled {
 /// them (`spends::built_on`), and says afterwards that they have ended.
 ///
 /// Of a root: its row `failed`, its request stamped where that reads ended
-/// already, the record that it ended and the mark of each
-/// coin it holds that a proof shows lost. Of each one ended
+/// already, the record that it ended and `why` (`end_record`), and the mark of
+/// each coin it holds that a proof shows lost. Of each one ended
 /// with it: also its free outputs closed and its request `invalid`, one that
 /// reads `doubleSpend` or `completed` as it is. One that had ended before is
 /// written the same, but one a checked double spend ended: that proof's marks
@@ -94,10 +95,11 @@ pub(crate) async fn end_on(
     line: &mut Line,
     roots: &[i64],
     with: With,
+    why: Why<'_>,
     now: DateTime<Utc>,
 ) -> Result<Ended> {
     let walked: Vec<i64> = line.walk(roots).into_iter().map(|(id, _)| id).collect();
-    end_these_on(storage, conn, line, roots, &walked, with, now).await
+    end_these_on(storage, conn, line, (roots, &walked), with, why, now).await
 }
 
 /// [`end_on`], `built` the transactions built on `roots`: for a payment the
@@ -106,13 +108,13 @@ pub(crate) async fn end_these_on(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     line: &mut Line,
-    roots: &[i64],
-    built: &[i64],
+    (roots, built): (&[i64], &[i64]),
     with: With,
+    why: Why<'_>,
     now: DateTime<Utc>,
 ) -> Result<Ended> {
     let ending = ending_of(storage, conn, line, roots, built, with).await?;
-    end_rows_on(conn, line, roots, ending, now).await
+    end_rows_on(conn, line, roots, ending, why, now).await
 }
 
 /// What ends with a payment.
@@ -158,6 +160,7 @@ pub(crate) async fn end_rows_on(
     line: &mut Line,
     roots: &[i64],
     ending: Ending,
+    why: Why<'_>,
     now: DateTime<Utc>,
 ) -> Result<Ended> {
     let Ending {
@@ -169,10 +172,10 @@ pub(crate) async fn end_rows_on(
     if all.is_empty() {
         return Ok(ended);
     }
-    let turned: Vec<Option<String>> = sqlx::query_scalar(
+    let turned: Vec<Turned> = sqlx::query_as(
         "UPDATE transactions SET status = 'failed', updated_at = ? \
          WHERE transaction_id IN (SELECT value FROM json_each(?)) AND status <> 'failed' \
-         RETURNING txid",
+         RETURNING transaction_id, txid",
     )
     .bind(now)
     .bind(serde_json::to_string(&all)?)
@@ -187,7 +190,8 @@ pub(crate) async fn end_rows_on(
         close_on(conn, &closing, now).await?;
     }
     let holders: Vec<i64> = roots.iter().chain(&closing).copied().collect();
-    mark_lost_of(conn, line, &holders, &ended.dead).await?;
+    let lost = mark_lost_of(conn, line, &holders, &ended.dead).await?;
+    record_ends_on(conn, line, (roots, &ending), &turned, why, &lost, now).await?;
     for id in &all {
         if let Some(member) = line.members.get_mut(id) {
             member.status = "failed".to_string();
@@ -204,17 +208,18 @@ pub(crate) async fn end_rows_on(
     Ok(ended)
 }
 
-/// The request of each of `turned`, the txids of the rows this write turned
-/// `failed`, that reads ended already is stamped `now`, once no row of its txid
-/// is live: the purge counts its age from the end of the payment
-/// (`maintenance::PURGE_ENDED_REQUESTS`). One that reads another word is
+/// The request of each of `turned`, the rows this write turned `failed`, that reads ended already is stamped `now`, once no row of its txid
+/// is live: the unfail pass counts its turn from the end of the payment. One that reads another word is
 /// stamped by the write that ends it.
 async fn stamp_ended_requests_on(
     conn: &mut SqliteConnection,
-    turned: &[Option<String>],
+    turned: &[Turned],
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let txids: Vec<&String> = turned.iter().flatten().collect();
+    let txids: Vec<&String> = turned
+        .iter()
+        .filter_map(|(_, txid)| txid.as_ref())
+        .collect();
     if txids.is_empty() {
         return Ok(());
     }
@@ -262,13 +267,14 @@ async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) 
 }
 
 /// Marks each coin that `holders`, ended, hold from outside the line and that
-/// another transaction's checked proof spends.
+/// another transaction's checked proof spends; one such coin of each holder
+/// that lost one.
 async fn mark_lost_of(
     conn: &mut SqliteConnection,
     line: &Line,
     holders: &[i64],
     dead: &HashSet<i64>,
-) -> Result<()> {
+) -> Result<HashMap<i64, i64>> {
     let held: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT o.spent_by, o.output_id, o.transaction_id FROM json_each(?) j \
          CROSS JOIN outputs o ON o.spent_by = j.value",
@@ -282,12 +288,15 @@ async fn mark_lost_of(
             coins.entry(holder).or_default().push(output_id);
         }
     }
+    let mut lost_by = HashMap::new();
     for (holder, coins) in coins {
         let txid = line.members.get(&holder).and_then(|m| m.txid.as_deref());
         let lost = lost_on(conn, txid.unwrap_or_default(), &coins, false).await?;
         mark_lost_on(conn, &lost).await?;
+        let to_another = lost.iter().find(|(_, why)| *why == Lost::ToAnother);
+        lost_by.extend(to_another.map(|(output_id, _)| (holder, *output_id)));
     }
-    Ok(())
+    Ok(lost_by)
 }
 
 /// The terminal mark of each of `lost` that another transaction's checked

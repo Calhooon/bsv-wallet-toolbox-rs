@@ -783,6 +783,10 @@ impl Door<'_> {
                 )
                 .await
                 .map_err(DoorRefusal::Process)?;
+                // `returnTXIDOnly` hands no bytes back.
+                if process.returned_unsent().is_some() && !self.return_txid_only() {
+                    super::recovery_records::record_returned_on(&mut tx, user_id, &txid).await?;
+                }
                 Some(DoorProcessed {
                     txid,
                     raw_tx,

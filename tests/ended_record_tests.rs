@@ -1,0 +1,513 @@
+//! Why a payment ended, on record beside its row (#948): written in the write
+//! that ends it, on every road; cleared in the write that brings it back;
+//! left by both purges.
+#![cfg(feature = "sqlite")]
+
+#[path = "common/received_spend.rs"]
+mod common;
+#[path = "common/end_roads.rs"]
+mod end_roads;
+#[path = "common/standing.rs"]
+mod standing;
+
+use std::time::Duration;
+
+use bsv_rs::primitives::PrivateKey;
+use bsv_wallet_toolbox_rs::services::mock::MockResponse;
+use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
+use bsv_wallet_toolbox_rs::storage::PurgeParams;
+use bsv_wallet_toolbox_rs::{AuthId, MonitorStorage, StorageSqlx, WalletStorageWriter};
+use end_roads::*;
+use serde_json::{json, Value};
+use standing::*;
+
+/// The row's id of a payment.
+async fn row_of(store: &StorageSqlx, txid: &str) -> i64 {
+    sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+/// What is on record of the end of the row `id`.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct End {
+    ended: Option<i64>,
+    ended_from: Option<String>,
+    end_cause: Option<String>,
+    ended_by_txid: Option<String>,
+    ended_height: Option<i64>,
+    ended_at: Option<String>,
+    end_detail: Option<Value>,
+}
+
+impl End {
+    fn cause(&self) -> &str {
+        self.end_cause.as_deref().unwrap_or("nothing on record")
+    }
+    fn from(&self) -> &str {
+        self.ended_from.as_deref().unwrap_or("nothing on record")
+    }
+    fn detail(&self, key: &str) -> Value {
+        self.end_detail.clone().unwrap_or_default()[key].clone()
+    }
+}
+
+async fn end(store: &StorageSqlx, id: i64) -> End {
+    type Columns = (
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Columns> = sqlx::query_as(
+        "SELECT ended, ended_from, end_cause, ended_by_txid, ended_height, ended_at, end_detail \
+         FROM action_records WHERE transaction_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(store.pool())
+    .await
+    .unwrap();
+    let Some(row) = row else {
+        return End::default();
+    };
+    End {
+        ended: row.0,
+        ended_from: row.1,
+        end_cause: row.2,
+        ended_by_txid: row.3,
+        ended_height: row.4,
+        ended_at: row.5,
+        end_detail: row.6.map(|text| serde_json::from_str(&text).unwrap()),
+    }
+}
+
+async fn end_of(store: &StorageSqlx, txid: &str) -> End {
+    end(store, row_of(store, txid).await).await
+}
+
+/// The cause each road records of the payment it ends, and the word a host or
+/// a broadcaster gave.
+fn cause_of(road: Road) -> (&'static str, Value) {
+    match road {
+        Road::Retire | Road::Poisoned | Road::Unreadable => ("retired", json!("invalid")),
+        Road::Beaten => ("rivalProven", Value::Null),
+        Road::AbortSending | Road::AbortNoSend => ("abortedByUser", Value::Null),
+        Road::Rejected => ("refused", json!("invalid")),
+        Road::HoldEnds => ("nobodyTookIt", Value::Null),
+        Road::Internalized => ("postFailed", Value::Null),
+        Road::InvalidWord => ("requestInvalid", Value::Null),
+        // The older store wrote nothing.
+        Road::LeftByAnOlderStore => ("nothing on record", Value::Null),
+        Road::Sync => ("notKnown", Value::Null),
+    }
+}
+
+/// P, what C is built on and U: each is on record with what its row read, the
+/// cause, the rival and when; one built on another names it and the first
+/// cause.
+#[tokio::test]
+async fn every_road_records_why_each_payment_it_ends_ended() {
+    let mut wrong = Vec::new();
+    for road in ROADS {
+        let mut line = line("sending", "unsent").await;
+        line.ready(road).await;
+        let was = line.words().await;
+        line.take(road).await.unwrap();
+        let (store, p) = (&line.store, &line.p);
+        let ends = [
+            end_of(store, p).await,
+            end_of(store, &line.c).await,
+            end(store, line.u).await,
+        ];
+        let (cause, told) = cause_of(road);
+        let rival = (road == Road::Beaten)
+            .then(|| (competitor(&line.funds[0]).id(), i64::from(HEIGHT)))
+            .unzip();
+        let first = if road == Road::LeftByAnOlderStore {
+            "notKnown"
+        } else {
+            cause
+        };
+        let by = |end: &End| (end.ended_by_txid.clone(), end.ended_height);
+        let own = ends[0].cause() == cause
+            && ends[0].detail("told") == told
+            && by(&ends[0]) == rival
+            && ends[0].detail("bySync") == json!((road == Road::Sync).then_some(true))
+            && (road == Road::LeftByAnOlderStore
+                || (ends[0].from() == was[0] && ends[0].ended_at.is_some()));
+        let built = |end: &End, from: &str, over: &str| {
+            end.ended == Some(1)
+                && end.cause() == "builtOnEnded"
+                && end.from() == from
+                && end.detail("because") == first
+                && end.detail("over") == over
+                && by(end) == rival
+                && end.ended_at.is_some()
+        };
+        if !own || !built(&ends[1], &was[1], p) || !built(&ends[2], "unsigned", &line.c) {
+            wrong.push(format!("{road:?}: {was:?} {ends:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The abort says who gave up and which outputs it closed, by their indexes,
+/// on the request and beside the row; one never signed has no request.
+#[tokio::test]
+async fn an_abort_says_who_gave_up_and_what_it_closed() {
+    for by_its_user in [true, false] {
+        for signed in [true, false] {
+            let (store, w, _) = funded(1).await;
+            if signed {
+                let txid = pay(&w, 1000).await;
+                set_words(&store, &txid, "unprocessed", "unprocessed").await;
+            } else {
+                unsigned(&w, 1000).await;
+            }
+            let (id, from, reference): (i64, String, String) = sqlx::query_as(
+                "SELECT transaction_id, status, reference FROM transactions WHERE is_outgoing = 1",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            let open: Vec<i64> = sqlx::query_scalar(
+                "SELECT vout FROM outputs WHERE transaction_id = ? AND spendable = 1 ORDER BY vout",
+            )
+            .bind(id)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+            assert_ne!(open, Vec::<i64>::new());
+            if by_its_user {
+                abort(&w, &reference).await;
+            } else {
+                pass(&store, 120).await;
+                MonitorStorage::abort_abandoned(&store, Duration::from_secs(3600))
+                    .await
+                    .unwrap();
+            }
+            let case = format!("by its user {by_its_user}, signed {signed}");
+            let end = end(&store, id).await;
+            let cause = if by_its_user {
+                "abortedByUser"
+            } else {
+                "agedOut"
+            };
+            assert_eq!((end.cause(), end.from()), (cause, from.as_str()), "{case}");
+            let closed = end.detail("outputs");
+            assert_eq!(closed, json!(open), "{case}");
+            if signed {
+                let mark = mark(&store, id).await;
+                let who = if by_its_user { "user" } else { "monitor" };
+                assert_eq!(mark["by"], who, "{case}");
+                assert_eq!(mark["reference"], reference, "{case}");
+                assert_eq!(mark["outputs"], closed, "{case}");
+                assert_eq!(mark["closed"], Value::Null, "{case}");
+            }
+        }
+    }
+}
+
+/// The abort's mark on the request of the row `id`.
+async fn mark(store: &StorageSqlx, id: i64) -> Value {
+    let history: String = sqlx::query_scalar(
+        "SELECT r.history FROM proven_tx_reqs r JOIN transactions t USING (txid) \
+         WHERE t.transaction_id = ?",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    serde_json::from_str::<Value>(&history).unwrap()["abort"].clone()
+}
+
+/// The write that marks an abort moves the request's stamp, so a sync that
+/// asks for what is newer carries it: beside another row of the transaction
+/// that stands too, where nothing else of the abort writes the request. There
+/// the unfail pass asks nothing about it and both purges leave it, as ever.
+#[tokio::test]
+async fn the_aborts_mark_moves_the_stamp_of_the_request() {
+    for (row, request, beside_another) in [
+        ("sending", "unsent", false),
+        ("nosend", "nosend", false),
+        ("nosend", "nosend", true),
+    ] {
+        let (store, w, _) = funded(1).await;
+        let txid = pay(&w, 1000).await;
+        set_words(&store, &txid, row, request).await;
+        if beside_another {
+            let received = "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, \
+                 is_outgoing, satoshis, version, lock_time, description, created_at, updated_at) \
+                 SELECT user_id, txid, raw_tx, 'sending', 'received', 0, 0, 1, 0, 'received', \
+                 created_at, updated_at FROM transactions WHERE txid = ?";
+            sql(&store, received, &txid).await;
+        }
+        pass(&store, 60 * 24 * 365).await;
+        let reference: String = sqlx::query_scalar(
+            "SELECT reference FROM transactions WHERE txid = ? AND is_outgoing = 1",
+        )
+        .bind(&txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        abort(&w, &reference).await;
+        let read = "SELECT julianday(updated_at) > julianday('now', '-1 minute'), \
+             status, history FROM proven_tx_reqs WHERE txid = ?";
+        let of = |store: StorageSqlx, txid: String| async move {
+            let row: Option<(bool, String, String)> = sqlx::query_as(read)
+                .bind(txid)
+                .fetch_optional(store.pool())
+                .await
+                .unwrap();
+            row.expect("the request is there")
+        };
+        let marked = of(store.clone(), txid.clone()).await;
+        let case = format!("{row}, beside another {beside_another}");
+        assert!(marked.0, "{case}: the stamp");
+        assert!(marked.2.contains("\"abort\""), "{case}: the mark");
+        if beside_another {
+            assert_eq!(marked.1, request, "{case}");
+            serve(&store, absent(&txid));
+            MonitorStorage::un_fail(&store).await.unwrap();
+            purges(&store, w.identity_key()).await;
+            assert_eq!(of(store.clone(), txid.clone()).await, marked, "{case}");
+        }
+    }
+}
+
+/// Both purges, the Monitor's and the user's, of what is over 30 days old.
+async fn purges(store: &StorageSqlx, identity: &str) {
+    let params = PurgeParams {
+        max_age_days: 30,
+        purge_completed: true,
+        purge_failed: true,
+    };
+    MonitorStorage::purge_data(store, params.clone())
+        .await
+        .unwrap();
+    let (user, _) = store.find_or_insert_user(identity).await.unwrap();
+    let user = AuthId::with_user_id(identity, user.user_id);
+    WalletStorageWriter::purge_data(store, &user, params)
+        .await
+        .unwrap();
+}
+
+/// A received payment another's checked proof beat names the rival.
+#[tokio::test]
+async fn a_received_payment_that_lost_names_its_rival() {
+    let (store, _, funds) = funded(1).await;
+    let rival = lose(&store, &funds[0]).await;
+    let end = end_of(&store, &funds[0]).await;
+    // Held from the moment the proof was found, ahead of its end.
+    assert_eq!((end.cause(), end.from()), ("rivalProven", "sending"));
+    let by = (end.ended_by_txid, end.ended_height);
+    assert_eq!(by, (Some(rival), Some(i64::from(HEIGHT))));
+}
+
+/// The end writes `rejected` over the services' words: each is kept first,
+/// with whose it was and when.
+#[tokio::test]
+async fn the_last_word_of_each_service_is_kept() {
+    let mut line = line("sending", "unsent").await;
+    sql(
+        &line.store,
+        "DELETE FROM broadcast_seen WHERE txid = ?",
+        &line.p,
+    )
+    .await;
+    for provider in ["one", "two"] {
+        sqlx::query(
+            "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+             VALUES (?, ?, 'accepted', '2026-01-02 03:04:05')",
+        )
+        .bind(&line.p)
+        .bind(provider)
+        .execute(line.store.writer())
+        .await
+        .unwrap();
+    }
+    line.ready(Road::Beaten).await;
+    line.take(Road::Beaten).await.unwrap();
+    let words = end_of(&line.store, &line.p).await.detail("words");
+    let word = |by| json!({"by": by, "said": "accepted", "at": "2026-01-02 03:04:05"});
+    assert_eq!(words, json!([word("one"), word("two")]));
+}
+
+// ---- a sync
+
+/// The payment is ended on one store, and a sync brings that to another that
+/// held it, or did not: the record says so, and the cause where the request
+/// carries the abort's mark.
+#[tokio::test]
+async fn a_sync_records_what_it_carried() {
+    for held in [true, false] {
+        for by_abort in [true, false] {
+            let root = PrivateKey::random();
+            let (from, w) = open(&root, "1").await;
+            let (to, _) = open(&root, "2").await;
+            let identity = root.public_key().to_hex();
+            to.find_or_insert_user(&identity).await.unwrap();
+            fund(&root, &w, SUFFIXES[0]).await;
+            let p = pay(&w, 1000).await;
+            set_words(&from, &p, "sending", "unsent").await;
+            if held {
+                sync(&from, &to, &identity).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if by_abort {
+                abort(&w, &p).await;
+            } else {
+                WalletStorageWriter::mark_internalized_tx_failed(&from, &p)
+                    .await
+                    .unwrap();
+            }
+            sync(&from, &to, &identity).await;
+            let case = format!("held {held}, by an abort {by_abort}");
+            assert_eq!(word(&to, &p).await, "failed", "{case}");
+            let end = end_of(&to, &p).await;
+            let cause = if by_abort {
+                "abortedByUser"
+            } else {
+                "notKnown"
+            };
+            assert_eq!(end.cause(), cause, "{case}");
+            assert_eq!(end.detail("bySync"), true, "{case}");
+            assert_eq!(
+                end.ended_from.as_deref(),
+                held.then_some("sending"),
+                "{case}"
+            );
+            assert!(end.ended_at.is_some(), "{case}");
+            if by_abort {
+                let sent = end_of(&from, &p).await.detail("outputs");
+                assert_eq!(end.detail("outputs"), sent, "{case}");
+                // The mark means the same here: a take undoes the abort.
+                seen(&to, &p).await;
+                assert_eq!(word(&to, &p).await, "unproven", "{case}");
+                let open: Vec<i64> = sqlx::query_scalar(
+                    "SELECT vout FROM outputs WHERE txid = ? AND spendable = 1 ORDER BY vout",
+                )
+                .bind(&p)
+                .fetch_all(to.pool())
+                .await
+                .unwrap();
+                assert_eq!(json!(open), sent, "{case}");
+            }
+        }
+    }
+}
+
+// ---- what brings a payment back
+
+/// A road by which a payment that ended stands again.
+#[derive(Debug, Clone, Copy)]
+enum Back {
+    Take,
+    Unfail,
+    Proof,
+    Sync,
+}
+
+/// Each clears the record; of an abort, what it closed stays, with when it
+/// was undone. Ended again, the record is of the new end.
+#[tokio::test]
+async fn each_road_back_clears_the_record() {
+    for back in [Back::Take, Back::Unfail, Back::Proof, Back::Sync] {
+        let root = PrivateKey::random();
+        let (store, w) = open(&root, "1").await;
+        fund(&root, &w, SUFFIXES[0]).await;
+        let p = pay(&w, 1000).await;
+        set_words(&store, &p, "sending", "unsent").await;
+        let identity = root.public_key().to_hex();
+        let (other, _) = open(&root, "2").await;
+        sync(&store, &other, &identity).await;
+        abort(&w, &p).await;
+        let closed = end_of(&store, &p).await.detail("outputs");
+        assert_eq!(end_of(&store, &p).await.cause(), "abortedByUser");
+        match back {
+            Back::Take => seen(&store, &p).await,
+            Back::Proof => mined(&store, &p).await,
+            Back::Unfail => {
+                let known = GetStatusForTxidsResult {
+                    heard: Vec::new(),
+                    name: "status".into(),
+                    status: "success".into(),
+                    error: None,
+                    results: vec![TxStatusDetail::new(&p, "known", None)],
+                };
+                let knows = nobody_knows()
+                    .get_status_for_txids_response(MockResponse::Success(known))
+                    .get_merkle_path_response(MockResponse::Error(
+                        bsv_wallet_toolbox_rs::services::mock::MockErrorKind::ServiceError,
+                        "no proof".into(),
+                    ));
+                serve(&store, knows.build());
+                pass(&store, 60 * 24).await;
+                MonitorStorage::un_fail(&store).await.unwrap();
+            }
+            Back::Sync => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                seen(&other, &p).await;
+                sync(&other, &store, &identity).await;
+            }
+        }
+        assert_ne!(word(&store, &p).await, "failed", "{back:?}");
+        let mut left = end_of(&store, &p).await;
+        assert_eq!(left.detail("outputs"), closed, "{back:?}");
+        assert!(left.detail("undone").is_string(), "{back:?}: {left:?}");
+        left.end_detail = None;
+        assert_eq!(left, End::default(), "{back:?}");
+        if matches!(back, Back::Take) {
+            not_yet_answered(&store, &p).await;
+            abort(&w, &p).await;
+            let end = end_of(&store, &p).await;
+            assert_eq!((end.cause(), end.from()), ("abortedByUser", "sending"));
+            assert!(end.detail("undone").is_null());
+        }
+    }
+}
+
+// ---- kept
+
+/// The record is there after both purges a year on, and in the store opened
+/// again from its file.
+#[tokio::test]
+async fn the_record_outlives_both_purges_and_a_reopening() {
+    let mut line = line("sending", "unsent").await;
+    line.ready(Road::Beaten).await;
+    line.take(Road::Beaten).await.unwrap();
+    let store = &line.store;
+    pass(store, 60 * 24 * 365).await;
+    let before = [
+        end_of(store, &line.p).await,
+        end_of(store, &line.c).await,
+        end(store, line.u).await,
+    ];
+    assert_eq!(before[0].cause(), "rivalProven");
+    purges(store, &line.root.public_key().to_hex()).await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("wallet.db");
+    let file = file.to_str().unwrap();
+    // `mode`: else the copy of a store in memory is in memory too.
+    sqlx::query("VACUUM INTO ?")
+        .bind(format!("file:{file}?mode=rwc"))
+        .execute(store.writer())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let again = StorageSqlx::open(file).await.unwrap();
+        again.make_available().await.unwrap();
+        let after = [
+            end_of(&again, &line.p).await,
+            end_of(&again, &line.c).await,
+            end(&again, line.u).await,
+        ];
+        assert_eq!(after, before);
+    }
+}
