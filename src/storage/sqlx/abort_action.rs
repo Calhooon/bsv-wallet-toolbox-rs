@@ -51,6 +51,10 @@
 //! A `completed` descendant refuses the abort too, its proof checked or not
 //! (`held.rs`). The monitor still uses `chain_evidence_for`; that check is not
 //! the abort rule.
+//!
+//! THE DECISION IS ONE FUNCTION, [`abort_verdict_on`]: the kind of abort, or
+//! the refusal. The abort asks it inside its write, and a read that tells a
+//! person whether an abort is open can ask it without one.
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
@@ -107,7 +111,7 @@ pub(super) struct TransactionRecord {
 
 /// Which abort a transaction's status calls for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AbortKind {
+pub(super) enum AbortKind {
     /// Never broadcast: release the inputs, fail the transaction.
     Pending,
     /// Sending: honoured only where no broadcaster may hold it.
@@ -115,6 +119,15 @@ enum AbortKind {
     /// Unproven: a broadcaster took it, so only a proof of another
     /// transaction ends it.
     Taken,
+}
+
+/// What `abortAction` answers for an action ([`abort_verdict_on`]).
+#[derive(Debug)]
+pub(super) enum AbortVerdict {
+    /// The abort is open: its kind, and the line built on the action.
+    Open(AbortKind, Line),
+    /// The abort is refused, with this error.
+    Refused(Error),
 }
 
 // =============================================================================
@@ -165,10 +178,7 @@ pub(crate) async fn abort_on(
     let mut db_tx = storage.write_tx().await?;
     let tx = find_transaction(&mut db_tx, user_id, reference).await?;
 
-    let tx = tx.ok_or_else(|| Error::NotFound {
-        entity: "transaction".to_string(),
-        id: format!("reference or txid '{}'", reference),
-    })?;
+    let tx = tx.ok_or_else(|| not_found(reference))?;
 
     // NAMED: the pass that ages out old actions leaves a transaction whose
     // request waits to be sent (#975), and its coins. A payment queued to be
@@ -186,49 +196,93 @@ pub(crate) async fn abort_on(
         }
     }
 
-    // Step 2: Validate the transaction can be aborted
-    let kind = validate_transaction_for_abort(&tx)?;
+    decide_and_abort(storage, db_tx, &tx, reference, by).await
+}
+
+/// The decision on `tx`, and the abort it opens, in the write `db_tx`.
+async fn decide_and_abort(
+    storage: &StorageSqlx,
+    mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    tx: &TransactionRecord,
+    reference: &str,
+    by: AbortedBy,
+) -> Result<AbortActionResult> {
+    let (kind, mut line) = match abort_verdict_on(storage, &mut db_tx, tx, reference).await? {
+        AbortVerdict::Open(kind, line) => (kind, line),
+        AbortVerdict::Refused(refusal) => return Err(refusal),
+    };
+    match kind {
+        AbortKind::Pending => abort_pending(storage, db_tx, tx, &mut line, by).await,
+        AbortKind::Broadcast | AbortKind::Taken => {
+            abort_broadcast(storage, db_tx, tx, &mut line, by).await
+        }
+    }
+}
+
+/// THE ABORT'S DECISION, the one place it is made: whether `tx`, which its
+/// user named by `reference`, may be aborted as `conn` reads the store now,
+/// and how. The abort asks it inside its write. It reads this store and its memory alone, writes nothing and
+/// asks no service. A refusal is an answer; an error is that the store could
+/// not be read, and says nothing of the action.
+pub(super) async fn abort_verdict_on(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    tx: &TransactionRecord,
+    reference: &str,
+) -> Result<AbortVerdict> {
+    let kind = match validate_transaction_for_abort(tx) {
+        Ok(kind) => kind,
+        Err(refusal) => return Ok(AbortVerdict::Refused(refusal)),
+    };
     let has_txid = tx.txid.as_deref().is_some_and(|txid| !txid.is_empty());
     if kind == AbortKind::Taken && !has_txid {
-        return Err(taken_refusal(&tx, reference));
+        return Ok(AbortVerdict::Refused(taken_refusal(tx, reference)));
     }
     // What is built on it, read once for the guard and for the end.
-    let mut line = built_on_rows_of(&mut db_tx, tx.transaction_id, tx.txid.as_deref()).await?;
+    let line = built_on_rows_of(conn, tx.transaction_id, tx.txid.as_deref()).await?;
     if let Some(txid) = tx.txid.as_deref() {
         // WHAT A BROADCASTER MAY HOLD IS NOT ABORTED (`held.rs`): a take on
         // record, a post in flight in this process, and bytes written as
         // leaving unless a post of them that was out alone has reported
         // since the last start and every broadcaster on record keeps nothing
         // (#945, `post_record.rs`); and in the same way one built on it, whose
-        // post carried it whole. Read from this store and its memory alone,
-        // under this write; nobody is asked. The refusal is typed for the
-        // host (bsv-rs #439).
+        // post carried it whole. The refusal is typed for the host
+        // (bsv-rs #439).
         let rows = line.members.iter();
         let rows: Vec<i64> = rows
             .filter(|(_, m)| m.txid.as_deref() == Some(txid))
             .map(|(id, _)| *id)
             .collect();
-        let mut held = storage.held_on(&mut db_tx, &line, &rows).await?;
+        let mut held = storage.held_on(conn, &line, &rows).await?;
         if let Some(held) = rows.iter().find_map(|id| held.remove(id)) {
             if kind == AbortKind::Taken {
-                return Err(taken_refusal(&tx, reference));
+                return Ok(AbortVerdict::Refused(taken_refusal(tx, reference)));
             }
             let refusal = held.refusal("abort action", txid, "aborted");
-            return Err(refusal.abort_accepted(
+            return Ok(AbortVerdict::Refused(refusal.abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
                 Some(txid),
                 Some(&tx.status),
                 Some(held.word.word()),
-            ));
+            )));
         }
     }
+    let refusal = match kind {
+        AbortKind::Pending => outputs_spent(conn, tx.transaction_id).await?,
+        AbortKind::Broadcast | AbortKind::Taken => no_txid(tx),
+    };
+    Ok(match refusal {
+        Some(refusal) => AbortVerdict::Refused(refusal),
+        None => AbortVerdict::Open(kind, line),
+    })
+}
 
-    match kind {
-        AbortKind::Pending => abort_pending(storage, db_tx, &tx, &mut line, by).await,
-        AbortKind::Broadcast | AbortKind::Taken => {
-            abort_broadcast(storage, db_tx, &tx, &mut line, by).await
-        }
+/// The store holds no action of the user's by `reference`.
+fn not_found(reference: &str) -> Error {
+    Error::NotFound {
+        entity: "transaction".to_string(),
+        id: format!("reference or txid '{}'", reference),
     }
 }
 
@@ -240,14 +294,11 @@ async fn abort_pending(
     line: &mut Line,
     by: AbortedBy,
 ) -> Result<AbortActionResult> {
-    // Step 3: Check that transaction outputs haven't been spent
-    check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
-
-    // Step 4: Release locked outputs (make them spendable again)
+    // Release locked outputs (make them spendable again)
     let lost = release_locked_outputs(&mut db_tx, line, tx, false).await?;
 
-    // Step 5: Update transaction status to 'failed', and end what is built on
-    // it by its bytes alone (its coins' rows name no spender, step 3)
+    // Update transaction status to 'failed', and end what is built on
+    // it by its bytes alone (its coins' rows name no spender: the verdict)
     let (own, with) = ([tx.transaction_id], With::WhatNobodyHolds);
     let now = Utc::now();
     let mark = mark_of(&mut db_tx, tx, by, now).await?;
@@ -320,13 +371,8 @@ async fn abort_broadcast(
     line: &mut Line,
     by: AbortedBy,
 ) -> Result<AbortActionResult> {
-    let txid = tx.txid.as_deref().ok_or_else(|| {
-        Error::InvalidTransactionStatus(format!(
-            "cannot abort action: transaction with status '{}' has no txid, so its stored acceptance cannot be checked",
-            tx.status
-        ))
-    })?;
-
+    // The verdict refuses one with no txid.
+    let txid = tx.txid.as_deref().unwrap_or_default();
     let now = Utc::now();
 
     // Its inputs come back: the caller vouches the transaction never mines.
@@ -732,7 +778,7 @@ fn validate_transaction_for_abort(tx: &TransactionRecord) -> Result<AbortKind> {
         return Ok(AbortKind::Pending);
     }
 
-    // Sending: abortable without an accepting word (checked by the caller).
+    // Sending: abortable without an accepting word (checked by `abort_verdict_on`).
     if BROADCAST_STATUSES.contains(&status) {
         return Ok(AbortKind::Broadcast);
     }
@@ -754,9 +800,18 @@ fn validate_transaction_for_abort(tx: &TransactionRecord) -> Result<AbortKind> {
     .into_invalid_parameter())
 }
 
-/// Check that the transaction's outputs have not been spent by another transaction.
-async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i64) -> Result<()> {
-    // Check if any outputs created by this transaction have been spent
+/// The refusal of a sent action with no txid.
+fn no_txid(tx: &TransactionRecord) -> Option<Error> {
+    tx.txid.is_none().then(|| {
+        Error::InvalidTransactionStatus(format!(
+            "cannot abort action: transaction with status '{}' has no txid, so its stored acceptance cannot be checked",
+            tx.status
+        ))
+    })
+}
+
+/// The refusal of an action one of whose outputs another action has spent.
+async fn outputs_spent(conn: &mut SqliteConnection, transaction_id: i64) -> Result<Option<Error>> {
     let row = sqlx::query(
         r#"
         SELECT COUNT(*) as count
@@ -769,14 +824,11 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
     .await?;
 
     let count: i64 = get(&row, "count")?;
-
-    if count > 0 {
-        return Err(Error::InvalidTransactionStatus(
+    Ok((count > 0).then(|| {
+        Error::InvalidTransactionStatus(
             "cannot abort action: transaction has outputs that have been spent".to_string(),
-        ));
-    }
-
-    Ok(())
+        )
+    }))
 }
 
 /// Release outputs that were locked (marked as spent) by this transaction.
