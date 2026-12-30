@@ -44,9 +44,7 @@ use crate::services::broadcast_memory::HeldAncestors;
 use crate::services::post_answer::{
     txids_or_none, ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, Said, StatusWord, Tally,
 };
-use crate::services::providers::arc::{
-    status_codes::is_transient_beef_validation_timeout, taken_by_word,
-};
+use crate::services::providers::arc::{status_codes, taken_by_word};
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use bsv_rs::transaction::MerklePath;
 use futures::StreamExt;
@@ -616,12 +614,14 @@ impl Arcade {
             }) => {
                 // Terminal-fatal verdict (REJECTED / DOUBLE_SPEND_ATTEMPTED)
                 // for the txid the answer names: `status` carries the
-                // explicit rejection marker. An answer naming no txid is a
-                // fault for the subject, not its rejection.
+                // explicit rejection marker. An answer naming no txid, or one
+                // that was neither sent nor asked about, is a fault for the
+                // subject, not its rejection.
                 result.status = "error".to_string();
                 result
                     .notes
                     .push(make_note(&self.name, "postBeefFatalStatus"));
+                let named = named.filter(|named| *named == subject_txid || txids.contains(named));
                 let unnamed = named.is_none();
                 result.txid_results.push(PostTxResultForTxid {
                     txid: named.unwrap_or_else(|| subject_txid.clone()),
@@ -672,18 +672,20 @@ impl Arcade {
             Ok(SubmitOutcome::Rejected {
                 code,
                 detail,
+                verdict,
                 named,
             }) => {
-                // HTTP-level rejection of the submission (465 fee too low, 4xx
-                // validation): definitive for the one transaction a `/tx`
-                // request carried. A refused batch names none of its
-                // transactions: a fault for the subject, not its rejection.
+                // HTTP-level rejection of the submission: definitive for the
+                // one transaction a `/tx` request carried where it states a
+                // verdict; either way Arcade keeps nothing of it. A refused
+                // batch names none of its transactions: a fault for the
+                // subject, not its rejection.
                 result.status = "error".to_string();
                 result.notes.push(make_note(&self.name, "postBeefRejected"));
                 let unnamed = named.is_none();
                 result.txid_results.push(PostTxResultForTxid {
                     txid: named.unwrap_or_else(|| subject_txid.clone()),
-                    status: if unnamed {
+                    status: if unnamed || !verdict {
                         "error".to_string()
                     } else {
                         code.to_string()
@@ -692,7 +694,7 @@ impl Arcade {
                     orphan_mempool: false,
                     competing_txs: None,
                     data: Some(detail),
-                    service_error: unnamed,
+                    service_error: unnamed || !verdict,
                     taken_by: TakenBy::Broadcaster,
                     holding: if unnamed {
                         Holding::NotKnown
@@ -949,18 +951,18 @@ impl Arcade {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 tracing::warn!(name = %self.name, %status, body = %body, txid = %subject_txid, "Arcade /tx error");
-                // Arcade answers every intake refusal with 400 and keeps
-                // nothing of it, a non-final one (476) included.
-                let posted = if status == reqwest::StatusCode::BAD_REQUEST {
-                    refused_by_400(&body)
-                } else {
-                    Posted::default()
-                };
+                let posted = refused_by_http(status.as_u16(), &body);
                 // The request carried this one transaction: its refusal.
                 let outcome = match classify_http_error("Arcade error", status, body) {
-                    SubmitOutcome::Rejected { code, detail, .. } => SubmitOutcome::Rejected {
+                    SubmitOutcome::Rejected {
                         code,
                         detail,
+                        verdict,
+                        ..
+                    } => SubmitOutcome::Rejected {
+                        code,
+                        detail,
+                        verdict,
                         named: Some(subject_txid.to_string()),
                     },
                     other => other,
@@ -1322,13 +1324,15 @@ enum SubmitOutcome {
         named: Option<String>,
     },
     /// An HTTP rejection of the submission itself (465 fee too low, 4xx
-    /// validation, see `arc::status_codes::is_rejection`). Definitive for
-    /// the transaction it is about: `named` is the one transaction a
-    /// `POST /tx` carried; a refused `/txs` batch says of no transaction
-    /// that it is the refused one (`None`).
+    /// validation, see `arc::status_codes::is_rejection`). Definitive, where
+    /// it is a `verdict` ([`states_a_verdict`]), for the transaction it is
+    /// about: `named` is the one transaction a `POST /tx` carried; a refused
+    /// `/txs` batch says of no transaction that it is the refused one
+    /// (`None`).
     Rejected {
         code: u16,
         detail: String,
+        verdict: bool,
         named: Option<String>,
     },
     /// A fault of the service or of our access to it. Transient.
@@ -1378,25 +1382,48 @@ fn body_arc_code(body: &str) -> Option<u16> {
         .and_then(|c| u16::try_from(c).ok())
 }
 
-/// What an HTTP 400 says of the one transaction the request carried: a
-/// refusal, but where the body, whichever field says it, tells of a check of
-/// the service's own that timed out, which is no answer about it.
-fn refused_by_400(body: &str) -> Posted {
-    let timed_out =
-        body_arc_code(body).is_some_and(|code| is_transient_beef_validation_timeout(code, body));
-    let answer = if timed_out {
-        PostAnswer::NotKnown
-    } else {
-        PostAnswer::Refused
+/// Does a refusal of one transaction with the HTTP status `code` state a
+/// verdict on it? The word `REJECTED` in its body does. With no such word
+/// Arcade's own does, a 400 with ARC's code of a refusal (460 to 475) in the
+/// body, but where a field tells of a timeout. A 400 without one can be
+/// anybody's on the road, and so is every other status: Arcade refuses with
+/// 400.
+fn states_a_verdict(code: u16, body: &str) -> bool {
+    let word = Said::of_refusal(code, body).word;
+    word == Some(StatusWord::Rejected)
+        || (code == 400
+            && matches!(body_arc_code(body), Some(460..=475))
+            && !status_codes::tells_of_a_timeout(body))
+}
+
+/// What an HTTP refusal says of the one transaction the request carried.
+/// Arcade answers every intake refusal with 400 and keeps nothing of it, a
+/// non-final one (476) included; but one that states no verdict and tells of
+/// a fault of the service's own, a timeout or a 5xx, is no answer about it.
+fn refused_by_http(code: u16, body: &str) -> Posted {
+    let faulted = || {
+        status_codes::tells_of_a_timeout(body)
+            || body_arc_code(body).is_some_and(|code| code / 100 == 5)
     };
-    Posted::new(answer, Some(Said::of_refusal(400, body)))
+    let refused = match code {
+        400 => states_a_verdict(code, body) || !faulted(),
+        _ => status_codes::is_rejection(code) && states_a_verdict(code, body),
+    };
+    if refused {
+        Posted::new(PostAnswer::Refused, Some(Said::of_refusal(code, body)))
+    } else if code == 400 {
+        Posted::new(PostAnswer::NotKnown, Some(Said::of_refusal(code, body)))
+    } else {
+        Posted::default()
+    }
 }
 
 /// Map a non-2xx submit response to a definitive rejection or a transient
 /// service error, by the same code table classic ARC uses. Arcade answers
 /// every intake refusal with HTTP 400 and puts the ARC code in the body:
 /// 476 (non-final) persists nothing and is retryable, so it is transient
-/// here; every other 400 is a verdict on the bytes.
+/// here. Every other rejection code is a request Arcade did not take, and a
+/// verdict on the bytes only by [`states_a_verdict`].
 fn classify_http_error(prefix: &str, status: reqwest::StatusCode, body: String) -> SubmitOutcome {
     let code = status.as_u16();
     if code == 400 && body_arc_code(&body) == Some(ARCADE_CODE_NON_FINAL) {
@@ -1407,9 +1434,10 @@ fn classify_http_error(prefix: &str, status: reqwest::StatusCode, body: String) 
             ),
         };
     }
-    if crate::services::providers::arc::status_codes::is_rejection(code) {
+    if status_codes::is_rejection(code) {
         SubmitOutcome::Rejected {
             code,
+            verdict: states_a_verdict(code, &body),
             detail: format!("{} rejected: HTTP {} - {}", prefix, status, body),
             named: None,
         }

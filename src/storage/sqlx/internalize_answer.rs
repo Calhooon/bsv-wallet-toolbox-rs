@@ -319,6 +319,67 @@ mod tests {
         r
     }
 
+    /// WHAT A FAULT MEETS, and a verdict does not. It is no broadcaster's
+    /// answer (the end of a received payment's hold comes no nearer), the
+    /// receive door asks no status source after it, and the services put the
+    /// provider that gave it last.
+    #[tokio::test]
+    #[allow(deprecated)] // the classic mode is named by its deprecated option
+    async fn a_fault_is_no_answer_and_a_verdict_is_one() {
+        use crate::services::providers::http_client::{LoopbackAnswer, LoopbackTable};
+        use crate::services::services::PostBeefMode;
+        use crate::services::{Chain, Services, ServicesOptions, WalletServices};
+        let (beef, txid, _) = crate::services::already_known_tests::one();
+        let word =
+            |code: u16| format!(r#"{{"txid":"{txid}","txStatus":"REJECTED","status":{code}}}"#);
+        let error = |code: u16| format!(r#"{{"status":{code},"detail":"why"}}"#);
+        let late = r#"{"status":461,"title":"timed out"}"#.to_string();
+        for (arcade, http, body, verdict) in [
+            (true, 400, late.clone(), false),
+            (true, 400, "Bad Request".to_string(), false),
+            (true, 422, error(422), false),
+            (true, 465, error(465), false),
+            (false, 461, late, false),
+            (true, 400, error(465), true),
+            (true, 200, word(0), true),
+            (false, 422, error(422), true),
+            (false, 471, error(471), true),
+            (false, 472, error(472), true),
+            (false, 473, error(473), true),
+            (false, 200, word(476), true),
+        ] {
+            let table = LoopbackTable::new();
+            let path = if arcade { "/tx" } else { "/v1/tx" };
+            table.on(
+                "POST",
+                "first.test",
+                path,
+                LoopbackAnswer::status(http, body.as_str()),
+            );
+            let taken = LoopbackAnswer::json(201, &serde_json::json!([{"txid": txid}]));
+            table.on("POST", "api.bitails.io", "/tx/broadcast/multi", taken);
+            let options = ServicesOptions::mainnet().without_bananablocks();
+            let options = if arcade {
+                options.with_arcade("http://first.test", None)
+            } else {
+                options.with_classic_arc("http://first.test", None)
+            };
+            let services = table.building(|| Services::with_options(Chain::Main, options));
+            let mut services = services.unwrap();
+            services.post_beef_mode = PostBeefMode::UntilSuccess;
+            let first = services.post_instances().unwrap()[0].name.clone();
+            let named = std::slice::from_ref(&txid);
+            let results = services.post_beef(&beef, named).await.unwrap();
+            let about = format!("{http} {body}: {results:?}");
+            assert_eq!(results[0].name, first, "{about}");
+            assert_eq!(answered(&results[..1], &txid), verdict, "{about}");
+            assert_eq!(any_refusal(&results[..1], &txid), verdict, "{about}");
+            let order = services.post_instances().unwrap();
+            let place = order.iter().position(|i| i.name == first).unwrap();
+            assert_eq!(place, if verdict { 0 } else { order.len() - 1 }, "{about}");
+        }
+    }
+
     #[test]
     fn the_three_arms_of_the_held_status() {
         use ReviewActionResultStatus::*;

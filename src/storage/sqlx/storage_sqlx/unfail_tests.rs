@@ -358,9 +358,11 @@ mod tests {
 
         use crate::monitor::ArcadeEventsTask;
         use crate::services::broadcast_memory::{
-            BroadcastStatus, BROADCAST_STATUS_ACCEPTED, PROVIDER_ARCADE_V2,
-            PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
+            BroadcastStatus, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_DOUBLE_SPEND,
+            BROADCAST_STATUS_REJECTED, PROVIDER_ARCADE_V2, PROVIDER_GORILLAPOOL_ARC,
+            PROVIDER_TAAL_ARC,
         };
+        use crate::services::post_answer::Said;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         fn no_proof() -> MockResponse<GetMerklePathResult> {
@@ -506,7 +508,10 @@ mod tests {
         /// A conflict verdict (466, a competitor) is a hint like any other
         /// broadcaster's word (bsv-stack-lean #66): no word is written, the
         /// refusing broadcaster is remembered. Until 0.7.4 it was final
-        /// unless the network held the transaction.
+        /// unless the network held the transaction. The memory keeps
+        /// `doubleSpend`, as it does of the same word in the answer to a
+        /// post, pushed as `DOUBLE_SPEND_ATTEMPTED` or told by its flag; a
+        /// `REJECTED` with 466 is `rejected` there too.
         #[tokio::test]
         async fn a_conflict_word_is_a_hint() {
             let storage = create_storage().await;
@@ -515,23 +520,34 @@ mod tests {
                 .record_broadcast_status(&txid, PROVIDER_GORILLAPOOL_ARC, BROADCAST_STATUS_ACCEPTED)
                 .await
                 .unwrap();
-
-            let applied = storage
-                .mark_transaction_rejected_by(&txid, PROVIDER_ARCADE_V2, true)
-                .await
-                .unwrap();
-
-            assert!(!applied);
-            assert_eq!(tx_status(&storage, &txid).await, "unproven");
-            assert_eq!(req_state(&storage, &txid).await.0, "unmined");
-            assert_eq!(
-                storage
-                    .broadcast_status_of(&txid, PROVIDER_ARCADE_V2)
-                    .await
-                    .unwrap()
-                    .map(|r| r.status),
-                Some(crate::services::broadcast_memory::BROADCAST_STATUS_REJECTED.to_string())
-            );
+            let said = |word: &str, code| Said::of_status(word, None, code, None);
+            for (pushed, kept) in [
+                (None, BROADCAST_STATUS_DOUBLE_SPEND),
+                (Some(said("REJECTED", Some(466))), BROADCAST_STATUS_REJECTED),
+                (
+                    Some(said("DOUBLE_SPEND_ATTEMPTED", None)),
+                    BROADCAST_STATUS_DOUBLE_SPEND,
+                ),
+            ] {
+                let applied = match &pushed {
+                    Some(said) => {
+                        storage
+                            .hear_pushed_word(&txid, PROVIDER_ARCADE_V2, said)
+                            .await
+                    }
+                    None => {
+                        storage
+                            .mark_transaction_rejected_by(&txid, PROVIDER_ARCADE_V2, true)
+                            .await
+                    }
+                };
+                assert!(!applied.unwrap());
+                assert_eq!(tx_status(&storage, &txid).await, "unproven");
+                assert_eq!(req_state(&storage, &txid).await.0, "unmined");
+                let memory = storage.broadcast_status_of(&txid, PROVIDER_ARCADE_V2).await;
+                let memory = memory.unwrap().map(|row| row.status);
+                assert_eq!(memory.as_deref(), Some(kept), "{pushed:?}");
+            }
         }
 
         /// The canary asks EVERY source, not only the one that refused: the

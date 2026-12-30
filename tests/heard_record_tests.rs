@@ -17,6 +17,7 @@ mod seed;
 #[path = "common/with_and_without.rs"]
 mod with_and_without;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +25,9 @@ use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::ChainTracker;
 use bsv_rs::wallet::WalletInterface;
-use bsv_wallet_toolbox_rs::benchmark_support::LoopbackAnswer;
+use bsv_wallet_toolbox_rs::benchmark_support::{LoopbackAnswer, LoopbackTable};
+use bsv_wallet_toolbox_rs::monitor::ArcadeEventsTask;
+use bsv_wallet_toolbox_rs::services::providers::arcade::ArcadeStatusEvent;
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::*;
 use bsv_wallet_toolbox_rs::storage::MonitorStorage;
@@ -379,6 +382,258 @@ async fn services_that_list_no_names_are_named_by_their_answers() {
     let record = heard(&p.store, &p.txid).await;
     assert_eq!(named(&record), THREE);
     assert_eq!(fields(&record), refused());
+}
+
+/// Of the services of `p` Arcade alone answers from now on, and that alone.
+fn arcade_answers(p: &Payment, method: &str, answer: LoopbackAnswer) -> Arc<LoopbackTable> {
+    let table = LoopbackTable::new();
+    let path = match method {
+        "POST" => "/tx".to_string(),
+        _ => format!("/tx/{}", p.txid),
+    };
+    table.on(method, ARCADE, &path, answer);
+    p.store.set_services(Arc::new(over(ONE_BY_ONE, &table)));
+    table
+}
+
+/// A payment that Arcade alone took, with the word `RECEIVED`.
+async fn received() -> Payment {
+    let p = payment(ONE_BY_ONE, true, &|_| Says::Silent).await;
+    let word = json!({"txid": p.txid, "txStatus": "RECEIVED"});
+    arcade_answers(&p, "POST", LoopbackAnswer::json(202, &word));
+    p.last_posted_a_day_ago().await;
+    p.pass().await;
+    let record = heard(&p.store, &p.txid).await;
+    assert_eq!(named(&record), ["Arcade"]);
+    assert_eq!(record["Arcade"]["last"]["word"], "received");
+    p
+}
+
+/// Arcade's stream pushes `word` of `txid`, with the code and the text it has.
+async fn pushed(p: &Payment, txid: &str, word: &str, code: Option<u16>, text: Option<&str>) {
+    let event = ArcadeStatusEvent {
+        txid: txid.to_string(),
+        tx_status: word.to_string(),
+        timestamp: None,
+        block_hash: None,
+        block_height: None,
+        merkle_path: None,
+        extra_info: text.map(str::to_string),
+        status_code: code,
+        competing_txs: None,
+        event_id: None,
+    };
+    ArcadeEventsTask::apply_event(&p.store, &event, &AtomicBool::new(false))
+        .await
+        .unwrap();
+}
+
+/// The stamp of the request, as it is stored.
+async fn stamp(p: &Payment) -> String {
+    sqlx::query_scalar("SELECT CAST(updated_at AS TEXT) FROM proven_tx_reqs WHERE txid = ?")
+        .bind(&p.txid)
+        .fetch_one(p.store.pool())
+        .await
+        .unwrap()
+}
+
+/// Row 44. Every word Arcade's stream can push is the service's last answer,
+/// of the kind the same word has in the answer to a post; a take is its last
+/// take too, and a refusal its first refusal.
+#[tokio::test]
+async fn every_pushed_word_is_kept_as_its_kind() {
+    let mut wrong = Vec::new();
+    for (word, code, text, kind) in [
+        ("RECEIVED", None, None, "taken"),
+        ("SENT_TO_NETWORK", None, None, "taken"),
+        ("ACCEPTED_BY_NETWORK", None, None, "taken"),
+        ("PENDING_RETRY", None, None, "taken"),
+        ("SEEN_ON_NETWORK", None, None, "seenByANode"),
+        ("seen_multiple_nodes", None, None, "seenByANode"),
+        ("STUMP_PROCESSING", None, None, "mined"),
+        ("MINED", None, None, "mined"),
+        ("IMMUTABLE", None, None, "mined"),
+        ("DOUBLE_SPEND_ATTEMPTED", None, Some("why"), "doubleSpend"),
+        ("REJECTED", Some(460), Some("why"), "refused"),
+        ("REJECTED", Some(461), Some("why"), "invalid"),
+        ("rejected", Some(465), Some("why"), "feeOrPolicy"),
+        ("REJECTED", Some(466), Some("why"), "doubleSpend"),
+        ("REJECTED", Some(467), Some("why"), "refused"),
+        (
+            "REJECTED",
+            Some(465),
+            Some("validation timed out"),
+            "feeOrPolicy",
+        ),
+        ("REJECTED", Some(476), Some("why"), "refused"),
+        ("REJECTED", Some(0), Some("why"), "refused"),
+        ("REJECTED", None, Some("why"), "refused"),
+        ("SEEN_IN_ORPHAN_MEMPOOL", None, None, "missingInputs"),
+        ("UNKNOWN", None, None, "unclear"),
+        ("QUEUED", None, None, "unclear"),
+        ("NO_WORD_OF_ARCADES", None, Some("why"), "unclear"),
+    ] {
+        let p = received().await;
+        let before = heard(&p.store, &p.txid).await;
+        let at = stamp(&p).await;
+        pushed(&p, &p.txid, word, code, text).await;
+        let after = heard(&p.store, &p.txid).await;
+        let arcade = &after["Arcade"];
+        let refuses = ["doubleSpend", "refused", "invalid", "feeOrPolicy"].contains(&kind);
+        let takes = ["taken", "seenByANode", "mined"].contains(&kind);
+        let is = arcade["last"]["kind"] == kind
+            && named(&after) == ["Arcade"]
+            && arcade["postedAt"] == before["Arcade"]["postedAt"]
+            && (arcade["firstRefusal"] == arcade["last"]) == refuses
+            && arcade["last"]["text"].as_str() == text.filter(|_| refuses)
+            && arcade["lastTake"]
+                == *[&before["Arcade"]["lastTake"], &arcade["last"]][usize::from(takes)]
+            && stamp(&p).await == at;
+        if !is {
+            wrong.push(format!("{word} {code:?} {text:?}: not {kind}: {arcade}"));
+        }
+    }
+    all_as_told(&wrong);
+}
+
+/// Row 45. A word that names another transaction, pushed or in the status
+/// answer, says nothing of this payment; and a word of a service that the
+/// payment was never posted to puts no service on record.
+#[tokio::test]
+async fn a_word_of_another_transaction_or_another_service_changes_nothing() {
+    let p = received().await;
+    let before = heard(&p.store, &p.txid).await;
+    let other = "ab".repeat(32);
+    for (word, code) in [("REJECTED", Some(465)), ("SEEN_ON_NETWORK", None)] {
+        pushed(&p, &other, word, code, Some("why")).await;
+    }
+    let document = json!({"txid": other, "txStatus": "REJECTED", "status": 465});
+    arcade_answers(&p, "GET", LoopbackAnswer::json(200, &document));
+    asked(&p).await;
+    assert_eq!(heard(&p.store, &p.txid).await, before);
+
+    // Posted to the classic broadcaster and the explorers: Arcade is none.
+    let ladder = (Mode::Classic, PostBeefMode::UntilSuccess);
+    let p = payment(ladder, true, &|_| Says::Takes).await;
+    p.posted(ladder, &|_| Says::Takes).await;
+    let before = heard(&p.store, &p.txid).await;
+    assert_eq!(named(&before), ["TAAL"]);
+    pushed(&p, &p.txid, "REJECTED", Some(465), Some("why")).await;
+    pushed(&p, &p.txid, "SEEN_ON_NETWORK", None, None).await;
+    assert_eq!(heard(&p.store, &p.txid).await, before);
+}
+
+/// Row 46. Taken at the post and refused a second later by a push: the take
+/// stands beside the refusal, which has its code and its text.
+#[tokio::test]
+async fn a_refusal_pushed_after_the_take_is_kept_beside_it() {
+    let p = received().await;
+    let before = heard(&p.store, &p.txid).await["Arcade"].clone();
+    let status = status_of(&p).await;
+    pushed(&p, &p.txid, "REJECTED", Some(465), Some("fee too low")).await;
+    let after = heard(&p.store, &p.txid).await["Arcade"].clone();
+    assert_eq!(after["lastTake"], before["last"]);
+    assert_eq!(after["last"]["kind"], "feeOrPolicy");
+    assert_eq!(after["last"]["code"], 465);
+    assert_eq!(after["last"]["text"], "fee too low");
+    assert_eq!(after["firstRefusal"], after["last"]);
+    assert_eq!(status_of(&p).await, status);
+
+    // The stream says it all again when it connects again: nothing is new.
+    pushed(&p, &p.txid, "REJECTED", Some(465), Some("fee too low")).await;
+    assert_eq!(heard(&p.store, &p.txid).await["Arcade"], after);
+}
+
+/// Row 47. Refused by all, cancelled, and then seen by the network: the push
+/// is the last take, and the payment lives again.
+#[tokio::test]
+async fn a_push_that_a_cancelled_payment_is_seen_is_its_last_take() {
+    let p = payment(ALL, true, &|_| Says::Silent).await;
+    p.posted(ALL, &|_| Says::Refuses).await;
+    assert_eq!(p.abort().await, FREED);
+    assert_eq!(status_of(&p).await.0, "failed");
+    pushed(&p, &p.txid, "SEEN_ON_NETWORK", None, None).await;
+    let arcade = heard(&p.store, &p.txid).await["Arcade"].clone();
+    assert_eq!(arcade["lastTake"]["kind"], "seenByANode");
+    assert_eq!(arcade["last"], arcade["lastTake"]);
+    let (transaction, request) = status_of(&p).await;
+    assert_eq!((&*transaction, &*request), ("unproven", "unmined"));
+}
+
+/// Whatever the request reads, a pushed word that lifts nothing leaves its
+/// stamp: the offers count a wait from it, the purge and the unfail pass an
+/// age, and a sync carries the rows whose stamp moved.
+#[tokio::test]
+async fn a_pushed_word_moves_no_stamp() {
+    let p = received().await;
+    p.last_posted_a_day_ago().await;
+    let at = stamp(&p).await;
+    let words = [
+        ("REJECTED", Some(465)),
+        ("DOUBLE_SPEND_ATTEMPTED", None),
+        ("UNKNOWN", None),
+    ];
+    for (of, statuses) in [
+        ("the offers", &["unsent", "sending"][..]),
+        ("the purge", &["invalid", "doubleSpend", "completed"]),
+        ("the unfail pass", &["invalid", "doubleSpend", "unfail"]),
+        ("the proof pass", &["unmined", "callback", "unknown"]),
+    ] {
+        for status in statuses {
+            sqlx::query("UPDATE proven_tx_reqs SET status = ?")
+                .bind(status)
+                .execute(p.store.writer())
+                .await
+                .unwrap();
+            for (word, code) in words {
+                pushed(&p, &p.txid, word, code, Some("why")).await;
+                let last = heard(&p.store, &p.txid).await["Arcade"]["last"].clone();
+                assert_eq!(stamp(&p).await, at, "{of}: {status}, {word}: {last}");
+                assert_ne!(last["word"], "received", "{of}: {status}, {word}");
+            }
+        }
+    }
+}
+
+/// The proof pass at a new block.
+async fn asked(p: &Payment) {
+    let next = p.store.max_acceptable_proof_height().await.unwrap() + 1;
+    let gate = next.max(800_000);
+    p.store.set_max_acceptable_proof_height(gate).await.unwrap();
+    p.store.synchronize_transaction_statuses().await.unwrap();
+}
+
+/// Row 48. The service that took it answers the proof pass "I do not have
+/// it": its last answer, the take kept beside it, and the request's stamp as
+/// it was. The explorers say the same and were never posted to: they are not
+/// on record. The pass asks what it asked before there was a record.
+#[tokio::test]
+async fn a_service_that_does_not_have_it_any_more_says_so_beside_its_take() {
+    let p = received().await;
+    let before = heard(&p.store, &p.txid).await["Arcade"].clone();
+    let at = stamp(&p).await;
+    let table = arcade_answers(&p, "GET", LoopbackAnswer::status(404, "{}"));
+    asked(&p).await;
+    let record = heard(&p.store, &p.txid).await;
+    let question = format!("GET http://{ARCADE}/tx/{}", p.txid);
+    let batch = format!("POST https://{WOC}/v1/bsv/main/txs/status");
+    let last = format!("GET https://{BITAILS}/tx/{}", p.txid);
+    assert_eq!(table.requests(), [question, batch, last]);
+    assert_eq!(named(&record), ["Arcade"]);
+    let after = &record["Arcade"];
+    assert_eq!(after["last"]["kind"], "notHere", "{record}");
+    assert_eq!(after["lastTake"], before["lastTake"]);
+    assert_eq!(after["postedAt"], before["postedAt"]);
+    assert_eq!(stamp(&p).await, at);
+    // Said again, it is no news; found again, it is not said to be gone.
+    asked(&p).await;
+    assert_eq!(heard(&p.store, &p.txid).await, record);
+    let document = json!({"txid": p.txid, "txStatus": "RECEIVED"});
+    arcade_answers(&p, "GET", LoopbackAnswer::json(200, &document));
+    asked(&p).await;
+    let arcade = heard(&p.store, &p.txid).await["Arcade"].clone();
+    assert_eq!(arcade["last"]["kind"], "taken");
+    assert_eq!(stamp(&p).await, at);
 }
 
 /// What the comparison of the abort's suite stands on

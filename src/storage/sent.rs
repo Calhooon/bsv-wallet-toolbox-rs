@@ -13,18 +13,15 @@ use std::borrow::Cow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::services::post_answer::{ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord};
-use crate::services::providers::arc::status_codes::is_transient_beef_validation_timeout;
+use crate::services::post_answer::{
+    rivals, ByIdAnswer, PostAnswer, PostInstanceKind, Said, StatusWord,
+};
 use crate::services::providers::node_word;
 use crate::services::traits::{PostBeefResult, TakenBy};
-use crate::txid_text::txid_of;
 use crate::wallet::internalize_answer::{clean_words, MAX_INSTANCE_NAME_BYTES};
 
 /// The most bytes of a service's text that is kept, cut at a character's end.
 const TEXT_MAX_BYTES: usize = 256;
-
-/// The most rivals that are kept of those a service named.
-const RIVALS_MAX: usize = 4;
 
 /// Every service this crate posts to or asks: the name a person is shown, its
 /// kind, and each name it goes by. A result carries the first of them; the
@@ -140,7 +137,7 @@ pub(crate) struct HeardWord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
     /// The transactions it named as spending the same coins, of a
-    /// [`HeardKind::DoubleSpend`] alone: at most [`RIVALS_MAX`].
+    /// [`HeardKind::DoubleSpend`] alone: at most `RIVALS_MAX`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rivals: Vec<String>,
     /// When it was heard, by this wallet's clock.
@@ -211,26 +208,25 @@ impl HeardWord {
     }
 
     /// What `instance` answered to a question by the payment's id.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its caller is #1094's next slice, the ask by the id"
-        )
-    )]
     pub(crate) fn of_question(
         instance: &str,
         txid: &str,
         answer: &ByIdAnswer,
         at: DateTime<Utc>,
     ) -> Self {
-        let service = service(instance);
-        let (kind, written) = match answer {
-            ByIdAnswer::DoesNotHaveIt => (HeardKind::NotHere, Written::default()),
-            ByIdAnswer::CannotSay => (HeardKind::Unclear, Written::default()),
-            ByIdAnswer::Says(said) => (kind_of(service.1, said, false), said.into()),
+        let kind = match answer {
+            ByIdAnswer::DoesNotHaveIt => HeardKind::NotHere,
+            ByIdAnswer::CannotSay => HeardKind::Unclear,
+            ByIdAnswer::Says(said) => return Self::of_status(instance, txid, said, at),
         };
-        Self::new(txid, kind, written, at)
+        Self::new(txid, kind, Written::default(), at)
+    }
+
+    /// The word `said` by `instance` about a transaction that it was not just
+    /// sent: pushed, or read by the id.
+    pub(crate) fn of_status(instance: &str, txid: &str, said: &Said, at: DateTime<Utc>) -> Self {
+        let kind = kind_of(service(instance).1, said, false);
+        Self::new(txid, kind, said.into(), at)
     }
 
     /// The one place that lets a service's text and its rivals through, of a
@@ -281,24 +277,6 @@ impl<'a> From<&'a Said> for Written<'a> {
     }
 }
 
-/// The rivals of `txid` among those a service `named`, which may be anything:
-/// only a transaction's id is one, once and in one letter case, and the
-/// payment is none of its own. The list is as long as the service made it: it
-/// is read no further than the last one kept.
-fn rivals<'a>(txid: &str, named: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    let mut kept = Vec::new();
-    for rival in named.into_iter().filter_map(|named| txid_of(named)) {
-        let rival = rival.to_string();
-        if !rival.eq_ignore_ascii_case(txid) && !kept.contains(&rival) {
-            kept.push(rival);
-            if kept.len() == RIVALS_MAX {
-                break;
-            }
-        }
-    }
-    kept
-}
-
 /// `text` on one line, cut at a character's end to the [`TEXT_MAX_BYTES`] it
 /// takes where it is kept: a quote and a backslash are two there.
 fn cut(text: &str) -> String {
@@ -339,30 +317,30 @@ fn kind_of(family: PostInstanceKind, said: &Said, refused: bool) -> HeardKind {
         Some(W::DoubleSpend) => HeardKind::DoubleSpend,
         // The post was refused, so its code or its node's text is a ground.
         _ if refused && family == PostInstanceKind::Explorer => ground_of_a_node(said),
-        _ if refused => ground_of_a_code(said),
-        Some(W::Rejected | W::Invalid | W::Malformed) => match said.code {
-            Some(460..=475) => ground_of_a_code(said),
-            // ARC refuses with the word alone. Arcade's word with no code of
-            // a verdict (0, its retries over; 476, not final yet) can stand
-            // where no node answered.
-            None | Some(..=399) if family == PostInstanceKind::ClassicArc => HeardKind::Refused,
-            _ => HeardKind::Unclear,
-        },
+        _ if refused => ground_of_a_code(family, said),
+        // Words of ARC's that Arcade does not define.
+        Some(W::Invalid | W::Malformed) if family == PostInstanceKind::Arcade => HeardKind::Unclear,
+        // The word is the refusal; a code beside it is its ground.
+        Some(W::Rejected | W::Invalid | W::Malformed) => ground_of_a_code(family, said),
         Some(W::Unknown | W::MinedInStaleBlock | W::Undefined(_)) | None => HeardKind::Unclear,
     }
 }
 
 /// The ground of a refusal, by ARC's code.
-fn ground_of_a_code(said: &Said) -> HeardKind {
+fn ground_of_a_code(family: PostInstanceKind, said: &Said) -> HeardKind {
     let text = said.text.as_deref().unwrap_or_default();
     match said.code {
         // An HTTP 400 whose body names neither a code, a word nor a reason is
-        // in no form of the service's: a gateway's page reads the same.
-        Some(400) if said.word.is_none() && text.is_empty() => HeardKind::Unclear,
+        // in no form of the service's: a gateway's page reads the same. ARC's
+        // own refusal is told by its HTTP status, whatever its body says.
+        Some(400)
+            if family != PostInstanceKind::ClassicArc && said.word.is_none() && text.is_empty() =>
+        {
+            HeardKind::Unclear
+        }
         Some(461..=464) => HeardKind::Invalid,
         Some(465 | 471..=473) => HeardKind::FeeOrPolicy,
         Some(466) => HeardKind::DoubleSpend,
-        Some(469) if is_transient_beef_validation_timeout(469, text) => HeardKind::Unclear,
         // 460 speaks of the form it was sent in, 468 and 469 of the bundle.
         _ => HeardKind::Refused,
     }
@@ -388,3 +366,7 @@ fn ground_of_a_node(said: &Said) -> HeardKind {
 #[cfg(test)]
 #[path = "sent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sent_verdict_tests.rs"]
+mod verdict_tests;

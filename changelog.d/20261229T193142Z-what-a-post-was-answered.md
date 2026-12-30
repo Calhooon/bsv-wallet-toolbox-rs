@@ -26,8 +26,6 @@
   in a status read under a word of its own (`doubleSpend`,
   `BroadcastStatus::DoubleSpend`) where it read `rejected`: the broadcaster keeps
   both transactions. The ancestor goes back into the next package, as before.
-  The same word pushed by an event stream is still recorded `rejected`, and
-  replaces the row.
 - Hosts: `PostBeefResult`, `GetStatusForTxidsResult` and `ArcadeTxInfo` each have new
   public fields, and `BroadcastStatus` a new variant: code that builds one of
   those by its fields, or matches the enum with no wildcard, is changed. New
