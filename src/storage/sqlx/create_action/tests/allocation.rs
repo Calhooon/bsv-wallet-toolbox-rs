@@ -544,9 +544,15 @@ mod sync_received {
                 any_lost_or_held: false,
                 no_confiscation: false,
             };
-            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
-                .await
-                .unwrap();
+            let count = count_change_inputs_under_rule(
+                &mut conn,
+                user_id,
+                basket_id,
+                rule,
+                &mut crate::storage::sqlx::contested_change::WithheldOnce::default(),
+            )
+            .await
+            .unwrap();
             let mut reserved = PickReservation::new(std::sync::Arc::default());
             let picked = allocate_change_input_by(
                 &mut conn,

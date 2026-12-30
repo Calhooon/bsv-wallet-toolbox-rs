@@ -22,7 +22,7 @@ mod own_word;
 mod read_once;
 mod received;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
-pub(crate) use coin_spends::one_coin_once;
+pub(crate) use coin_spends::{one_coin_once, Coin};
 pub(crate) use own_word::{verify_own, SourceTx};
 #[cfg(test)]
 pub(crate) use read_once::A8_PATH;
