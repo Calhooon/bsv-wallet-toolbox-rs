@@ -232,26 +232,7 @@ pub async fn create_action_at_door_internal(
                 &mut reserved,
                 &mut scripts,
             )
-            .await;
-        let prechecked = match prechecked {
-            Ok(prechecked) => prechecked,
-            Err(refusal) => {
-                // Refused for its coins while records are owed, which its step
-                // would write: they are written, and what they say is met.
-                let for_its_coins = matches!(
-                    refusal,
-                    Error::FailedAncestor { .. }
-                        | Error::InsufficientFunds { .. }
-                        | Error::StoreBusy {
-                            reason: StoreBusyReason::InFlight
-                        }
-                );
-                if for_its_coins && matches!(storage.record_what_was_left().await, Ok(true)) {
-                    continue;
-                }
-                return Err(refusal.into());
-            }
-        };
+            .await?;
         let mut reviews = review_beef::PreparedReviews::read(storage, user_id, &args).await?;
         let step = match door.step(&prechecked, seen, &mut scripts).await {
             Err(DoorRefusal::Create(Error::ReviewActions(mut refusal))) => {
