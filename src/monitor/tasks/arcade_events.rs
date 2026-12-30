@@ -29,7 +29,7 @@
 //!   (bsv-wallet-cli #44, toolbox #201).
 //! - `REJECTED` / `DOUBLE_SPEND_ATTEMPTED`: a hint (bsv-stack-lean #66):
 //!   Arcade's refusal is recorded and writes no word
-//!   (`MonitorStorage::mark_transaction_rejected_by`); the competitors the
+//!   (`MonitorStorage::hear_pushed_word`); the competitors the
 //!   frame names are queued for a proof ask
 //!   (`MonitorStorage::queue_competitor_proof_asks`), and a competitor's
 //!   proof checked against our headers is the one evidence that writes
@@ -39,6 +39,10 @@
 //! - Anything else (`RECEIVED` .. `ACCEPTED_BY_NETWORK`, `UNKNOWN`,
 //!   `PENDING_RETRY`, an ORPHAN word, a word Arcade does not define):
 //!   nothing is applied; an undefined word is logged.
+//!
+//! Every word but that of a `reorg_unmined` goes to the store whole
+//! (`MonitorStorage::hear_pushed_word`), which also keeps it on the record of
+//! what each service said of the payment (#1094).
 //!
 //! [`arcade_verdict`]: crate::services::providers::arcade::arcade_verdict
 //!
@@ -61,7 +65,7 @@ use async_trait::async_trait;
 use crate::services::broadcast_memory::PROVIDER_ARCADE_V2;
 use crate::services::providers::arcade::{
     arcade_reorg_marker, arcade_verdict, ArcadeReorgMarker, ArcadeSseClient, ArcadeStatusEvent,
-    ArcadeVerdict, ARCADE_CODE_CONFLICT, ARCADE_CODE_NON_FINAL,
+    ArcadeVerdict, ARCADE_CODE_NON_FINAL,
 };
 use crate::storage::MonitorStorage;
 use crate::{Error, Result};
@@ -279,17 +283,18 @@ where
             );
             return Ok(false);
         }
+        let said = ev.said();
         match arcade_verdict(&ev.tx_status) {
             ArcadeVerdict::Seen => {
                 storage
-                    .mark_transaction_seen_on_network_by(txid, PROVIDER_ARCADE_V2)
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
                     .await
             }
             ArcadeVerdict::InBlock => {
                 // In a block, the proof not built: the network holds it, and
                 // the proof is worth asking for now.
                 let updated = storage
-                    .mark_transaction_seen_on_network_by(txid, PROVIDER_ARCADE_V2)
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
                     .await?;
                 proof_trigger.store(true, Ordering::SeqCst);
                 storage.ask_for_proof_next(txid).await?;
@@ -298,7 +303,7 @@ where
             ArcadeVerdict::Mined => {
                 // Ensure spendability even if we never saw SEEN_ON_NETWORK.
                 let updated = storage
-                    .mark_transaction_seen_on_network_by(txid, PROVIDER_ARCADE_V2)
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
                     .await?;
 
                 if let Some((merkle_path, block_height, block_hash)) = inline_proof_material(ev) {
@@ -369,38 +374,43 @@ where
                     extra_info = ?ev.extra_info,
                     "Arcade REJECTED 476 (non-final, retryable): not applied"
                 );
-                Ok(false)
+                storage
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
+                    .await
             }
             // Every other refusal, a conflict (466, competing txs, a
             // DOUBLE_SPEND_ATTEMPTED) or not, is a hint (bsv-stack-lean
             // #66): the storage records it and writes no word, and a
             // competitor it names is queued for a proof ask, whose proof
             // checked against our headers alone writes `doubleSpend`.
-            verdict @ (ArcadeVerdict::Rejected | ArcadeVerdict::Conflict) => {
+            ArcadeVerdict::Rejected | ArcadeVerdict::Conflict => {
                 if let Some(competitors) = ev.competing_txs.as_deref() {
                     storage
                         .queue_competitor_proof_asks(txid, competitors)
                         .await?;
                 }
-                let conflict = matches!(verdict, ArcadeVerdict::Conflict)
-                    || ev.status_code == Some(ARCADE_CODE_CONFLICT)
-                    || ev.competing_txs.as_ref().is_some_and(|c| !c.is_empty());
                 storage
-                    .mark_transaction_rejected_by(txid, PROVIDER_ARCADE_V2, conflict)
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
                     .await
             }
             // RECEIVED / SENT_TO_NETWORK / ACCEPTED_BY_NETWORK, UNKNOWN /
-            // PENDING_RETRY: before the network's word, nothing to record.
+            // PENDING_RETRY: before the network's word, nothing to apply.
             // An ORPHAN word: the parents are missing from the view, a
             // transient failure that changes nothing here.
-            ArcadeVerdict::Pending | ArcadeVerdict::Parked | ArcadeVerdict::Orphan => Ok(false),
+            ArcadeVerdict::Pending | ArcadeVerdict::Parked | ArcadeVerdict::Orphan => {
+                storage
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
+                    .await
+            }
             ArcadeVerdict::Invalid => {
                 tracing::warn!(
                     txid = %txid,
                     status = %ev.tx_status,
                     "Arcade pushed a status it does not define: not applied"
                 );
-                Ok(false)
+                storage
+                    .hear_pushed_word(txid, PROVIDER_ARCADE_V2, &said)
+                    .await
             }
         }
     }
