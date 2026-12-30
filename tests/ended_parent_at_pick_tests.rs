@@ -113,8 +113,8 @@ async fn a_coin_of_it_that_must_be_spent_is_refused_by_name() {
     close(store).await;
 }
 
-/// Where the records cannot be written the action goes on as it did, none of
-/// them is left in part, and the next action writes them.
+/// Where the records cannot be written the action pays from the good coin, none
+/// of them is left in part, and the next action writes them.
 #[tokio::test]
 async fn a_fault_of_the_records_stops_no_action() {
     let (heard, _guard) = warnings::Warnings::heard();
@@ -129,6 +129,11 @@ async fn a_fault_of_the_records_stops_no_action() {
     let [_, _, _, g] = names(&store).await;
     let w = wallet(&store).await;
     let paid = pay(&w, 1_000).await;
+    let held = "SELECT DISTINCT txid FROM outputs WHERE spent_by = \
+                (SELECT transaction_id FROM transactions WHERE txid = ?)";
+    let held = sqlx::query_scalar(held).bind(&paid);
+    let held: Vec<String> = held.fetch_all(store.pool()).await.unwrap();
+    assert_eq!(held, [g.as_str()]);
     let said = heard.with(NOT_WRITTEN);
     assert!(said.len() == 1 && said[0].contains("planted"), "{said:?}");
     assert!(records(&store).await.is_empty());

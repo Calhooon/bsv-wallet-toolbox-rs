@@ -1,12 +1,15 @@
-//! WHAT EVERY ROAD OF AN ACTION ANSWERS TODAY over a store in which C stands
-//! on the ended P and the pass that records it (`ended_roots.rs`) did not, or
-//! did and C has an output that is no change: what the caller is handed, what
-//! the store then says, every service call, what the monitor's passes, an
-//! abort and the next action do after (`common/ended_parent_roads.rs`).
+//! WHAT EVERY ROAD OF AN ACTION ANSWERS over a store in which C stands on the
+//! ended P, whether or not the pass that records it (`ended_roots.rs`) did:
+//! what the caller is handed, what the store then says, every service call,
+//! what the monitor's passes, an abort and the next action do after
+//! (`common/ended_parent_roads.rs`).
 //!
-//! A row is `road: answer | the actions and the coins they hold | calls`. The
-//! answers are kept as they are, not as they should be: a row that holds
-//! SIGNED BYTES over C hands out a transaction no node takes while P is over.
+//! NOTHING IS SIGNED, HANDED OUT OR QUEUED OVER C while P reads `failed` with
+//! no proof, whatever else the store or a service says of P or of C: an action
+//! pays from the good coin G, or is short of funds. Where P's own row does not
+//! read `failed` C's change is spent as any other, though its request ended.
+//!
+//! A row is `road: answer | the actions and the coins they hold | calls`.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -74,79 +77,34 @@ const TAKEN: &str = "AbortAccepted InvalidParameter: Invalid transaction status:
      abort action: action with status 'unproven' records an acceptance and \
      cannot be aborted";
 
-/// No record, C's change offered as any other: every pick takes it, at each
-/// size. `{review}` is what the status review answers, which ends nothing.
-const NOT_RECORDED: &str = "
-    noSend: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - send pass: nothing due | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - send pass: nothing due | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - review: {review} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - age-out: aged out | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    noSend, sendWith: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - sendWith: {ended} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    noSend, sendWith later: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - sendWith: no bytes, sendWith sending | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - send pass: sent [] | T1 sending/unsent holds C.1 C.2 G.0 | get_merkle_path 1
-    - send pass: sent [] | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - review: {review} | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - age-out: aged out | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    unsigned noSend: an unsigned template | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - sign: SIGNED BYTES, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    unsigned: an unsigned template | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - sign: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/none holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/none holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    default: {ended} | no action | no call
+/// The named coin of C's refused, whether or not C is recorded: nothing is
+/// made, so nothing is signed, queued or posted after it.
+const NAMED_REFUSED: &str = "
+    kept noSend: {ended} | no action | no call
+    - sendWith: nothing to send | no action | no call
+    - send pass: nothing due | no action | no call
+    - send pass: nothing due | no action | no call
+    - review: {review} | no action | no call
+    - age-out: aged out | no action | no call
     - abort: nothing to abort | no action | no call
-    - next: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    delayed: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1, sendWith sending | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - send pass: sent [] | T1 sending/unsent holds C.1 C.2 G.0 | get_merkle_path 1
-    - send pass: sent [] | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - review: {review} | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - age-out: aged out | T1 sending/unsent holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    must spend noSend: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    - next: SIGNED BYTES of T2, a BEEF of C+FUND+G+P+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds C.1 C.2 G.0 | no call
-    must spend: {ended} | no action | no call
+    kept unsigned noSend: {ended} | no action | no call
+    - sign: nothing to sign | no action | no call
     - abort: nothing to abort | no action | no call
-    - next: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-";
-
-const NOT_RECORDED_KEPT: &str = "
-    kept noSend: SIGNED BYTES of T1, a BEEF of C+FUND+P+T1 | T1 nosend/nosend holds C.1 | no call
-    - sendWith: no bytes, sendWith sending | T1 sending/unsent holds C.1 | no call
-    - send pass: sent [] | T1 sending/unsent holds C.1 | get_merkle_path 1
-    - send pass: sent [] | T1 sending/unsent holds C.1 | no call
-    - review: {review} | T1 sending/unsent holds C.1 | no call
-    - age-out: aged out | T1 sending/unsent holds C.1 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
-    kept unsigned noSend: an unsigned template | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - sign: SIGNED BYTES, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
     kept: {ended} | no action | no call
     - abort: nothing to abort | no action | no call
-    kept unsigned: an unsigned template | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - sign: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - abort: granted | T1 failed/none holds nothing | no call
-    kept delayed: SIGNED BYTES of T1, a BEEF of C+FUND+P+T1, sendWith sending | T1 sending/unsent holds C.1 | no call
-    - send pass: sent [] | T1 sending/unsent holds C.1 | get_merkle_path 1
-    - send pass: sent [] | T1 sending/unsent holds C.1 | no call
-    - review: {review} | T1 sending/unsent holds C.1 | no call
-    - age-out: aged out | T1 sending/unsent holds C.1 | no call
-    - abort: granted | T1 failed/invalid holds nothing | no call
+    kept unsigned: {ended} | no action | no call
+    - sign: nothing to sign | no action | no call
+    - abort: nothing to abort | no action | no call
+    kept delayed: {ended} | no action | no call
+    - send pass: nothing due | no action | no call
+    - send pass: nothing due | no action | no call
+    - review: {review} | no action | no call
+    - age-out: aged out | no action | no call
+    - abort: nothing to abort | no action | no call
 ";
 
-/// No record, and P's own row does not say `failed`: nothing refuses the post.
+/// No record, and P's own row does not say `failed`: C's change is offered as
+/// any other, and what is built on it is handed out and posted.
 const NOT_FAILED: &str = "
     noSend: SIGNED BYTES of T1, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 C.2 G.0 | no call
     - send pass: nothing due | T1 nosend/nosend holds C.1 C.2 G.0 | no call
@@ -217,8 +175,10 @@ const NOT_FAILED_KEPT: &str = "
     - abort: {taken} | T1 unproven/unmined holds C.1 | no call
 ";
 
-/// C recorded, an action the good coin covers.
-const RECORDED: &str = "
+/// P `failed`, an action the good coin covers: it pays from that coin, whether
+/// or not C is recorded. `{refused}` is the refusal of C's change where it must
+/// be spent: by the record where there is one, else by what it stands on.
+const FROM_G: &str = "
     noSend: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
     - send pass: nothing due | T1 nosend/nosend holds G.0 | no call
     - send pass: nothing due | T1 nosend/nosend holds G.0 | no call
@@ -256,16 +216,16 @@ const RECORDED: &str = "
     - age-out: aged out | T1 unproven/unmined holds G.0 | no call
     - abort: {taken} | T1 unproven/unmined holds G.0 | no call
     - next: SIGNED BYTES of T2, a BEEF of G+T1+T2 | T1 unproven/unmined holds G.0; T2 nosend/nosend holds T1.1 | no call
-    must spend noSend: {withheld} | no action | no call
+    must spend noSend: {refused} | no action | no call
     - abort: nothing to abort | no action | no call
     - next: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
-    must spend: {withheld} | no action | no call
+    must spend: {refused} | no action | no call
     - abort: nothing to abort | no action | no call
     - next: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
 ";
 
-/// C recorded, an action that only C's change could cover.
-const RECORDED_SHORT: &str = "
+/// The same, an action that only C's change could cover.
+const SHORT: &str = "
     noSend: InsufficientFunds: Insufficient funds: need 5020, have 4000 | no action | no call
     - send pass: nothing due | no action | no call
     - send pass: nothing due | no action | no call
@@ -303,38 +263,110 @@ const RECORDED_SHORT: &str = "
     - age-out: aged out | no action | no call
     - abort: nothing to abort | no action | no call
     - next: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
-    must spend noSend: {withheld} | no action | no call
+    must spend noSend: {refused} | no action | no call
     - abort: nothing to abort | no action | no call
     - next: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
-    must spend: {withheld} | no action | no call
+    must spend: {refused} | no action | no call
     - abort: nothing to abort | no action | no call
     - next: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
 ";
 
-/// C recorded, its output that is no change named in `inputs`.
-const RECORDED_KEPT: &str = "
-    kept noSend: SIGNED BYTES of T1, a BEEF of C+FUND+P+T1 | T1 nosend/nosend holds C.1 | no call
-    - sendWith: no bytes, sendWith sending | T1 sending/unsent holds C.1 | no call
-    - send pass: sent [] | T1 sending/unsent holds C.1 | get_merkle_path 1
-    - send pass: sent [] | T1 sending/unsent holds C.1 | no call
-    - review: {review} | T1 failed/invalid holds nothing | is_utxo 1
-    - age-out: aged out | T1 failed/invalid holds nothing | no call
-    - abort: InvalidParameter: Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted | T1 failed/invalid holds nothing | no call
-    kept unsigned noSend: an unsigned template | T1 unsigned/none holds C.1 G.0 | no call
-    - sign: SIGNED BYTES, a BEEF of C+FUND+G+P+T1 | T1 nosend/nosend holds C.1 G.0 | no call
+/// What was made over C's change before P failed, or by an earlier version: the
+/// pass ends what waits and frees its coins; what a caller holds with `noSend`
+/// is its host's to abort, and is neither signed nor sent.
+const LEFT_OVER_C: &str = "
+    delayed: left | T1 sending/unsent holds C.1 C.2 G.0 | no call
+    - review: {review} | T1 failed/invalid holds nothing | is_utxo 3
+    - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds G.0 | no call
+    unsigned: left | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - sign: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - sign noSend: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - sign delayed: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - review: {review} | T1 failed/none holds nothing | is_utxo 3
+    - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/none holds nothing; T2 nosend/nosend holds G.0 | no call
+    noSend: left | T1 nosend/nosend holds C.1 C.2 G.0 | no call
+    - sendWith later: {ended} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
+    - review: {review} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
     - abort: granted | T1 failed/invalid holds nothing | no call
-    kept: {ended} | no action | no call
-    - abort: nothing to abort | no action | no call
-    kept unsigned: an unsigned template | T1 unsigned/none holds C.1 G.0 | no call
-    - sign: {ended} | T1 unsigned/none holds C.1 G.0 | no call
-    - abort: granted | T1 failed/none holds nothing | no call
-    kept delayed: SIGNED BYTES of T1, a BEEF of C+FUND+P+T1, sendWith sending | T1 sending/unsent holds C.1 | no call
-    - send pass: sent [] | T1 sending/unsent holds C.1 | get_merkle_path 1
-    - send pass: sent [] | T1 sending/unsent holds C.1 | no call
-    - review: {review} | T1 failed/invalid holds nothing | is_utxo 1
-    - age-out: aged out | T1 failed/invalid holds nothing | no call
-    - abort: InvalidParameter: Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted | T1 failed/invalid holds nothing | no call
+    - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds G.0 | no call
 ";
+
+/// The same where C reads `completed` with no proof held: what is built on it
+/// is neither signed nor sent, and no road ends it. It holds its coins until
+/// C's proof is here, or until its host aborts it.
+const LEFT_BELOW_A_COMPLETED: &str = "
+    delayed: left | T1 sending/unsent holds C.1 C.2 G.0 | no call
+    - review: {review} | T1 sending/unsent holds C.1 C.2 G.0 | no call
+    - next: {short} | T1 sending/unsent holds C.1 C.2 G.0 | no call
+    unsigned: left | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - sign: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - sign noSend: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - sign delayed: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - review: {review} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    - next: {short} | T1 unsigned/none holds C.1 C.2 G.0 | no call
+    noSend: left | T1 nosend/nosend holds C.1 C.2 G.0 | no call
+    - sendWith later: {ended} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
+    - review: {review} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
+    - abort: granted | T1 failed/invalid holds nothing | no call
+    - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/invalid holds nothing; T2 nosend/nosend holds G.0 | no call
+";
+
+/// The store with an action over C, made with these three words while P stood,
+/// which holds C's change and G; then P reads `failed` and `sql` is run over
+/// it. A signed one is met by the next opening, as an earlier version left it;
+/// a template by the process that made it, which alone can sign it.
+async fn left(sql: &str, no_send: bool, sign: bool, delayed: bool) -> (File, Run, Made) {
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    let made = run.create(args(SMALL, no_send, sign, delayed)).await;
+    let failed = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;";
+    self::run(&file, &format!("{failed}{sql}")).await;
+    if !sign {
+        return (file, run, made);
+    }
+    close(run.store).await;
+    let run = Run::over(file.opened().await).await;
+    (file, run, made)
+}
+
+/// Each action left over C, what its host and the pass do of it, and the next
+/// action, are as `expected` has them.
+async fn left_over_c(sql: &str, review: &str, expected: &str) {
+    let mut rows = Vec::new();
+    for (road, no_send, sign, delayed) in [
+        ("delayed", false, true, true),
+        ("unsigned", false, false, false),
+        ("noSend", true, true, false),
+    ] {
+        let (_file, run, made) = left(sql, no_send, sign, delayed).await;
+        rows.push(run.row(road, "left").await);
+        if road == "unsigned" {
+            for (words, no_send, delayed) in [
+                ("- sign", None, None),
+                ("- sign noSend", Some(true), None),
+                ("- sign delayed", None, Some(true)),
+            ] {
+                let signed = run.sign(&made, no_send, delayed, None).await;
+                rows.push(run.row(words, &signed).await);
+            }
+        }
+        if road == "noSend" {
+            let sent = run.send_with(&made, true).await;
+            rows.push(run.row("- sendWith later", &sent).await);
+        }
+        let reviewed = run.review().await;
+        rows.push(run.row("- review", &reviewed).await);
+        if road == "noSend" {
+            let ended = run.abort_last().await;
+            rows.push(run.row("- abort", &ended).await);
+        }
+        let next = run.create(args(SMALL, true, true, false)).await.answer;
+        rows.push(run.row("- next", &next).await);
+        close(run.store).await;
+    }
+    let short = "InsufficientFunds: Insufficient funds: need 1005, have 0";
+    same(&rows, review, &expected.replace("{short}", short));
+}
 
 /// The store with no record and `sql` run over it, opened again.
 async fn scene(sql: &str) -> (File, Run) {
@@ -357,6 +389,8 @@ async fn run(file: &File, sql: &str) {
 
 /// Every road over `sql`'s store is as `expected` has it, and leaves `records`.
 async fn picked(sql: &str, satoshis: u64, records: usize, review: &str, expected: &str) {
+    let refused = if records == 0 { ENDED } else { WITHHELD };
+    let expected = &expected.replace("{refused}", refused);
     let mut rows = Vec::new();
     for road in ROADS {
         let (_file, run) = scene(sql).await;
@@ -387,7 +421,6 @@ fn same(rows: &[String], review: &str, expected: &str) {
     let expected = expected
         .replace("{review}", review)
         .replace("{ended}", ENDED)
-        .replace("{withheld}", WITHHELD)
         .replace("{taken}", TAKEN);
     let expected: Vec<&str> = expected.trim().lines().map(str::trim).collect();
     for (at, row) in rows.iter().enumerate() {
@@ -396,12 +429,17 @@ fn same(rows: &[String], review: &str, expected: &str) {
     assert_eq!(rows.len(), expected.len());
 }
 
-/// A scene with no record: the two sizes and the kept coin.
+/// A scene with no record: the two sizes and the kept coin, as where there is
+/// one, and what an earlier version left over C.
 async fn not_recorded(sql: &str, review: &str) {
-    for satoshis in [SMALL, LARGE] {
-        picked(sql, satoshis, 0, review, NOT_RECORDED).await;
-    }
-    named(sql, review, NOT_RECORDED_KEPT).await;
+    paid_from_g(sql, review).await;
+    left_over_c(sql, review, LEFT_OVER_C).await;
+}
+
+async fn paid_from_g(sql: &str, review: &str) {
+    picked(sql, SMALL, 0, review, FROM_G).await;
+    picked(sql, LARGE, 0, review, SHORT).await;
+    named(sql, review, NAMED_REFUSED).await;
 }
 
 /// `sql` with P's txid for `{P}` and C's for `{C}`.
@@ -411,13 +449,14 @@ fn of(sql: &str) -> String {
 }
 
 #[tokio::test]
-async fn records_that_cannot_be_written_leave_the_change_to_every_pick() {
+async fn where_the_records_cannot_be_written_every_road_pays_from_the_good_coin() {
     not_recorded(FAULT, PLANTED).await;
-    picked(FAULT, ALL, 0, PLANTED, NOT_RECORDED).await;
+    let short = SHORT.replace("need 5020", "need 20020");
+    picked(FAULT, ALL, 0, PLANTED, &short).await;
 }
 
 #[tokio::test]
-async fn a_row_that_does_not_read_leaves_the_change_to_every_pick() {
+async fn where_a_row_does_not_read_every_road_pays_from_the_good_coin() {
     not_recorded(UNREAD, NOT_READ).await;
 }
 
@@ -426,7 +465,6 @@ async fn a_row_that_does_not_read_leaves_the_change_to_every_pick() {
 /// again. The opening after that does.
 #[tokio::test]
 async fn a_row_that_did_not_read_is_recorded_by_the_next_opening_that_reads_it() {
-    const OVER_C: &str = "a BEEF of C+FUND+G+P+T";
     let (file, mut run) = scene(UNREAD).await;
     for (action, reads) in [(1, false), (2, false), (3, false), (4, true)] {
         if action == 3 {
@@ -438,7 +476,8 @@ async fn a_row_that_did_not_read_is_recorded_by_the_next_opening_that_reads_it()
             self::run(&file, &read).await;
         }
         let made = run.create(args(SMALL, true, true, false)).await.answer;
-        assert!(made.ends_with(&format!("{OVER_C}{action}")), "{made}");
+        let from_g = format!("SIGNED BYTES of T{action}, a BEEF of G+T{action}");
+        assert_eq!(made, from_g);
         assert!(records(&run.store).await.is_empty());
         assert_eq!(run.abort_last().await, "granted");
     }
@@ -455,22 +494,22 @@ async fn a_row_that_did_not_read_is_recorded_by_the_next_opening_that_reads_it()
 #[tokio::test]
 async fn a_coin_whose_index_is_no_whole_number_is_recorded_by_its_spender() {
     let sql = "UPDATE outputs SET vout = 'x' || vout WHERE output_id IN (3, 4);";
-    picked(sql, SMALL, 1, "reviewed", RECORDED).await;
-    picked(sql, LARGE, 1, "reviewed", RECORDED_SHORT).await;
-    named(sql, "reviewed", RECORDED_KEPT).await;
+    picked(sql, SMALL, 1, "reviewed", FROM_G).await;
+    picked(sql, LARGE, 1, "reviewed", SHORT).await;
+    named(sql, "reviewed", NAMED_REFUSED).await;
 }
 
-/// The records withhold C's change alone: its output that is no change is
-/// spent by the action that names it.
+/// The records withhold C's change; its output that is no change, which no
+/// record withholds, is refused to the action that names it.
 #[tokio::test]
-async fn what_is_recorded_withholds_the_change_and_not_an_output_named() {
-    picked("", SMALL, 2, "reviewed", RECORDED).await;
-    picked("", LARGE, 2, "reviewed", RECORDED_SHORT).await;
-    named("", "reviewed", RECORDED_KEPT).await;
+async fn what_is_recorded_withholds_the_change_and_an_output_named_is_refused() {
+    picked("", SMALL, 2, "reviewed", FROM_G).await;
+    picked("", LARGE, 2, "reviewed", SHORT).await;
+    named("", "reviewed", NAMED_REFUSED).await;
 }
 
 #[tokio::test]
-async fn an_ended_payment_with_no_request_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_with_no_request() {
     not_recorded(
         &of("DELETE FROM proven_tx_reqs WHERE txid = {P}"),
         "reviewed",
@@ -479,7 +518,7 @@ async fn an_ended_payment_with_no_request_is_not_recorded() {
 }
 
 #[tokio::test]
-async fn an_ended_payment_whose_request_has_not_ended_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_whose_request_has_not_ended() {
     let sql = of("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = {P}");
     not_recorded(&sql, "reviewed").await;
 }
@@ -501,40 +540,40 @@ async fn where_the_request_alone_has_ended_what_is_built_on_it_is_posted() {
 }
 
 #[tokio::test]
-async fn an_ended_payment_with_a_mined_word_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_with_a_mined_word() {
     let sql = of("UPDATE broadcast_seen SET status = 'mined' \
                   WHERE provider = 'arc' AND txid = {P}");
     not_recorded(&sql, "reviewed").await;
 }
 
 #[tokio::test]
-async fn an_ended_payment_under_one_with_a_mined_word_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_under_one_with_a_mined_word() {
     let sql = of("UPDATE broadcast_seen SET status = 'mined' WHERE txid = {C}");
     not_recorded(&sql, "reviewed").await;
 }
 
 #[tokio::test]
-async fn an_ended_payment_under_a_completed_one_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_under_a_completed_one() {
     let sql = "UPDATE transactions SET status = 'completed' WHERE transaction_id = 3";
-    not_recorded(sql, "reviewed").await;
+    paid_from_g(sql, "reviewed").await;
+    left_over_c(sql, "reviewed", LEFT_BELOW_A_COMPLETED).await;
 }
 
 #[tokio::test]
-async fn a_spend_the_index_of_inputs_alone_shows_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_whose_spend_the_index_of_inputs_alone_shows() {
     let sql = "UPDATE outputs SET spent_by = NULL WHERE output_id IN (3, 4)";
     not_recorded(sql, "reviewed").await;
 }
 
 #[tokio::test]
-async fn an_ended_payment_the_chain_was_seen_to_hold_is_not_recorded() {
+async fn nothing_stands_on_an_ended_payment_the_chain_was_seen_to_hold() {
     let sql = of("INSERT INTO broadcast_seen (txid, provider, status) \
                   VALUES ({P}, 'chain', 'seen')");
     not_recorded(&sql, "reviewed").await;
 }
 
-/// The fault goes: with nothing in the way the next action writes both records
-/// and pays from the good coin. Behind an action that holds every coin it is
-/// short of funds and writes none, until the review ends that action.
+/// The fault goes: the next action writes both records, whether or not one an
+/// earlier version made holds every coin; that one the review ends.
 #[tokio::test]
 async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_review() {
     let (file, run) = scene(FAULT).await;
@@ -550,19 +589,18 @@ async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_revi
         (false, true, true),
         (false, false, false),
     ] {
-        let (file, run) = scene(FAULT).await;
-        let made = run.create(args(SMALL, no_send, sign, delayed)).await;
+        let (file, run, _) = left(FAULT, no_send, sign, delayed).await;
         self::run(&file, "DROP TRIGGER planted").await;
         let next = run.create(plain(SMALL)).await.answer;
         let short = "InsufficientFunds: Insufficient funds: need 1005, have 0";
         assert_eq!(next, short);
-        assert!(records(&run.store).await.is_empty());
-        if !sign {
-            let signed = run.sign(&made, Some(true), None, None).await;
-            assert_eq!(signed, "SIGNED BYTES, a BEEF of C+FUND+G+P+T1");
-        }
+        // Owed by the opening that met the fault, where there was one.
+        let written = if sign { 2 } else { 0 };
+        assert_eq!(records(&run.store).await.len(), written);
         assert_eq!(run.review().await, "reviewed");
-        assert_eq!(run.stands().await, "T1 failed/invalid holds nothing");
+        let request = if sign { "invalid" } else { "none" };
+        let ended = format!("T1 failed/{request} holds nothing");
+        assert_eq!(run.stands().await, ended);
         assert_eq!(records(&run.store).await.len(), 2);
         let next = run.create(args(SMALL, true, true, false)).await.answer;
         assert_eq!(next, "SIGNED BYTES of T2, a BEEF of G+T2");
@@ -573,11 +611,38 @@ async fn once_the_records_can_be_written_the_next_action_writes_them_or_the_revi
 /// An action left unsigned over C is ended by the age-out, its coins freed.
 #[tokio::test]
 async fn an_action_left_unsigned_is_aged_out() {
-    let (_file, run) = scene(FAULT).await;
-    run.create(args(SMALL, false, false, false)).await;
+    let (_file, run, _) = left(FAULT, false, false, false).await;
     let held = "T1 unsigned/none holds C.1 C.2 G.0";
     assert_eq!(run.stands().await, held);
     assert_eq!(run.age_out().await, "aged out");
     assert_eq!(run.stands().await, "T1 failed/none holds nothing");
     close(run.store).await;
+}
+
+/// A PROOF OUTRANKS THE WORD: C is mined, so what is built on it needs nothing
+/// of P. The review leaves the action, its template is signed, and C's change
+/// pays the next one.
+#[tokio::test]
+async fn what_is_built_on_a_proven_payment_needs_nothing_of_the_failed_one() {
+    for (sign, delayed) in [(false, false), (true, true)] {
+        let sql = of("DELETE FROM proven_tx_reqs WHERE txid = {P}");
+        let (_file, run, made) = left(&sql, false, sign, delayed).await;
+        let c = "SELECT txid FROM transactions WHERE transaction_id = 3";
+        let c: String = sqlx::query_scalar(c)
+            .fetch_one(run.store.pool())
+            .await
+            .unwrap();
+        standing::mined_at(&run.store, &c, standing::HEIGHT + 3).await;
+        run.review().await;
+        let stands = run.stands().await;
+        if sign {
+            assert_eq!(stands, "T1 sending/unsent holds C.1 C.2 G.0");
+            assert_eq!(run.send_pass().await, "sent [unproven]");
+        } else {
+            assert_eq!(stands, "T1 unsigned/none holds C.1 C.2 G.0");
+            let signed = run.sign(&made, Some(true), None, None).await;
+            assert_eq!(signed, "SIGNED BYTES, a BEEF of C+FUND+G+P+T1");
+        }
+        close(run.store).await;
+    }
 }
