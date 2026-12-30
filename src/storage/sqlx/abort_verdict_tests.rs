@@ -168,6 +168,95 @@ async fn rows(store: &StorageSqlx) -> Vec<String> {
     kept
 }
 
+/// The request of the action `held` with `posts` in its history; the verdict.
+async fn told_with(scene: &Scene, posts: serde_json::Value) -> String {
+    let history = serde_json::json!({ "posts": posts }).to_string();
+    sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+        .bind(history)
+        .bind("04".repeat(32))
+        .execute(scene.store.writer())
+        .await
+        .unwrap();
+    let asked = abort_verdict(&scene.store, scene.user_id, "held").await;
+    said(&asked.unwrap())
+}
+
+/// TWO NAMES OF ONE SERVICE ARE ONE BROADCASTER. Untagged builds from before
+/// `2420f3db` kept a post that erred under the collection's name, and an
+/// answer under the instance's. The last post, out alone, was refused by the
+/// service whose fault stands under its older name: the abort is open.
+#[tokio::test]
+async fn a_fault_under_a_services_older_name_ends_with_its_later_answer() {
+    let scene = scene().await;
+    let mut wrong = Vec::new();
+    for (older, name) in [
+        ("WhatsOnChain", "WoC"),
+        ("TaalArcBeef", "arcTaal"),
+        ("GorillaPoolArcBeef", "arcGorillaPool"),
+    ] {
+        let words = |fault: &str, refusal: &str| {
+            serde_json::json!({
+                older: {"answer": null, "keepsNothing": false, "recordedAt": fault},
+                name: {"answer": "465", "keepsNothing": true, "recordedAt": refusal},
+            })
+        };
+        let (first, second) = ("2026-12-29T10:00:00Z", "2026-12-29T12:00:00Z");
+        let started = "2026-12-29T11:00:00Z";
+        let later = "2026-12-29T13:00:00Z";
+        let unanswered = "with no answer on record";
+        for (case, posts, answers) in [
+            (
+                "the refusal is the later",
+                serde_json::json!({"dirty": false, "startedAt": started, "words": words(first, second)}),
+                "sent",
+            ),
+            (
+                "the fault is the later",
+                serde_json::json!({"dirty": false, "startedAt": started, "words": words(second, first)}),
+                unanswered,
+            ),
+            // The rule lets a word go by the report of a post that was out
+            // alone, and that is known of the last post's words only.
+            (
+                "a later post did not ask the service",
+                serde_json::json!({"dirty": false, "startedAt": later, "words": words(first, second)}),
+                unanswered,
+            ),
+            (
+                "the last post has not reported alone",
+                serde_json::json!({"dirty": true, "startedAt": started, "words": words(first, second)}),
+                unanswered,
+            ),
+            (
+                "no time is kept",
+                serde_json::json!({"dirty": false, "words": {
+                    older: {"answer": null, "keepsNothing": false},
+                    name: {"answer": "465", "keepsNothing": true},
+                }}),
+                unanswered,
+            ),
+        ] {
+            let told = told_with(&scene, posts).await;
+            if !told.contains(answers) {
+                wrong.push(format!("{older}, {name}, {case}: {told}"));
+            }
+        }
+    }
+    // Names the table does not hold are services of their own, whatever they
+    // look like: a host's `TAAL` is not this crate's.
+    for (one, other) in [("TAAL", "arcTaal"), ("mine", "Mine"), ("Bitails", "WoC")] {
+        let posts = serde_json::json!({"dirty": false, "startedAt": "2026-12-29T11:00:00Z", "words": {
+            one: {"answer": "503", "keepsNothing": false, "recordedAt": "2026-12-29T10:00:00Z"},
+            other: {"answer": "465", "keepsNothing": true, "recordedAt": "2026-12-29T12:00:00Z"},
+        }});
+        let told = told_with(&scene, posts).await;
+        if !told.contains("answered '503'") {
+            wrong.push(format!("{one}, {other}: {told}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What `verdict` says, in a word or the refusal's text.
 fn said(verdict: &AbortVerdict) -> String {
     match verdict {

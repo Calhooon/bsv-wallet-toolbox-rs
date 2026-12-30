@@ -572,7 +572,7 @@ pub struct PostRecord {
     /// When the last post of it, or that carried it, was written as leaving;
     /// a word whose `recorded_at` is before it is of an earlier post. `None`
     /// where none is on record, or an earlier version wrote it. For a reader:
-    /// no rule of the store reads a time.
+    /// the store itself reads a time only to join two names of one service.
     #[serde(default)]
     pub last_started_at: Option<DateTime<Utc>>,
     /// Each broadcaster on record, once, by its name, with the word kept of
