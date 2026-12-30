@@ -351,7 +351,7 @@ async fn the_change_of_a_recovered_action_is_not_offered_beside_its_competitors(
                 .await
                 .unwrap();
         for (named, text) in [
-            (vec![output_id], "another action of the wallet spends"),
+            (vec![output_id], "another transaction of the wallet spends"),
             (vec![], "nsufficient"),
         ] {
             let refused = w

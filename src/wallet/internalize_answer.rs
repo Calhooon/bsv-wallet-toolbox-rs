@@ -166,7 +166,7 @@ pub(crate) fn message(sentence: &str, lines: &[String]) -> String {
 /// What a held payment's answer says beside the reference's sentence: that it
 /// is valid and held, on which word it stands (left out where the store does
 /// not say), what takes it (`least`, the host's), and that nothing is left to
-/// the payer.
+/// the payer. One the store withholds has [`withheld_sentence`] instead.
 pub(crate) fn held_sentence(word: Option<ReceivedWord>, least: ReceivedTake) -> String {
     let on = word.map_or(String::new(), |word| format!(": {}", word.said()));
     let sending = match word {
@@ -183,9 +183,28 @@ pub(crate) fn held_sentence(word: Option<ReceivedWord>, least: ReceivedTake) -> 
     )
 }
 
+/// What the answer of a held payment says where the store withholds it: what
+/// it waits for, and no node's word, which would not take it.
+pub(crate) fn withheld_sentence(answer: &ReceivedAnswer) -> String {
+    let double_spend = ReviewActionResultStatus::DoubleSpend;
+    match answer {
+        ReceivedAnswer::Held { status, .. } if *status == double_spend => {
+            "The payment is valid and held: another transaction is counted in its place, which \
+             spends a coin that it, or a payment it is built on, spends. It will be counted \
+             once that one ends or its own proof is checked; the payer has nothing more to do."
+        }
+        _ => {
+            "The payment is held: a transaction it is built on, or one that spends a coin of \
+             it, stands in its way. It will be counted once that is decided or its own proof \
+             is checked; the payer has nothing more to do."
+        }
+    }
+    .to_string()
+}
+
 /// The review-actions refusal for a storage result that reads as `answer`,
 /// `None` where that is a take (the call answers `accepted: true`); `told` is
-/// [`held_sentence`] for a payment its store says is held. The results are the
+/// [`held_sentence`] or [`withheld_sentence`] for a payment its store says is held. The results are the
 /// store's as given; of a payment that is held the send result is one,
 /// `sending`, whatever word its store wrote, and the review a service fault
 /// where the store gave none.

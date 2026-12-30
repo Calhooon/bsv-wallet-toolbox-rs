@@ -523,7 +523,14 @@ async fn matrix(act: Act) {
                     none = Some(got);
                 }
                 Proof::Gone => {
-                    if Some(&got) != none.as_ref() {
+                    // The other one stands again and is offered, so what the
+                    // door takes waits beside it, and says so.
+                    let waits = "review [DoubleSpend] [Sending] competitors 1";
+                    if act == Act::Door {
+                        if (raised(word, &got), got.answer.as_str()) != (true, waits) {
+                            wrong.push(format!("{word:?} root gone: {got:?}"));
+                        }
+                    } else if Some(&got) != none.as_ref() {
                         wrong.push(format!(
                             "{word:?} root gone: {got:?}, want as none held {none:?}"
                         ));

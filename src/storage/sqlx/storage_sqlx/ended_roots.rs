@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
+use sqlx::pool::PoolConnection;
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
 use super::super::super::one_wallet::{refusal_on, Asks};
@@ -335,10 +336,7 @@ impl StorageSqlx {
     /// reader while the lock is held. `write` is begun on a connection the
     /// caller holds until this returns.
     async fn pass(&self, mut write: Transaction<'_, Sqlite>, left: &mut Unreadable) -> Result<()> {
-        let asked = self.one_wallet.ask(&mut write, self.writes_for).await?;
-        if !matches!(asked, Asks::Open) {
-            return Err(refusal_on(&mut write, None).await?);
-        }
+        self.refuse_several_on(&mut write).await?;
         *left = Unreadable::default();
         let now = chrono::Utc::now();
         for (root, line) in self.owed_on(&mut write, left).await? {
@@ -353,10 +351,19 @@ impl StorageSqlx {
 
     /// The opening's write, in which what is owed is read again.
     ///
-    /// It is on the store's one writer, which waits for the lock no
-    /// longer than [`LOCK_WAIT`] here. Its connection is not used again: the
-    /// next write opens one that waits as every write does.
+    /// It is on the store's one writer ([`Self::impatient_writer`]).
     async fn record_over(&self, left: &mut Unreadable) -> Result<()> {
+        let mut writer = self.impatient_writer().await?;
+        let write = writer.begin_with("BEGIN IMMEDIATE").await?;
+        self.pass(write, left).await
+    }
+
+    /// The store's one writer, which waits for the lock no longer than
+    /// [`LOCK_WAIT`]. Its connection is not used again: the next write opens
+    /// one that waits as every write does.
+    pub(in crate::storage::sqlx) async fn impatient_writer(
+        &self,
+    ) -> Result<PoolConnection<Sqlite>> {
         let writer = tokio::time::timeout(LOCK_WAIT, self.writer_conn()).await;
         let mut writer = writer.map_err(|_| Error::StoreBusy {
             reason: StoreBusyReason::WriterNotAcquired,
@@ -366,8 +373,25 @@ impl StorageSqlx {
         sqlx::query(sqlx::AssertSqlSafe(wait))
             .execute(&mut *writer)
             .await?;
-        let write = writer.begin_with("BEGIN IMMEDIATE").await?;
-        self.pass(write, left).await
+        Ok(writer)
+    }
+
+    /// A write of an opening on that writer, refused where the store holds
+    /// several wallets.
+    pub(in crate::storage::sqlx) async fn begin_at_opening<'a>(
+        &self,
+        writer: &'a mut PoolConnection<Sqlite>,
+    ) -> Result<Transaction<'a, Sqlite>> {
+        let mut write = writer.begin_with("BEGIN IMMEDIATE").await?;
+        self.refuse_several_on(&mut write).await?;
+        Ok(write)
+    }
+
+    async fn refuse_several_on(&self, write: &mut SqliteConnection) -> Result<()> {
+        match self.one_wallet.ask(write, self.writes_for).await? {
+            Asks::Open => Ok(()),
+            _ => Err(refusal_on(write, None).await?),
+        }
     }
 
     /// What is built on the ended payment `id`, where it is over

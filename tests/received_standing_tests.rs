@@ -25,8 +25,8 @@ use bsv_wallet_toolbox_rs::{
     WalletStorageManager, WalletStorageReader,
 };
 use common::{
-    args, derived_key, p2pkh_bytes, payment, proven_beef_paying, Payment, World, ORIGIN, RULE,
-    WORTH,
+    args, derived_key, p2pkh_bytes, payment, proven_beef_paying, spend_beef_apart, World, ORIGIN,
+    RULE, WORTH,
 };
 use roads::{insertion, naming, over_an_unproven_parent, Did, Road, OUT, ROADS};
 use scenes::{Word, NODE};
@@ -119,8 +119,12 @@ impl Scene {
             }
             Self::OnAHeldOne => {
                 let w = World::standing_on(least, Word::Node, kept).await;
-                let under = Payment::to(&w.root);
-                let held = w.wallet.internalize_action(under.unmined, Some(ORIGIN));
+                let sender = PrivateKey::random().public_key();
+                let key = derived_key(&w.root, &sender, "cHJlZml4", "c3VmZml4");
+                let lock = LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap();
+                let (beef, under) = spend_beef_apart(5, lock);
+                let under_it = args(beef, payment(&sender, "cHJlZml4", "c3VmZml4"));
+                let held = w.wallet.internalize_action(under_it, Some(ORIGIN));
                 let _ = held.await;
                 // The mock broadcaster says a node took it: that word goes.
                 for sql in [
@@ -130,7 +134,7 @@ impl Scene {
                     "UPDATE outputs SET spendable = 0 WHERE txid = ?",
                 ] {
                     sqlx::query(sql)
-                        .bind(&under.txid)
+                        .bind(&under)
                         .execute(w.store().writer())
                         .await
                         .unwrap();
@@ -140,7 +144,7 @@ impl Scene {
                      SELECT txid, vout, ?, 7 FROM outputs WHERE txid = ?",
                 )
                 .bind(&w.paid.txid)
-                .bind(&under.txid)
+                .bind(&under)
                 .execute(w.store().writer())
                 .await
                 .unwrap();
@@ -191,6 +195,8 @@ impl Scene {
     fn worth(self) -> u64 {
         match self {
             Self::OverUnproven | Self::OverUnprovenHeld => 4_000,
+            // The mined one has the coin.
+            Self::Beaten => 0,
             _ => WORTH,
         }
     }
@@ -345,9 +351,9 @@ async fn beside_an_own_action(least: ReceivedTake, kept: bool) -> (World, String
 
 /// A payment whose change the store holds back, an action of the wallet
 /// spending the coin that it spends: the read says so, to an action that names
-/// the rule and to one that names none, and no road reaches the change. Its
-/// coin kept in a basket is not held back. The action over, the payment is
-/// read and offered as any other.
+/// the rule and to one that names none, and no road the wallet picks by reaches
+/// its coin; one kept in a basket that a call names is spent as any other. The
+/// action over, the payment is read and offered as any other.
 #[tokio::test]
 async fn a_payment_whose_change_is_held_back_beside_an_own_action_says_why() {
     let mut cells = 0;
@@ -384,29 +390,31 @@ async fn a_payment_whose_change_is_held_back_beside_an_own_action_says_why() {
                 }
                 let (satoshis, why, standing) = read().await;
                 assert_eq!(standing.word, ReceivedWord::Node, "{name}");
-                if kept {
-                    assert_eq!((satoshis, why), (4_000, free), "{name}");
-                } else {
-                    let held_back = Some(ReceivedWait::Withheld);
-                    assert_eq!((satoshis, why), (0, held_back), "{name}");
-                    for spend in [standing.plain, standing.named] {
-                        assert_eq!(spend.waits, held_back, "{name}");
-                        assert_eq!(spend.from, ReceivedWord::CheckedProof, "{name}");
-                    }
-                    let did = w.does(road, labels).await;
-                    // The setting is asked ahead of it, in the refusal's words.
-                    let refused = match free {
-                        _ if road.picks() => Did::NotOffered,
-                        Some(setting) => refusal(setting),
-                        None => Did::Withheld,
-                    };
-                    assert_eq!(did, refused, "{name}");
-                    let over = AbortActionArgs { reference };
-                    let over = w.wallet.abort_action(over, Some(ORIGIN)).await;
-                    assert!(over.unwrap().aborted, "{name}");
-                    let (satoshis, why, _) = read().await;
-                    assert_eq!((satoshis, why), (4_000, free), "{name}");
+                let held_back = Some(ReceivedWait::Withheld);
+                assert_eq!((satoshis, why), (0, held_back), "{name}");
+                for spend in [standing.plain, standing.named] {
+                    assert_eq!(spend.waits, held_back, "{name}");
+                    assert_eq!(spend.from, ReceivedWord::CheckedProof, "{name}");
                 }
+                let did = w.does(road, labels).await;
+                if kept && free.is_none() {
+                    // A coin named is not refused for it (#1128).
+                    assert!(matches!(did, Did::Spent { .. }), "{name}: {did:?}");
+                    cells += 1;
+                    continue;
+                }
+                // The setting is asked ahead of it, in the refusal's words.
+                let refused = match free {
+                    _ if road.picks() => Did::NotOffered,
+                    Some(setting) => refusal(setting),
+                    None => Did::Withheld,
+                };
+                assert_eq!(did, refused, "{name}");
+                let over = AbortActionArgs { reference };
+                let over = w.wallet.abort_action(over, Some(ORIGIN)).await;
+                assert!(over.unwrap().aborted, "{name}");
+                let (satoshis, why, _) = read().await;
+                assert_eq!((satoshis, why), (4_000, free), "{name}");
                 let did = w.does(road, labels).await;
                 match free {
                     None => assert!(matches!(did, Did::Spent { .. }), "{name}: {did:?}"),

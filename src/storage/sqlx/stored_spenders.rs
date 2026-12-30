@@ -357,15 +357,14 @@ async fn close_spent_on(
             true => unsigned_holders_on(conn, &ids, ending).await?,
             false => HashMap::new(),
         };
+        let mut shared = Vec::new();
         for (output, spenders) in ids.into_iter().zip(spenders) {
             if let Some(first) = spenders.first() {
                 holders.insert(output, first.transaction_id);
             }
             // Two that stand on one coin: the change of one is offered.
             if spenders.len() > 1 {
-                for spender in &spenders {
-                    record_on(conn, spender.transaction_id, output, now).await?;
-                }
+                shared.extend(spenders.iter().map(|by| (by.transaction_id, output)));
             }
             let Some(first) = holders.get(&output) else {
                 continue;
@@ -377,6 +376,7 @@ async fn close_spent_on(
                 .await?;
             closed.insert(output);
         }
+        record_on(conn, shared, now).await?;
     }
     Ok(closed)
 }

@@ -61,6 +61,8 @@ mod checked_word_ask_tests;
 mod checked_word_route_tests;
 mod competitor_proof;
 mod contested_change;
+#[cfg(test)]
+mod contested_change_over_time_tests;
 mod create_action;
 mod end_record;
 #[cfg(test)]
@@ -149,6 +151,8 @@ mod sync_map;
 mod unread_bytes;
 #[cfg(test)]
 mod void_lineage_tests;
+#[cfg(test)]
+mod which_wait;
 mod whole_index;
 mod word_scope;
 mod writer_floor;

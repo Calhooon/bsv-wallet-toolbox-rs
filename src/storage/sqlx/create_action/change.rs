@@ -13,6 +13,7 @@ use crate::storage::fees::{
     P2PKH_UNLOCKING_SCRIPT_LENGTH,
 };
 use crate::storage::sqlx::amounts;
+use crate::storage::sqlx::contested_change::WithheldOnce;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::stored_rows::{counted, fits};
 use sqlx::sqlite::SqliteConnection;
@@ -107,6 +108,7 @@ pub(super) async fn plan_change(
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<(GenerateChangeResult, String)> {
     let fee_rate = DEFAULT_FEE_RATE_SAT_PER_KB;
     let minimum = change_basket.minimum_desired_utxo_value;
@@ -225,6 +227,7 @@ pub(super) async fn plan_change(
                     pick,
                     rng,
                     scripts,
+                    withheld,
                 )
                 .await?
             }
@@ -240,6 +243,7 @@ pub(super) async fn plan_change(
             pick,
             rng,
             scripts,
+            withheld,
         )
         .await?
     };
@@ -349,6 +353,7 @@ async fn generate_change(
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<GenerateChangeResult> {
     let mut allocated_inputs: Vec<AllocatedChangeInput> = Vec::new();
     let mut change_outputs: Vec<ChangeOutput> = Vec::new();
@@ -476,6 +481,7 @@ async fn generate_change(
                         index,
                         *output_id,
                         scripts,
+                        withheld,
                     )
                     .await?,
                 )
@@ -501,10 +507,10 @@ async fn generate_change(
                     .pick(
                         &mut *conn,
                         (user_id, basket_id, transaction_id),
-                        target_sats,
-                        covered,
+                        (target_sats, covered),
                         pick,
                         scripts,
+                        withheld,
                     )
                     .await?
             } else {

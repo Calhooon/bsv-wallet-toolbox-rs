@@ -405,6 +405,8 @@ impl Door<'_> {
             return Ok(Step::Recorded);
         };
 
+        let mut withheld = super::contested_change::WithheldOnce::default();
+
         // Step 3: Process caller-provided outputs
         let extended_outputs = validate_and_extend_outputs(args)?;
 
@@ -414,8 +416,14 @@ impl Door<'_> {
             validate_and_extend_inputs(self.storage, &mut tx, user_id, args, rule, scripts).await?;
 
         // Step 5: Count available change outputs for targeting
-        let available_change_count =
-            count_change_inputs_under_rule(&mut tx, user_id, change_basket.basket_id, rule).await?;
+        let available_change_count = count_change_inputs_under_rule(
+            &mut tx,
+            user_id,
+            change_basket.basket_id,
+            rule,
+            &mut withheld,
+        )
+        .await?;
 
         // Step 6: Create transaction record in DB
         let transaction_id =
@@ -448,6 +456,7 @@ impl Door<'_> {
             },
             &self.storage.rng,
             scripts,
+            &mut withheld,
         )
         .await
         {
@@ -460,8 +469,13 @@ impl Door<'_> {
 
         // Step 9: Re-read each known input under the write lock, refuse an
         // existing spend, then reserve it (ts-stack@edf6e03 createAction.ts:399-436).
+        let mut outside = Vec::new();
         for input in &extended_inputs {
             update_output_spent(&mut tx, input, transaction_id).await?;
+            if input.output.is_none() {
+                let coin = (input.txid.to_ascii_lowercase(), input.vout);
+                outside.push(coin);
+            }
             // A coin from outside has no row to mark: where the action is not
             // signed in this write, whose bytes would say it, the action is
             // recorded as naming it.
@@ -470,6 +484,12 @@ impl Door<'_> {
                     .await?;
             }
         }
+        withheld
+            .built_on(&mut tx, user_id, transaction_id, &outside)
+            .await?;
+        let now = Utc::now();
+        super::contested_change::record_started_on(&mut tx, user_id, transaction_id, outside, now)
+            .await?;
 
         // The record: an action given a received coin below its proof carries
         // the rule's label, whether or not its caller named it.

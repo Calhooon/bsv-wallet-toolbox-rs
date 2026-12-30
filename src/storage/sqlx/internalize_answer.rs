@@ -28,6 +28,7 @@
 
 // The refusal predicate stays beside the door (`internalize_action.rs`),
 // where the architecture ratchet counts its two text sites.
+use super::contested_change::WaitsFor;
 use super::internalize_action::is_refusal;
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
@@ -95,30 +96,51 @@ impl ReceivedAnswer {
 /// double spend of the transactions whose checked proof has beaten the
 /// payment, by their names, and on a service fault where there is none.
 ///
+/// One the store withholds (`contested_change`) is not taken: where another
+/// transaction holds a coin it, or what it is built on, spends, it is held on
+/// that double spend, by the other's txid, or by none of one that is not
+/// signed. So is one no node has yet that nobody answered for, since a node's
+/// word would not take it. It is taken once the other ends or its own proof is
+/// checked. Under one that ended it is held on a service fault.
+///
 /// A read that fails is no word of the store's, and only that word is a yes:
 /// the payment is held.
 pub(super) async fn as_the_store_holds(
     storage: &StorageSqlx,
-    transaction_id: i64,
+    (user_id, transaction_id): (i64, i64),
     txid: &str,
     heard: ReceivedAnswer,
 ) -> ReceivedAnswer {
     let said = async {
         let mut conn = storage.pool().acquire().await?;
-        if super::received_standing::is_taken_on(&mut conn, transaction_id).await? {
+        let (taken, recorded) =
+            super::received_standing::is_taken_on(&mut conn, transaction_id).await?;
+        let withheld = match recorded {
+            true => storage.withheld_change_of(user_id).await?,
+            false => Default::default(),
+        };
+        let withheld = withheld.makers.get(&transaction_id);
+        if taken && withheld.is_none() {
             return Ok(ReceivedAnswer::Taken);
         }
-        if heard != ReceivedAnswer::Taken {
+        let nobody_said = heard == ReceivedAnswer::no_answer();
+        let beside = match withheld {
+            Some(WaitsFor::Another(txid)) => Some(txid),
+            Some(WaitsFor::AnEnded) | None => None,
+        };
+        if !taken && heard != ReceivedAnswer::Taken && !(nobody_said && beside.is_some()) {
             return Ok(heard);
         }
-        let competitors = super::beaten::beaten_by_on(&mut conn, txid).await?;
-        Ok(if competitors.is_empty() {
-            ReceivedAnswer::no_answer()
-        } else {
-            ReceivedAnswer::Held {
-                status: ReviewActionResultStatus::DoubleSpend,
-                competitors,
-            }
+        let mut competitors = super::beaten::beaten_by_on(&mut conn, txid).await?;
+        if competitors.is_empty() {
+            competitors.extend(beside.cloned().flatten());
+        }
+        if competitors.is_empty() && beside.is_none() {
+            return Ok(ReceivedAnswer::no_answer());
+        }
+        Ok(ReceivedAnswer::Held {
+            status: ReviewActionResultStatus::DoubleSpend,
+            competitors,
         })
     };
     let said: Result<ReceivedAnswer> = said.await;
