@@ -207,8 +207,9 @@ impl StorageSqlx {
     }
 
     /// Reads the index in again from every row the store holds, as the first
-    /// opening by this version does, and closes each open coin that a payment
-    /// which stands spends.
+    /// opening by this version does, closes each open coin that a payment
+    /// which stands spends, and records the standing payments that spend one
+    /// coin.
     ///
     /// For a store that an older version (0.13) wrote to after this one had
     /// opened it: every opening finds the rows such a version adds, but not
@@ -226,7 +227,9 @@ impl StorageSqlx {
                 .await?;
         }
         super::storage_sqlx::commit(write).await?;
-        self.make_index_whole().await
+        self.make_index_whole().await?;
+        self.record_shared_coins().await;
+        Ok(())
     }
 
     /// Reads the rows an older version may have written since the marks were

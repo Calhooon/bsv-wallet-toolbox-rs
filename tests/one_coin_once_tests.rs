@@ -436,7 +436,7 @@ async fn two_proven_spenders_of_one_coin_are_the_proofs_own_check() {
 /// The bundle carries one of the two and the store holds the other: no door
 /// refuses it for that, whatever the store holds of the other. The payment or
 /// the action is in the store after, and the other has not failed; a payment
-/// beside which the store offers the other is held.
+/// beside which, or beside whose parent, the store offers the other is held.
 #[tokio::test]
 async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alone() {
     let mut tally = Tally::default();
@@ -480,8 +480,9 @@ async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alon
                         assert_eq!(wrote, 0, "{case}");
                         continue;
                     }
-                    // Held where the other is offered: it is proven.
-                    let waits = !ours && theirs && !built;
+                    // Held where the other is offered: it is proven, or the
+                    // store held it first and holds this one's parent beside it.
+                    let waits = !ours && if built { let_in } else { theirs };
                     match door {
                         Store if waits => {
                             let held = "The payment is valid and held";

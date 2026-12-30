@@ -1,5 +1,6 @@
 //! THE COINS TWO STANDING TRANSACTIONS SPEND, looked for once a store at its
-//! opening ([`StorageSqlx::record_shared_coins`]).
+//! opening, and again where the index is read in again
+//! ([`StorageSqlx::record_shared_coins`]).
 //!
 //! This version records such a pair in the write in which the second comes to
 //! stand (`contested_change`). An earlier one recorded those alone whose coin
@@ -19,7 +20,7 @@
 //! brings it back is that version's, which leaves no record and moves nothing
 //! an opening reads but the row's stamp. This version records it once either
 //! of the two is written again, or where `StorageSqlx::index_inputs_again` is
-//! called, which takes the mark away.
+//! called, which looks again itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 

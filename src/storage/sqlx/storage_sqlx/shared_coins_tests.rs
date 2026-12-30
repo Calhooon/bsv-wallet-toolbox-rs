@@ -224,6 +224,21 @@ async fn what_an_earlier_version_stores_later_is_looked_at() {
     assert_eq!(left.recorded().await, (vec![one, other], true));
 }
 
+/// The index read in again by a call looks for the pairs in that call, with no
+/// opening after it.
+#[tokio::test]
+async fn the_index_read_in_again_finds_the_pairs_itself() {
+    let left = left().await;
+    let (one, _) = left.paid(&[coin(1)], 1_000, "unproven").await;
+    let (other, _) = left.paid(&[coin(1)], 1_001, "failed").await;
+    left.opened().await;
+    assert_eq!(left.recorded().await, (vec![], true));
+    left.run("UPDATE transactions SET status = 'unproven'")
+        .await;
+    left.store.index_inputs_again().await.unwrap();
+    assert_eq!(left.recorded().await, (vec![one, other], true));
+}
+
 /// An earlier version's `destroy` empties `monitor_events` and leaves
 /// `monitor_state` and the index: the mark goes with the records it speaks of,
 /// and the next opening looks again.

@@ -380,7 +380,12 @@ async fn a_payment_whose_proof_is_taken_back_is_held_and_ended_beside_a_proven_o
         }
         assert!(store.demote_stale_proof(&w.paid.txid).await.unwrap());
         if !q_first {
-            assert_eq!(w.standing().await.state, ReceivedState::Taken, "{cell}");
+            // An action of the wallet's own that spends its coin stands ahead.
+            let state = match pays {
+                Pays::Us => ReceivedState::Taken,
+                Pays::Others => ReceivedState::Held,
+            };
+            assert_eq!(w.standing().await.state, state, "{cell}");
             assert_eq!(w.standing().await.word, ReceivedWord::Node, "{cell}");
             proven(&w, &q, pays).await;
         }
