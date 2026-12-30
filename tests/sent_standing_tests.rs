@@ -53,8 +53,9 @@ const THREE: [&str; 3] = ["Arcade", "Bitails", "WhatsOnChain"];
 const NOBODY: &[&str] = &[];
 
 fn held_by(names: &[&str]) -> Option<SentBecause> {
-    let by = names.iter().map(ToString::to_string).collect();
-    Some(SentBecause::MayBeHeld { by })
+    // No host can build one: the crate may say more in it.
+    let held = json!({"mayBeHeld": {"by": names}});
+    Some(serde_json::from_value(held).unwrap())
 }
 
 /// The word of a state; an end's fields are read by [`end`].

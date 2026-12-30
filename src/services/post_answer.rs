@@ -42,6 +42,7 @@ pub enum PostAnswer {
 /// explorer's, which gives no word and whose answer is its node's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum StatusWord {
     /// `UNKNOWN`.
     Unknown,

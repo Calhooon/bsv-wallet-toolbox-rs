@@ -66,8 +66,10 @@ pub enum SentState {
     NotSent,
     /// It waits for its first post.
     Queued,
-    /// It was posted and no service is known to have taken it; it is out now,
-    /// or a service gave a clear word. It is posted again.
+    /// It was posted and is still being sent: it is out now, or a service gave
+    /// a clear word of it, a refusal or a take. It is posted again. One
+    /// service's take beside another's refusal does not end that: who took it
+    /// is in [`SentStanding::services`].
     Trying,
     /// It was posted, and nothing on record says what became of it.
     Unclear,
@@ -158,6 +160,7 @@ pub enum SentBecause {
     PostOut,
     /// These services, by the names they are shown by and in that order, may
     /// hold it. None is named where the store cannot tell which.
+    #[non_exhaustive]
     MayBeHeld {
         /// The services.
         by: Vec<String>,
