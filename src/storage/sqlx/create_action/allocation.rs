@@ -637,6 +637,7 @@ impl Door<'_> {
             self.args,
             rule,
             scripts,
+            &mut withheld,
         )
         .await?;
         let available_change_count = count_change_inputs_under_rule(
