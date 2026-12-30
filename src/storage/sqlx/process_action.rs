@@ -492,6 +492,7 @@ pub async fn process_action_internal(
     // On drop without commit, sqlx automatically rolls back.
     let mut tx = storage.write_tx().await?;
     let mut inputs = ActionInputs::default();
+    let mut cut_now = None;
     if args.is_new_tx {
         inputs = ActionInputs::recorded_on(&mut tx, user_id, &args).await?;
         // Whatever its options: a payment it is built on may have failed since
@@ -511,10 +512,12 @@ pub async fn process_action_internal(
             .bind(args.reference.as_deref())
             .execute(&mut *tx)
             .await?;
-            inputs.input_beef = Some(cut);
+            inputs.input_beef = Some(cut.clone());
+            cut_now = Some(cut);
         }
     }
-    let results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
+    let mut results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
+    results.input_beef = cut_now;
     // `signAction` answers with the signed bytes whatever its options say.
     if let Some(txid) = args.returned_unsent() {
         super::recovery_records::record_returned_on(&mut tx, user_id, txid).await?;
@@ -819,6 +822,7 @@ fn stored_post_result(posts: &[StoredPost]) -> StorageProcessActionResults {
         ),
         not_delayed_results: None,
         log: None,
+        input_beef: None,
     }
 }
 
@@ -1388,6 +1392,7 @@ pub(super) async fn process_action_writes(
             send_with_results: Some(Vec::new()),
             not_delayed_results: None,
             log: None,
+            input_beef: None,
         });
     }
 
@@ -1563,6 +1568,7 @@ async fn queue_sends(
         send_with_results: Some(send_with_results),
         not_delayed_results: None,
         log: None,
+        input_beef: None,
     })
 }
 

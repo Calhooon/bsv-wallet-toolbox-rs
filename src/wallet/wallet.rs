@@ -1349,58 +1349,6 @@ where
     S: WalletStorageProvider + Send + Sync + 'static,
     V: WalletServices + Send + Sync + 'static,
 {
-    /// The BEEF of the inputs of the action `txid`, just signed, as it leaves:
-    /// `beef`, parsed from the `bytes` the action was made with, but where the
-    /// store cut its own copy at a proof that came since. A proven transaction
-    /// needs nothing of what it was built on, and one that has ended there is
-    /// neither posted nor handed on. Nothing is asked where all of it is
-    /// proven, nor of a store that is not in this process: a remote one is
-    /// asked no question more for a whole bundle, which leaves as it was given.
-    /// A store that does not answer changes nothing.
-    async fn as_the_store_has_it(
-        &self,
-        txid: &str,
-        bytes: &[u8],
-        beef: bsv_rs::transaction::Beef,
-    ) -> bsv_rs::transaction::Beef {
-        use crate::txid_text::BeefText;
-        let unproven =
-            |tx: &bsv_rs::transaction::BeefTx| tx.bump_index().is_none() && !tx.is_txid_only();
-        if !beef.txs().iter().any(unproven) || !self.storage.checks_received_beef_in_process().await
-        {
-            return beef;
-        }
-        let asked = crate::storage::FindProvenTxReqsArgs {
-            txids: Some(vec![txid.to_string()]),
-            ..Default::default()
-        };
-        let reqs = match self.storage.find_proven_tx_reqs(asked).await {
-            Ok(reqs) => reqs,
-            Err(e) => {
-                tracing::warn!(txid = %txid, error = %e, "The signed action's request was not read: its BEEF is the one it was made with");
-                return beef;
-            }
-        };
-        let stored = reqs.into_iter().find(|req| req.txid == txid);
-        let stored = stored.and_then(|req| req.input_beef);
-        let Some(stored) = stored.filter(|stored| stored != bytes) else {
-            return beef;
-        };
-        match bsv_rs::transaction::Beef::from_binary(&stored) {
-            Ok(stored) => {
-                let left = stored.unproven_txids().into_iter();
-                let left: std::collections::HashSet<String> = left.collect();
-                let cut = beef.unproven_txids().iter().any(|t| !left.contains(t));
-                if cut {
-                    stored
-                } else {
-                    beef
-                }
-            }
-            Err(_) => beef,
-        }
-    }
-
     /// The sign door's abort after a signing or process failure. Returns the
     /// sentence the caller's error ends with: the release where the store's
     /// abort answered it; on a busy store, which wrote nothing, that the
@@ -2785,21 +2733,15 @@ where
             }
         };
 
-        // The BEEF of its inputs, as it leaves now: none does where the caller
-        // asked for no bytes and nothing is posted.
+        // The BEEF of its inputs, as it leaves: the one the action was made
+        // with, or what the store cut of it at a proof that came since.
         let posts = !is_no_send && !is_delayed;
-        let input_beef = match pending_tx.input_beef.as_deref() {
-            Some(bytes) if !bytes.is_empty() => {
-                let read = bsv_rs::transaction::Beef::from_binary(bytes);
-                Some(match read {
-                    Ok(beef) if posts || !left_out.all => {
-                        Ok(self.as_the_store_has_it(&txid, bytes, beef).await)
-                    }
-                    read => read,
-                })
-            }
-            _ => None,
-        };
+        let cut = process_result.input_beef.take();
+        let input_beef = cut
+            .as_deref()
+            .or(pending_tx.input_beef.as_deref())
+            .filter(|bytes| !bytes.is_empty())
+            .map(bsv_rs::transaction::Beef::from_binary);
 
         // If not no_send and not delayed, broadcast the transaction
         // BUG-002/BUG-003 FIX: Update status AFTER broadcast attempt, not before

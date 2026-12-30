@@ -1,5 +1,5 @@
 //! A host's own storage type behind the wallet's storage traits that
-//! forwards and overrides no provided method: every internalize is answered
+//! forwards: every internalize is answered
 //! accepted without any check and counted; every other method is a local
 //! in-memory store's. Shared by the tests of the wallet door's check.
 
@@ -20,10 +20,26 @@ use chrono::{DateTime, Utc};
 
 /// A host's own storage type that forwards: every internalize is answered
 /// accepted without any check and counted; everything else is `inner`'s.
-/// It overrides no provided method of the storage traits.
+/// It overrides one provided method of the storage traits, `far`'s.
 pub struct Forwarding {
     pub inner: StorageSqlx,
     pub internalized: Arc<AtomicUsize>,
+    /// Whether it is a store of another process: what `processAction` answers
+    /// comes over a wire. Else it says that it is of this one.
+    pub far: bool,
+    /// How often a request was read.
+    pub requests_read: Arc<AtomicUsize>,
+}
+
+impl Forwarding {
+    pub fn new(inner: StorageSqlx, internalized: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner,
+            internalized,
+            far: true,
+            requests_read: Arc::default(),
+        }
+    }
 }
 
 #[async_trait]
@@ -58,6 +74,7 @@ impl WalletStorageReader for Forwarding {
         &self,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
+        self.requests_read.fetch_add(1, Ordering::SeqCst);
         self.inner.find_proven_tx_reqs(args).await
     }
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
@@ -122,7 +139,12 @@ impl WalletStorageWriter for Forwarding {
         auth: &AuthId,
         args: StorageProcessActionArgs,
     ) -> Result<StorageProcessActionResults> {
-        self.inner.process_action(auth, args).await
+        let answer = self.inner.process_action(auth, args).await?;
+        if !self.far {
+            return Ok(answer);
+        }
+        let wire = serde_json::to_string(&answer).unwrap();
+        Ok(serde_json::from_str(&wire).unwrap())
     }
     async fn internalize_action(
         &self,
@@ -238,7 +260,11 @@ impl WalletStorageSync for Forwarding {
     }
 }
 
+#[async_trait]
 impl WalletStorageProvider for Forwarding {
+    async fn checks_received_beef_in_process(&self) -> bool {
+        !self.far
+    }
     fn storage_identity_key(&self) -> String {
         self.inner.storage_identity_key()
     }
