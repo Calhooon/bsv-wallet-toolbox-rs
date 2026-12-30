@@ -30,7 +30,7 @@ const CONFIG_MODULES: &[&str] = &["src/services/mod.rs", "src/monitor/config.rs"
 
 // #63 replaces string error classification with typed errors end to end.
 const ERROR_CEILINGS: &[(&str, usize)] = &[
-    ("src/services/providers/arc.rs", 3),
+    ("src/services/providers/arc.rs", 2),
     ("src/services/providers/arcade.rs", 1),
     ("src/services/providers/bitails.rs", 2),
     ("src/services/providers/whatsonchain.rs", 2),
