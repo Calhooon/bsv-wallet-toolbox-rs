@@ -75,6 +75,12 @@ pub(crate) fn shown_name(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Are `one` and `other` names of one service? A name this crate does not know
+/// is a service of its own, as it is written.
+pub(crate) fn one_service(one: &str, other: &str) -> bool {
+    service(one) == service(other)
+}
+
 /// Is `name` an explorer's? It is sent the transactions a post names, each
 /// alone, and none its bundle only carries.
 pub(crate) fn is_explorer(name: &str) -> bool {
