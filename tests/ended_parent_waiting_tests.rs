@@ -18,6 +18,7 @@ mod standing;
 #[path = "common/warnings.rs"]
 mod warnings;
 
+use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::MonitorStorage;
 use ended_parent::*;
 use roads::*;
@@ -141,4 +142,91 @@ async fn one_that_does_not_read_stops_no_other() {
         "{named:?}"
     );
     close(run.store).await;
+}
+
+/// An action whose post began and that no broadcaster answered for may be held
+/// by one: P is over, and the review leaves the action, its coins held.
+#[tokio::test]
+async fn what_was_posted_is_not_ended() {
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    let silent = MockWalletServices::builder().post_beef_network_error("no answer");
+    let run = Run::over_with(run.store, silent.build()).await;
+    let made = run.create(args(SMALL, false, true, false)).await;
+    assert_eq!(run.calls(), "post_beef 1", "{}", made.answer);
+    let posted = format!("T1 sending/unsent {HELD}");
+    assert_eq!(run.stands().await, posted);
+    // With no request of P the review comes to it by its bundle alone.
+    let failed = of("DELETE FROM proven_tx_reqs WHERE txid = {P}; \
+                     UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;");
+    write_in(&file, &failed).await;
+    assert_eq!(run.review().await, "reviewed");
+    assert_eq!(run.stands().await, posted);
+    close(run.store).await;
+}
+
+/// One a caller holds with `noSend`, named beside a new action that the good
+/// coin pays, queued or sent at once: the call is refused, and nothing of it is
+/// written.
+#[tokio::test]
+async fn one_named_beside_a_new_action_refuses_the_call() {
+    for delayed in [true, false] {
+        let (_file, run, made) = left_holding(&[KEPT, OF_C], "", true, true, false).await;
+        let before = rows(&run.store).await;
+        assert_eq!(run.beside(&made, delayed).await, ENDED, "{delayed}");
+        assert_eq!(rows(&run.store).await, before, "{delayed}");
+        assert_eq!(run.calls(), "no call");
+        close(run.store).await;
+    }
+}
+
+/// Two links below P: what was made on D's change before P failed is neither
+/// signed nor queued, and the review ends it. P's request has ended, so the
+/// review comes by it to all that stands on P, one held with `noSend` too.
+#[tokio::test]
+async fn what_waits_two_links_below_the_failed_payment_is_ended() {
+    for (no_send, sign, delayed, was, is) in [
+        (
+            false,
+            true,
+            true,
+            "sending/unsent",
+            "failed/invalid holds nothing",
+        ),
+        (
+            false,
+            false,
+            false,
+            "unsigned/none",
+            "failed/none holds nothing",
+        ),
+        (
+            true,
+            true,
+            false,
+            "nosend/nosend",
+            "failed/invalid holds nothing",
+        ),
+    ] {
+        let (file, run) = three_standing().await;
+        let args = args(SMALL, no_send, sign, delayed);
+        let made = run.offering(args, &run.last, &run.last).await;
+        assert_eq!(run.stands().await, format!("T1 {was} holds D.1 D.2"));
+        let failed = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2";
+        write_in(&file, failed).await;
+        if !sign {
+            assert_eq!(run.sign(&made, Some(true), None, None).await, ENDED);
+        }
+        if no_send {
+            assert_eq!(run.send_with(&made, true).await, ENDED);
+        }
+        assert_eq!(
+            run.send_pass().await,
+            if delayed { "sent []" } else { "nothing due" }
+        );
+        assert_eq!(run.w.services().call_count("post_beef"), 0);
+        assert_eq!(run.review().await, "reviewed");
+        assert_eq!(run.stands().await, format!("T1 {is}"));
+        close(run.store).await;
+    }
 }
