@@ -14,18 +14,6 @@ use crate::storage::traits::WalletStorageWriter;
 use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
 
-/// The judge's answer where no pick can mend it.
-async fn judged(
-    conn: &mut SqliteConnection,
-    mut assembled: Option<&mut Beef>,
-    caller: Option<&[u8]>,
-    word: &CallerWord<'_>,
-) -> Result<()> {
-    let spends = judge_caller_beef(conn, assembled.as_deref_mut(), caller, word).await?;
-    let answer = spends.refuse_a_second_spender();
-    answer.map_err(|refusal| refuse_one_coin(refusal, assembled, caller))
-}
-
 /// The judge on one path: its answer's form and text.
 async fn judge_on(
     read_once: bool,
@@ -35,8 +23,7 @@ async fn judge_on(
     word: &CallerWord<'_>,
 ) -> String {
     let _path = Path::choose(read_once);
-    let mut assembled = Beef::from_binary(assembled).unwrap();
-    match judged(conn, Some(&mut assembled), Some(caller), word).await {
+    match judge_caller_beef(conn, Some(assembled), Some(caller), &HashSet::new(), word).await {
         Ok(()) => "Ok".into(),
         Err(e) => format!("Err({e:?} | {e})"),
     }
@@ -217,13 +204,14 @@ async fn a_callers_bundle_is_asked_where_nothing_was_assembled() {
         let caller = beef.to_binary().unwrap();
         for read_once in [false, true] {
             let _path = Path::choose(read_once);
-            let answer = judged(&mut conn, None, Some(&caller), &word).await;
+            let answer =
+                judge_caller_beef(&mut conn, None, Some(&caller), &HashSet::new(), &word).await;
             let text = "the parent has no unspent output at vout 0";
             let refused = matches!(&answer, Err(e) if e.to_string().contains(text));
             assert_eq!(refused, one_coin, "{answer:?}");
             assert_eq!(answer.is_err(), one_coin, "{answer:?}");
         }
     }
-    let answer = judged(&mut conn, None, None, &word).await;
+    let answer = judge_caller_beef(&mut conn, None, None, &HashSet::new(), &word).await;
     answer.expect("nothing to ask");
 }

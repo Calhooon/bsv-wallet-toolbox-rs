@@ -54,7 +54,7 @@ pub(crate) async fn check_received_beef(
     let reading = read.as_ref().map(|(read, _)| read);
     let (roots, alone) = (&incoming.roots, incoming.by_txid_alone.as_ref());
     verify_spends(bytes, reading, roots, alone, tracker, network, verifier).await?;
-    incoming.spends.refuse_a_second_spender()?;
+    incoming.spends.refuse_a_second_spender(|_| true)?;
     if let Some((read, subject_at)) = read {
         incoming.body = subject_at.and_then(|index| read.into_body(index));
     }

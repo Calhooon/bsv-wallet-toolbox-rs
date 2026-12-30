@@ -12,7 +12,6 @@ mod broadcast;
 mod change;
 mod inputs;
 mod must_spend;
-mod one_spender;
 mod outputs;
 mod own_word;
 mod proof_asks;

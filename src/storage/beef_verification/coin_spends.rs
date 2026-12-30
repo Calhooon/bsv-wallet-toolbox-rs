@@ -1,6 +1,7 @@
 //! ONE COIN IS SPENT ONCE, the one check every door that is given a bundle
 //! makes: no unproven transaction spends a coin another transaction of the
-//! bundle spends. A coin is a txid and an output's number, so it asks nothing
+//! bundle spends. At `createAction` one of the two is what the call brings or
+//! names: two that are both the store's own are not looked at. A coin is a txid and an output's number, so it asks nothing
 //! of the coin's maker, which a bundle may name by its txid alone, and nothing
 //! of the order the bundle is written in: a proven spender has the coin, and
 //! of two unproven ones the first.
@@ -11,7 +12,7 @@ use bsv_rs::transaction::beef_stream::{Element, Hash32, SpendRefusal};
 use std::collections::{HashMap, HashSet};
 
 /// A coin: its maker's txid and the output's number.
-pub(crate) type Coin = (Hash32, u32);
+type Coin = (Hash32, u32);
 
 /// An input of an unproven transaction.
 struct CoinSpend {
@@ -73,13 +74,20 @@ impl CoinSpends {
     }
 
     /// Refuses the first unproven transaction that spends a coin another one
-    /// has.
-    pub(crate) fn refuse_a_second_spender(&self) -> Result<()> {
-        let mut has: HashMap<Coin, Hash32> = self.proven.iter().copied().collect();
+    /// has, where one of the two is `asked` about.
+    pub(super) fn refuse_a_second_spender(&self, asked: impl Fn(&Hash32) -> bool) -> Result<()> {
+        let mut has: HashMap<Coin, Hash32> = HashMap::new();
+        for (coin, by) in &self.proven {
+            let first = has.entry(*coin).or_insert(*by);
+            if asked(by) {
+                *first = *by;
+            }
+        }
         // An entry with no proof of a transaction another entry proves.
         let proven: HashSet<Hash32> = self.proven.iter().map(|(_, by)| *by).collect();
         for spend in self.unproven.iter().filter(|s| !proven.contains(&s.by)) {
-            if *has.entry(spend.coin).or_insert(spend.by) != spend.by {
+            let first = has.entry(spend.coin).or_insert(spend.by);
+            if *first != spend.by && (asked(first) || asked(&spend.by)) {
                 return Err(spend.refused());
             }
         }
@@ -90,12 +98,10 @@ impl CoinSpends {
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 mod of_a_store {
     use super::*;
-    use bsv_rs::primitives::encoding::Reader;
-    use bsv_rs::transaction::{Beef, BeefStream, Transaction};
+    use bsv_rs::transaction::BeefStream;
 
     impl CoinSpends {
-        /// What a bundle's transactions spend, from its bytes.
-        pub(crate) fn add_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        fn add_bytes(&mut self, bytes: &[u8]) -> Result<()> {
             // An entry names a BUMP by its place in its own bundle.
             self.paths.clear();
             for element in BeefStream::new(bytes) {
@@ -103,75 +109,35 @@ mod of_a_store {
             }
             Ok(())
         }
-
-        /// The same of a bundle in hand, its bytes not written nor read
-        /// again: a refusal's offset is not known here.
-        pub(crate) fn add_held(&mut self, beef: &Beef) -> Result<()> {
-            for entry in beef.txs() {
-                let coins = match (entry.tx(), entry.raw_tx()) {
-                    (Some(tx), _) => inputs_of(tx)?,
-                    (None, Some(raw)) => inputs_in(raw)?,
-                    (None, None) => continue,
-                };
-                let by = entry.txid();
-                let path = entry.bump_index().and_then(|at| beef.bumps().get(at));
-                let by_wire = *by.as_wire_bytes();
-                if path.is_some_and(|path| path.contains(by)) {
-                    let spends = coins.into_iter().map(|coin| (coin, by_wire));
-                    self.proven.extend(spends);
-                    continue;
-                }
-                let spends = coins.into_iter().enumerate();
-                self.unproven.extend(spends.map(|(vin, coin)| CoinSpend {
-                    by: by_wire,
-                    vin,
-                    at: 0,
-                    coin,
-                }));
-            }
-            Ok(())
-        }
-
-        pub(crate) fn proven(&self) -> impl Iterator<Item = (Coin, Hash32)> + '_ {
-            self.proven.iter().copied()
-        }
-
-        pub(crate) fn unproven(&self) -> impl Iterator<Item = (Coin, Hash32)> + '_ {
-            self.unproven.iter().map(|spend| (spend.coin, spend.by))
-        }
     }
 
-    fn inputs_of(tx: &Transaction) -> Result<Vec<Coin>> {
-        let mut coins = Vec::with_capacity(tx.inputs().len());
-        for input in tx.inputs() {
-            coins.push((input.get_source_txid_bytes()?, input.source_output_index));
+    /// The check of an action: over what the store and the call `assembled`
+    /// and the whole of the `caller`'s bundle as one, since the assembly
+    /// leaves out what no input reaches. A transaction is the call's where the
+    /// caller's bundle carries its bytes or it is among the `named`, whose
+    /// coins the call spends by name, though the store holds it too. Two of
+    /// which neither is the call's refuse nothing.
+    pub(crate) fn one_coin_once(
+        assembled: Option<&[u8]>,
+        caller: Option<&[u8]>,
+        named: &HashSet<Hash32>,
+    ) -> Result<()> {
+        if caller.is_none() && named.is_empty() {
+            return Ok(());
         }
-        Ok(coins)
-    }
-
-    /// The coins the bytes of a transaction spend, its scripts passed over.
-    fn inputs_in(raw: &[u8]) -> Result<Vec<Coin>> {
-        let mut reader = Reader::new(raw);
-        reader.read_u32_le()?;
-        let mut coins = Vec::new();
-        for _ in 0..reader.read_var_int()? {
-            let mut from = [0u8; 32];
-            from.copy_from_slice(reader.read_bytes(32)?);
-            coins.push((from, reader.read_u32_le()?));
-            let script = reader.read_var_int_num()?;
-            reader.read_bytes(script)?;
-            reader.read_u32_le()?;
-        }
-        Ok(coins)
-    }
-
-    /// The check over `bundles` as one.
-    pub(crate) fn one_coin_once(bundles: &[&[u8]]) -> Result<()> {
+        let mut brought = CoinSpends::default();
+        caller.map_or(Ok(()), |bytes| brought.add_bytes(bytes))?;
+        let proven = brought.proven.iter().map(|(_, by)| *by);
+        let unproven = brought.unproven.iter().map(|spend| spend.by);
+        let calls: HashSet<Hash32> = proven
+            .chain(unproven)
+            .chain(named.iter().copied())
+            .collect();
         let mut spends = CoinSpends::default();
-        for bytes in bundles {
-            spends.add_bytes(bytes)?;
-        }
-        spends.refuse_a_second_spender()
+        assembled.map_or(Ok(()), |bytes| spends.add_bytes(bytes))?;
+        spends.proven.append(&mut brought.proven);
+        spends.unproven.append(&mut brought.unproven);
+        spends.refuse_a_second_spender(|by| calls.contains(by))
     }
 }
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
