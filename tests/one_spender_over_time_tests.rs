@@ -240,11 +240,11 @@ async fn a_proof_taken_back_moves_nothing() {
     assert_eq!(scene.answers().await.balance, which(&[0]));
 }
 
-/// A call that names a coin of the payment that waits is built on it, and
-/// moves nothing: the one offered, and spent, is offered still. The place it
-/// kept goes with the end of the other.
+/// A call that names a coin of the payment that waits is refused, and moves
+/// nothing: the one offered, and spent, is offered still. The place it kept
+/// goes with the end of the other.
 #[tokio::test]
-async fn a_child_named_on_the_payment_that_waits_moves_nothing() {
+async fn a_coin_named_of_the_payment_that_waits_moves_nothing() {
     let mut scene = Scene::new().await;
     for minute in 0..2 {
         let at = scene.made(&[1], &[]);
@@ -252,13 +252,9 @@ async fn a_child_named_on_the_payment_that_waits_moves_nothing() {
         scene.node_word(at, minute).await;
     }
     let action = scene.spends_what_is_offered(1_000).await;
-    // It takes the change of the action beside it where it wants more change of
-    // its own, and is refused as built over both; it wants none here.
-    let both = scene.naming(&[1], 100).await.unwrap_err();
-    assert!(both.contains("no unspent output at vout 1"), "{both}");
-    let wanted = "UPDATE output_baskets SET number_of_desired_utxos = 0 WHERE name = ?";
-    scene.sql(wanted, "default").await;
-    assert_eq!(scene.naming(&[1], 100).await.unwrap(), which(&[1]));
+    let said = scene.naming(&[1], 100).await.unwrap_err();
+    assert!(said.contains(&scene.txid(1)), "{said}");
+    assert!(said.contains("is not spendable"), "{said}");
     kept(&scene, &action, "a coin of the other named").await;
     let places = "SELECT COUNT(*) FROM monitor_state WHERE key LIKE 'kept_place:%'";
     let places = || sqlx::query_scalar::<_, i64>(places).fetch_one(scene.store.pool());

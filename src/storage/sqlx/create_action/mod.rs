@@ -399,8 +399,16 @@ impl Door<'_> {
 
         // Step 4: Process caller-provided inputs
         let rule = self.received_rule(&mut tx).await?;
-        let extended_inputs =
-            validate_and_extend_inputs(self.storage, &mut tx, user_id, args, rule, scripts).await?;
+        let extended_inputs = validate_and_extend_inputs(
+            self.storage,
+            &mut tx,
+            user_id,
+            args,
+            rule,
+            scripts,
+            &mut withheld,
+        )
+        .await?;
 
         // Step 5: Count available change outputs for targeting
         let available_change_count = count_change_inputs_under_rule(

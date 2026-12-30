@@ -2,6 +2,7 @@ use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
 use crate::storage::sqlx::amounts;
+use crate::storage::sqlx::contested_change::{WithheldOnce, WITHHELD};
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
 use crate::storage::sqlx::received_rule::ReceivedRule;
@@ -42,6 +43,7 @@ pub(super) async fn validate_and_extend_inputs(
     args: &bsv_rs::wallet::CreateActionArgs,
     rule: ReceivedRule,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<Vec<ExtendedInput>> {
     use bsv_rs::transaction::Beef;
 
@@ -137,6 +139,12 @@ pub(super) async fn validate_and_extend_inputs(
                 if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
                     return Err(Error::ValidationError(format!(
                         "inputs[{i}]: output {txid}.{vout} {why}"
+                    )));
+                }
+                let withheld = withheld.read(conn, user_id).await?;
+                if withheld.contains(&out.output_id) {
+                    return Err(Error::ValidationError(format!(
+                        "inputs[{i}]: output {txid}.{vout} {WITHHELD}"
                     )));
                 }
             }
