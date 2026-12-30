@@ -782,8 +782,14 @@ mod beef_stubs;
 mod beef_read_once;
 
 #[cfg(test)]
+#[path = "tests/bundle_bytes.rs"]
+mod bundle_bytes;
+#[cfg(test)]
 #[path = "tests/bundle_shapes.rs"]
 mod bundle_shapes;
 #[cfg(test)]
 #[path = "tests/bundle_work.rs"]
 mod bundle_work;
+#[cfg(test)]
+#[path = "tests/gathered.rs"]
+mod gathered_tests;
