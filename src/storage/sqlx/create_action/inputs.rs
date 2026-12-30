@@ -55,6 +55,12 @@ pub(super) async fn validate_and_extend_inputs(
         None
     };
 
+    // Asked of all their makers at once, whether or not the store holds a coin.
+    let named = args.inputs.iter().flatten();
+    let named = named.map(|input| input.outpoint.txid.to_string()).collect();
+    let bars = withheld.bars(conn, user_id, named, input_beef.as_ref());
+    let mut bars = bars.await?;
+
     if let Some(ref inputs) = args.inputs {
         for (i, input) in inputs.iter().enumerate() {
             let txid = input.outpoint.txid.to_string();
@@ -125,11 +131,9 @@ pub(super) async fn validate_and_extend_inputs(
                 )));
             };
 
-            // Asked of its maker, whether or not the store holds the coin. A
-            // failed creator's output is a phantom, whatever its flag says
+            // A failed creator's output is a phantom, whatever its flag says
             // (bsv-wallet-toolbox-rs #42 point 4).
-            let barred = withheld.bars(conn, user_id, &txid, input_beef.as_ref());
-            let barred = barred.await?;
+            let barred = bars.of(&txid);
             if let Some(Barred::Ended(txid)) = barred {
                 return Err(Error::FailedAncestor { txid });
             }

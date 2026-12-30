@@ -145,61 +145,39 @@ impl WithheldOnce {
         Ok(self.coins.as_deref().unwrap_or_default())
     }
 
-    /// WHY NO ACTION IS BUILT OVER A COIN OF `txid` that it names, asked of
-    /// what the store holds of `txid`, whether or not it holds the coin: the
+    /// WHY NO ACTION IS BUILT OVER THE COINS IT NAMES, asked of their makers
+    /// `named`, whether or not the store holds a coin ([`Bars::of`]): the
     /// payment ended, or waits, which it does too where what it is built on
     /// does. One the store holds nothing of is asked about by what it is built
     /// on itself, as `brought`, the caller's bundle, has it, no further than
     /// one that is proven there. One whose proof the store checked, with a row
     /// or with none, needs nothing of what it was built on, and bars nothing.
+    ///
+    /// Read for all of them at once, in as many statements for one coin as for
+    /// many and however long what they are built on is.
     pub async fn bars(
         &mut self,
         conn: &mut SqliteConnection,
         user_id: i64,
-        txid: &str,
+        named: BTreeSet<String>,
         brought: Option<&bsv_rs::transaction::Beef>,
-    ) -> Result<Option<Barred>> {
-        use crate::txid_text::BeefText;
+    ) -> Result<Bars> {
+        if named.is_empty() {
+            return Ok(Bars::default());
+        }
         self.read(conn, user_id).await?;
         let withheld = self.judged.as_ref().map(|judged| &judged.withheld);
-        let ask = format!(
-            "SELECT t.transaction_id, t.status = 'failed', {} FROM (SELECT ?1 AS txid) asked \
-             LEFT JOIN transactions t \
-               ON t.txid IN (asked.txid, upper(asked.txid)) AND +t.user_id = ?2",
-            super::beaten::proof_checked("asked.txid")
-        );
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut next = vec![txid.to_ascii_lowercase()];
-        while let Some(txid) = next.pop() {
-            if seen.contains(&txid) {
-                continue;
-            }
-            type Row = (Option<i64>, Option<bool>, bool);
-            let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(ask.as_str()))
-                .bind(&txid)
-                .bind(user_id)
-                .fetch_all(&mut *conn)
-                .await?;
-            let checked = rows.iter().any(|(_, _, checked)| *checked);
-            let rows = rows.into_iter();
-            let rows: Vec<(i64, bool)> = rows.filter_map(|(id, e, _)| Some((id?, e?))).collect();
-            if checked {
-                // Mined: whatever a row of it, or of what it is built on, says.
-            } else if rows.is_empty() {
-                let held = brought.and_then(|beef| beef.find_txid_text(&txid));
-                let unproven = held.filter(|held| held.bump_index().is_none());
-                let inputs = unproven.and_then(|held| held.tx()).map(inputs_of);
-                next.extend(inputs.into_iter().flatten().map(|(maker, _)| maker));
-            } else if rows.iter().all(|(_, ended)| *ended) {
-                return Ok(Some(Barred::Ended(txid)));
-            } else if let Some(withheld) = withheld {
-                if rows.iter().any(|(id, _)| withheld.contains_key(id)) {
-                    return Ok(Some(Barred::Waits));
-                }
-            }
-            seen.insert(txid);
-        }
-        Ok(None)
+        let mut held = held_on(conn, user_id, &named, withheld).await?;
+        let new = named.into_iter().filter(|txid| !held.contains_key(txid));
+        let brought = brought_below(brought, new.collect());
+        // Those they are built on, most of which are nothing's of the store.
+        let below = brought.values().flatten().map(|(maker, _)| maker.clone());
+        held.extend(held_on(conn, user_id, &below.collect(), withheld).await?);
+        Ok(Bars {
+            held,
+            brought,
+            clear: HashSet::new(),
+        })
     }
 
     /// The action `id` was made over coins this pass offered, and is not
@@ -222,11 +200,125 @@ impl WithheldOnce {
 }
 
 /// Why a coin an action names is not spent ([`WithheldOnce::bars`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Barred {
     /// This payment, its maker or one that is built on, ended.
     Ended(String),
     /// Its maker is withheld.
     Waits,
+}
+
+/// What bars the coins an action names, by their makers.
+#[derive(Default)]
+pub(crate) struct Bars {
+    /// What the store holds of a transaction: `None` where nothing bars it.
+    held: HashMap<String, Option<Barred>>,
+    /// What each unproven transaction of the caller's bundle spends.
+    brought: HashMap<String, Vec<Outpoint>>,
+    /// Those looked at that nothing bars, once for all the coins.
+    clear: HashSet<String>,
+}
+
+impl Bars {
+    /// Why no action is built over a coin of `txid`, one of those asked of.
+    pub fn of(&mut self, txid: &str) -> Option<Barred> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let txid = txid.to_ascii_lowercase();
+        let mut next = vec![txid.as_str()];
+        while let Some(txid) = next.pop() {
+            if self.clear.contains(txid) || !seen.insert(txid) {
+                continue;
+            }
+            match self.held.get(txid) {
+                Some(Some(barred)) => return Some(barred.clone()),
+                Some(None) => {}
+                None => {
+                    let spends = self.brought.get(txid).into_iter().flatten();
+                    next.extend(spends.map(|(maker, _)| maker.as_str()));
+                }
+            }
+        }
+        let seen: Vec<String> = seen.into_iter().map(str::to_string).collect();
+        self.clear.extend(seen);
+        None
+    }
+}
+
+/// What each of `from` spends, and each that it is built on, as `beef` has
+/// them: no further than one that is proven there.
+fn brought_below(
+    beef: Option<&bsv_rs::transaction::Beef>,
+    from: Vec<String>,
+) -> HashMap<String, Vec<Outpoint>> {
+    use crate::txid_text::BeefText;
+    let mut brought = HashMap::new();
+    let mut next = from;
+    while let Some(txid) = next.pop() {
+        let std::collections::hash_map::Entry::Vacant(new) = brought.entry(txid) else {
+            continue;
+        };
+        let held = beef.and_then(|beef| beef.find_txid_text(new.key()));
+        let unproven = held.filter(|held| held.bump_index().is_none());
+        let spends = unproven.and_then(|held| held.tx()).map(inputs_of);
+        let spends: Vec<Outpoint> = spends.unwrap_or_default();
+        next.extend(spends.iter().map(|(maker, _)| maker.clone()));
+        new.insert(spends);
+    }
+    brought
+}
+
+/// What the store says of the transactions `?1`, each with every row of it.
+fn held_sql() -> String {
+    format!(
+        "SELECT asked.value, t.transaction_id, t.status = 'failed', {} AS checked \
+         FROM json_each(?1) asked LEFT JOIN transactions t \
+           ON t.txid IN (asked.value, upper(asked.value)) AND +t.user_id = ?2 \
+         WHERE t.transaction_id IS NOT NULL OR checked",
+        super::beaten::proof_checked("asked.value")
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The statements on this thread that ask what bars a coin named.
+    static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What the store holds of each of `txids` that it holds anything of: `None`
+/// where nothing bars it, as of one whose proof was checked here, whatever a row
+/// of it says.
+async fn held_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txids: &BTreeSet<String>,
+    withheld: Option<&BTreeMap<i64, Option<i64>>>,
+) -> Result<HashMap<String, Option<Barred>>> {
+    let mut held = HashMap::new();
+    if txids.is_empty() {
+        return Ok(held);
+    }
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + 1);
+    type Row = (String, Option<i64>, Option<bool>, bool);
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(held_sql()))
+        .bind(serde_json::to_string(txids)?)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    // Ended where each row of it is; a row that stands says whether it waits.
+    for (txid, id, ended, checked) in rows {
+        let waits = id.zip(withheld).is_some_and(|(id, w)| w.contains_key(&id));
+        let barred = match ended {
+            _ if checked => None,
+            Some(true) => Some(Barred::Ended(txid.clone())),
+            _ => waits.then_some(Barred::Waits),
+        };
+        let said = held.entry(txid).or_insert_with(|| barred.clone());
+        if ended == Some(false) && *said != Some(Barred::Waits) {
+            *said = barred;
+        }
+    }
+    Ok(held)
 }
 
 /// WHAT THE ANSWER WAS READ FROM: the rows and the coins that, unchanged,
