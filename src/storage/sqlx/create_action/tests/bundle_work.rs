@@ -1,14 +1,18 @@
 //! A bundle is assembled in work that grows with the count of its coins and
 //! proofs: four times the count is at most five times the work.
 //!
-//! WORK, NOT TIME. The meter is the count of CPU instructions the process has
-//! retired, as the kernel keeps it: a busy machine takes longer over them and
-//! runs no more of them. Each reading is taken in a process of its own that
-//! runs one case and nothing else, so no other test is counted.
+//! WORK, NOT TIME. On macOS the meter is the count of CPU instructions the
+//! process has retired, as the kernel keeps it: a busy machine takes longer
+//! over them and runs no more of them. Elsewhere that count is not to be had
+//! by every process, and the meter is the count of paths the assembly looks
+//! at (`gathered::look_at`), which no machine changes. Each reading is taken
+//! in a process of its own that runs one case and nothing else, so no other
+//! test is counted.
 
 use super::super::*;
 use super::bundle_shapes::*;
 use super::split_txid_only_entries;
+use crate::storage::sqlx::create_action::gathered::one_at_a_time;
 use bsv_rs::transaction::MockChainTracker;
 
 /// Instructions this process has retired (`rusage_info_v4.ri_instructions`).
@@ -24,11 +28,19 @@ fn work() -> u64 {
     info[2 + 29]
 }
 
+/// Paths looked at on this thread.
+#[cfg(not(target_os = "macos"))]
+fn work() -> u64 {
+    one_at_a_time::LOOKED_AT.get()
+}
+
 const CASE: &str = "BUNDLE_WORK_CASE";
 
-/// The work of `case` over `n`, read in a process of its own.
-fn read(case: &str, n: usize) -> u64 {
-    let name = std::thread::current().name().unwrap().to_string();
+/// The work of `case` over `n`, read in a process of its own that runs the
+/// test `name` of this module.
+fn read(name: &str, case: &str, n: usize) -> u64 {
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::{name}");
     let run = std::process::Command::new(std::env::current_exe().unwrap())
         .args([&name, "--exact", "--nocapture", "--test-threads=1"])
         .env(CASE, format!("{case} {n}"))
@@ -56,8 +68,8 @@ fn say(from: u64) {
     println!("WORK={};", work() - from);
 }
 
-fn at_most_five(case: &str, n: usize) {
-    let (one, four) = (read(case, n), read(case, 4 * n));
+fn at_most_five(name: &str, case: &str, n: usize) {
+    let (one, four) = (read(name, case, n), read(name, case, 4 * n));
     let times = four as f64 / one as f64;
     println!(
         "{case}: {one} at {n}, {four} at {}: {times:.2} times",
@@ -115,8 +127,9 @@ async fn an_action_over_received_coins_is_linear_in_them() {
     if let Some((case, n)) = asked() {
         return create(n, shape(&case)).await;
     }
-    at_most_five("own", 250);
-    at_most_five("one", 250);
+    let name = "an_action_over_received_coins_is_linear_in_them";
+    at_most_five(name, "own", 250);
+    at_most_five(name, "one", 250);
 }
 
 #[test]
@@ -125,7 +138,7 @@ fn a_prune_and_a_split_are_linear_in_the_proofs() {
         return function(&case, n);
     }
     for case in ["prune-own", "prune-one", "split-own", "split-one"] {
-        at_most_five(case, 500);
+        at_most_five("a_prune_and_a_split_are_linear_in_the_proofs", case, 500);
     }
 }
 
@@ -134,7 +147,35 @@ fn a_prune_of_a_thousand_proofs_of_one_block() {
     if let Some((case, n)) = asked() {
         return function(&case, n);
     }
-    let work = read("prune-one", 1_000);
+    let work = read(
+        "a_prune_of_a_thousand_proofs_of_one_block",
+        "prune-one",
+        1_000,
+    );
     println!("prune-one: {work} at 1000");
-    assert!(work <= 150_000_000, "{work} instructions");
+    // Unoptimized, the same work is some eighteen times the instructions.
+    let most = match (cfg!(target_os = "macos"), cfg!(debug_assertions)) {
+        (true, false) => 150_000_000,
+        (true, true) => 3_000_000_000,
+        (false, _) => 3_000,
+    };
+    assert!(work <= most, "{work}, at most {most}");
+}
+
+/// The count of paths tells the two ways apart: merged one at a time, four
+/// times the proofs look at sixteen times the paths.
+#[test]
+fn the_count_of_paths_sees_a_search_for_each_proof() {
+    let looked_at = |n: usize, merged: bool| {
+        let (paths, entries, subject) = fan_in(n, Shape::OwnHeights, vec![stray()]);
+        let mut beef = held(paths, entries);
+        one_at_a_time::ASKED.set(merged);
+        let from = one_at_a_time::LOOKED_AT.get();
+        prune_beef_to_roots(&mut beef, &[text(&subject)]).unwrap();
+        one_at_a_time::ASKED.set(false);
+        one_at_a_time::LOOKED_AT.get() - from
+    };
+    let times = |merged: bool| looked_at(200, merged) as f64 / looked_at(50, merged) as f64;
+    let (once, merged) = (times(false), times(true));
+    assert!(once <= 5.0 && merged > 12.0, "{once:.2}, {merged:.2}");
 }

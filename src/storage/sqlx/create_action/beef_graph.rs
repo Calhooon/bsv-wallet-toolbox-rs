@@ -1,5 +1,5 @@
 use super::beef_storage::parse_input_txids;
-use super::gathered::{carried_by, flag_leaves};
+use super::gathered::{carried_by, flag_leaves, look_at, Gathered};
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
@@ -121,6 +121,7 @@ pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
         .collect();
     // One look at each path, whatever the count of the entries: the last that
     // carries each of them.
+    look_at(beef.bumps().len());
     let mut last: HashMap<Txid, usize> = HashMap::new();
     for (i, bump) in beef.bumps().iter().enumerate() {
         last.extend(
@@ -272,9 +273,8 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
         return Ok(());
     }
 
-    // Rebuild: bumps first so each merged transaction rediscovers its index.
-    let mut pruned = Beef::with_version(beef.version);
-    pruned.atomic_txid = beef.atomic_txid;
+    // Rebuild: the paths first, so each entry finds its own among them.
+    let mut pruned = Gathered::new(beef.version, beef.atomic_txid);
 
     let mut kept: Vec<usize> = needed.into_iter().collect();
     kept.sort_unstable();
@@ -287,23 +287,13 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
     bump_indices.dedup();
     for bi in bump_indices {
         if let Some(bump) = beef.bumps().get(bi) {
-            pruned.merge_bump(bump.clone());
+            pruned.add_path(bump.clone())?;
         }
     }
-
     for i in kept {
-        let tx = &beef.txs()[i];
-        if tx.is_txid_only() {
-            pruned.merge_txid_only(tx.txid());
-        } else if let Some(raw) = tx.raw_tx() {
-            pruned.merge_raw_tx(raw.to_vec(), None)?;
-        } else if let Some(t) = tx.tx() {
-            // The entry alone: since bsv-rs 0.9.0-beta.7 (#764)
-            // `merge_transaction` walks the sources an in-memory transaction
-            // links, which would put back what the prune drops.
-            pruned.merge_raw_tx(t.to_binary(), None)?;
-        }
+        pruned.add_entry(&beef.txs()[i])?;
     }
+    let mut pruned = pruned.build()?;
     // The rebuild links strictly; keep every link the original carried.
     link_txids_carried_by_bumps(&mut pruned);
 

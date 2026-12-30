@@ -2,7 +2,7 @@ use super::beef_graph::{describe_invalid_beef, needed_by_roots, prune_beef_to_ro
 use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{one_coin_once, read_once, tracker_fault, CoinSpends, ReadOnce};
 use super::beef_walk::{walk_noting_unread, Unread};
-use super::gathered::Gathered;
+use super::gathered::{carried_by, Gathered};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
@@ -10,6 +10,7 @@ use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
+use bsv_rs::Txid;
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
 
@@ -71,31 +72,20 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
         .collect();
     let needed = needed_by_roots(user_beef, &txids, roots);
 
-    let mut kept = Beef::with_version(user_beef.version);
+    let mut kept = Gathered::new(user_beef.version, None);
     for bump in user_beef.bumps() {
-        kept.merge_bump(bump.clone());
+        kept.add_path(bump.clone())?;
     }
+    let proven: HashSet<Txid> = user_beef.bumps().iter().flat_map(carried_by).collect();
     let mut from_storage = Vec::new();
     for (i, tx) in user_beef.txs().iter().enumerate() {
-        if tx.is_txid_only() {
-            let txid = &txids[i];
-            if let Some(id) = crate::txid_text::txid_of(txid)
-                .filter(|id| user_beef.bumps().iter().any(|b| b.contains(*id)))
-            {
-                kept.merge_txid_only(id);
-            } else if needed.contains(&i) {
-                from_storage.push(txid.clone());
-            }
-        } else if let Some(raw) = tx.raw_tx() {
-            kept.merge_raw_tx(raw.to_vec(), None)?;
-        } else if let Some(t) = tx.tx() {
-            // The entry alone: since bsv-rs 0.9.0-beta.7 (#764)
-            // `merge_transaction` walks the sources an in-memory transaction
-            // links, which this split must not add.
-            kept.merge_raw_tx(t.to_binary(), None)?;
+        if !tx.is_txid_only() || proven.contains(&tx.txid()) {
+            kept.add_entry(tx)?;
+        } else if needed.contains(&i) {
+            from_storage.push(txids[i].clone());
         }
     }
-    Ok((kept, from_storage))
+    Ok((kept.build()?, from_storage))
 }
 
 /// Builds input BEEF containing all input transactions with their merkle proofs.
@@ -794,6 +784,6 @@ mod beef_read_once;
 #[cfg(test)]
 #[path = "tests/bundle_shapes.rs"]
 mod bundle_shapes;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "tests/bundle_work.rs"]
 mod bundle_work;

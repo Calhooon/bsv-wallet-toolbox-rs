@@ -36,9 +36,9 @@ use std::collections::{HashMap, HashSet};
 /// counted in where the CPU's own count is not to be had
 /// (`tests/bundle_work.rs`).
 #[cfg(not(test))]
-fn look_at(_paths: usize) {}
+pub(super) fn look_at(_paths: usize) {}
 #[cfg(test)]
-fn look_at(paths: usize) {
+pub(super) fn look_at(paths: usize) {
     one_at_a_time::LOOKED_AT.with(|sum| sum.set(sum.get() + paths as u64));
 }
 
