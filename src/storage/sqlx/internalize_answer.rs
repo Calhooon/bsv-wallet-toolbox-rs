@@ -95,31 +95,34 @@ impl ReceivedAnswer {
 /// double spend of the transactions whose checked proof has beaten the
 /// payment, by their names, and on a service fault where there is none.
 ///
+/// One the store withholds (`contested_change`) is not taken: it is held on
+/// the double spend of the transaction that is offered in its place, by its
+/// name. It is taken once that one ends or its own proof is checked.
+///
 /// A read that fails is no word of the store's, and only that word is a yes:
 /// the payment is held.
 pub(super) async fn as_the_store_holds(
     storage: &StorageSqlx,
-    transaction_id: i64,
+    (user_id, transaction_id): (i64, i64),
     txid: &str,
     heard: ReceivedAnswer,
 ) -> ReceivedAnswer {
     let said = async {
+        let withheld = storage.withheld_change_of(user_id).await?;
+        let withheld = withheld.makers.get(&transaction_id);
         let mut conn = storage.pool().acquire().await?;
-        if super::received_standing::is_taken_on(&mut conn, transaction_id).await? {
+        let taken = super::received_standing::is_taken_on(&mut conn, transaction_id).await?;
+        if taken && withheld.is_none() {
             return Ok(ReceivedAnswer::Taken);
         }
-        if heard != ReceivedAnswer::Taken {
+        if !taken && heard != ReceivedAnswer::Taken {
             return Ok(heard);
         }
-        let competitors = super::beaten::beaten_by_on(&mut conn, txid).await?;
-        Ok(if competitors.is_empty() {
-            ReceivedAnswer::no_answer()
-        } else {
-            ReceivedAnswer::Held {
-                status: ReviewActionResultStatus::DoubleSpend,
-                competitors,
-            }
-        })
+        let mut competitors = super::beaten::beaten_by_on(&mut conn, txid).await?;
+        if competitors.is_empty() {
+            competitors.extend(withheld.cloned().flatten());
+        }
+        Ok(held_for(competitors))
     };
     let said: Result<ReceivedAnswer> = said.await;
     said.unwrap_or_else(|e| {
@@ -131,6 +134,18 @@ pub(super) async fn as_the_store_holds(
         );
         ReceivedAnswer::no_answer()
     })
+}
+
+/// Held on the double spend of `competitors`, or where none is named on a
+/// service fault.
+fn held_for(competitors: Vec<String>) -> ReceivedAnswer {
+    if competitors.is_empty() {
+        return ReceivedAnswer::no_answer();
+    }
+    ReceivedAnswer::Held {
+        status: ReviewActionResultStatus::DoubleSpend,
+        competitors,
+    }
 }
 
 /// One instance's answer to the door's post.
