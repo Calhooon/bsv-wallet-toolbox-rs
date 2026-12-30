@@ -303,7 +303,9 @@ fn rivals<'a>(txid: &str, named: impl IntoIterator<Item = &'a String>) -> Vec<St
 /// takes where it is kept: a quote and a backslash are two there.
 fn cut(text: &str) -> String {
     let mut room = TEXT_MAX_BYTES;
-    let in_line = |c: char| if c.is_control() { ' ' } else { c };
+    // The separators of lines and of paragraphs are no control characters.
+    let ends_a_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let in_line = |c: char| if ends_a_line(c) { ' ' } else { c };
     text.chars()
         .map(in_line)
         .map_while(|c| {

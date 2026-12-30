@@ -548,6 +548,16 @@ async fn a_long_text_is_cut_on_a_character() {
     assert_eq!((word.kind, word.rivals), (DoubleSpend, vec![]));
 }
 
+/// A text is one line wherever it is shown: nothing in it ends a line.
+#[tokio::test]
+async fn a_text_of_several_lines_is_one() {
+    let written = "a\u{2028}b\u{2029}c\u{85}d\ne\rf\u{7f}g\u{1b}h";
+    for (name, http) in [("ArcadeV2", 400), ("ARC", 461)] {
+        let word = heard(name, http, &refusal(461, written)).await;
+        assert_eq!(word.text.as_deref(), Some("a b c d e f g h"), "{name}");
+    }
+}
+
 /// A service that lists the payment itself among the transactions that spend
 /// its coins names no rival by it, in either letter case, and one it names
 /// twice is one: neither takes a place of the four.
