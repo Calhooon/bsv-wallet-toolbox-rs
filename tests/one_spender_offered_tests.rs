@@ -11,355 +11,17 @@
 
 #[path = "common/received_spend.rs"]
 mod common;
+#[path = "common/spenders.rs"]
+mod spenders;
 #[path = "common/standing.rs"]
 mod standing;
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
-use bsv_rs::primitives::{to_base64, PrivateKey};
-use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput};
 use bsv_rs::wallet::*;
-use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
-use bsv_wallet_toolbox_rs::{
-    AuthId, Error, MonitorStorage, PostBeefResult, ReceivedWait, StorageSqlx, Wallet,
-    WalletStorageReader, WalletStorageWriter,
-};
-use common::{anyone_lock, anyone_unlock, derived_key, p2pkh_bytes, payment};
+use bsv_wallet_toolbox_rs::{MonitorStorage, ReceivedWait};
+use common::payment;
+use spenders::*;
 use standing::*;
-
-/// What a payment is worth to the wallet, its number added.
-const WORTH: u64 = 5_000;
-
-fn output(satoshis: u64, lock: bsv_rs::script::LockingScript) -> TransactionOutput {
-    TransactionOutput::new(satoshis, lock)
-}
-
-fn spending(txid: bsv_rs::Txid, vout: u32) -> TransactionInput {
-    let mut input = TransactionInput::new(txid, vout);
-    input.unlocking_script = Some(anyone_unlock());
-    input
-}
-
-/// A wallet, a stranger's proven transaction whose outputs are the coins, and
-/// the payments made of them, by their numbers.
-struct Scene {
-    root: PrivateKey,
-    store: StorageSqlx,
-    w: W,
-    maker: Transaction,
-    paid: Vec<Transaction>,
-    /// The payments each is built on.
-    on: Vec<Vec<usize>>,
-}
-
-/// Payments by their numbers.
-type Which = BTreeSet<usize>;
-
-fn which(of: &[usize]) -> Which {
-    of.iter().copied().collect()
-}
-
-/// What the wallet answers of the payments: those in its balance, those a
-/// listing shows, those an action takes that names no rule and that names it.
-#[derive(Debug, PartialEq)]
-struct Answers {
-    balance: Which,
-    listed: Which,
-    plain: Which,
-    named: Which,
-}
-
-impl Answers {
-    fn all(of: &[usize]) -> Self {
-        Self {
-            balance: which(of),
-            listed: which(of),
-            plain: which(of),
-            named: which(of),
-        }
-    }
-}
-
-impl Scene {
-    async fn new() -> Self {
-        let root = PrivateKey::random();
-        let store = StorageSqlx::in_memory().await.unwrap();
-        store.migrate("spenders", &"1".repeat(64)).await.unwrap();
-        store.make_available().await.unwrap();
-        // No broadcaster answers and no status source knows of anything: a
-        // payment has a node's word from its status frame alone.
-        let silent = PostBeefResult {
-            status: "error".into(),
-            txid_results: Vec::new(),
-            error: Some("no answer".into()),
-            ..common::base::accepted("")
-        };
-        let services = MockWalletServices::builder()
-            .post_beef_response(MockResponse::Success(vec![silent]))
-            .is_utxo_response(MockResponse::Success(true))
-            .build();
-        let w = Wallet::new(Some(root.clone()), store.clone(), services);
-        let w: W = w.await.unwrap();
-        store.set_chain_tracker(Arc::new(Headers)).await;
-        MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
-            .await
-            .unwrap();
-        let coins = (0..20).map(|_| output(100_000, anyone_lock())).collect();
-        let first = bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap();
-        let maker = Transaction::with_params(1, vec![spending(first, 0)], coins, 0);
-        Self {
-            root,
-            store,
-            w,
-            maker,
-            paid: Vec::new(),
-            on: Vec::new(),
-        }
-    }
-
-    fn txid(&self, at: usize) -> String {
-        self.paid[at].id()
-    }
-
-    /// The payment `at` and what it is built on, in a bundle.
-    fn bundle(&self, at: usize) -> Beef {
-        fn put(scene: &Scene, at: usize, into: &mut Beef) {
-            for on in &scene.on[at] {
-                put(scene, *on, into);
-            }
-            into.merge_raw_tx(scene.paid[at].to_binary(), None).unwrap();
-        }
-        let mut beef = Beef::new();
-        let bump = MerklePath::from_coinbase_txid(self.maker.txid(), HEIGHT + 60);
-        let bump = beef.merge_bump(bump);
-        beef.merge_raw_tx(self.maker.to_binary(), Some(bump))
-            .unwrap();
-        put(self, at, &mut beef);
-        beef
-    }
-
-    /// A payment to the wallet that spends `coins` and an output of each of
-    /// `on`, made and not received; its number.
-    fn made(&mut self, coins: &[u32], on: &[usize]) -> usize {
-        let at = self.paid.len();
-        let maker = self.maker.txid();
-        let below = on.iter().map(|on| {
-            let beside = self.paid.iter().zip(&self.on);
-            let taken = beside.filter(|(tx, _)| {
-                let from = self.paid[*on].id();
-                tx.inputs()
-                    .iter()
-                    .any(|i| i.get_source_txid().unwrap() == from)
-            });
-            let vout = 1 + u32::try_from(taken.count()).unwrap();
-            spending(self.paid[*on].txid(), vout)
-        });
-        let coins = coins.iter().map(|coin| spending(maker, *coin));
-        let inputs = coins.chain(below).collect();
-        let sender = self.root.public_key();
-        let key = derived_key(&self.root, &sender, PREFIX, &suffix(at));
-        let lock = bsv_rs::script::LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap();
-        let ours = output(WORTH + at as u64, lock);
-        // Outputs a later payment can be built on.
-        let more = (0..3).map(|_| output(9_000, anyone_lock()));
-        let outputs = std::iter::once(ours).chain(more);
-        let outputs = outputs.take(if on.is_empty() { 4 } else { 1 }).collect();
-        let tx = Transaction::with_params(1, inputs, outputs, 0);
-        self.paid.push(tx);
-        self.on.push(on.to_vec());
-        at
-    }
-
-    /// The payment `at` comes in by the receive door.
-    async fn arrives(&self, at: usize) {
-        self.arrives_as(at, None).await;
-    }
-
-    async fn arrives_as(&self, at: usize, basket: Option<&str>) {
-        let sender = self.root.public_key().to_hex();
-        let output = match basket {
-            None => payment(0, PREFIX, &suffix(at), &sender),
-            Some(basket) => InternalizeOutput {
-                output_index: 0,
-                protocol: "basket insertion".into(),
-                payment_remittance: None,
-                insertion_remittance: Some(BasketInsertion {
-                    basket: basket.into(),
-                    custom_instructions: None,
-                    tags: None,
-                }),
-            },
-        };
-        let args = InternalizeActionArgs {
-            tx: self
-                .bundle(at)
-                .to_binary_atomic(self.paid[at].txid())
-                .unwrap(),
-            outputs: vec![output],
-            description: "a payment in".into(),
-            labels: None,
-            seek_permission: None,
-        };
-        // Held or taken: the word is the status frame's.
-        let answer = self.w.internalize_action(args, APP).await;
-        assert!(self.holds(at).await, "{answer:?}");
-    }
-
-    async fn holds(&self, at: usize) -> bool {
-        let sql = "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ?)";
-        let held = sqlx::query_scalar(sql).bind(self.txid(at));
-        held.fetch_one(self.store.pool()).await.unwrap()
-    }
-
-    /// A payment received, by the coins it spends and what it is built on.
-    async fn received(&mut self, coins: &[u32], on: &[usize]) -> usize {
-        let at = self.made(coins, on);
-        self.arrives(at).await;
-        at
-    }
-
-    /// A node's word of the payment `at`, heard in the minute `minute`.
-    async fn node_word(&self, at: usize, minute: usize) {
-        self.word_by(at, "a node", minute).await;
-    }
-
-    async fn word_by(&self, at: usize, node: &str, minute: usize) {
-        let frame = MonitorFrame(&self.store);
-        frame.seen(&self.txid(at), node).await;
-        let sql = "UPDATE broadcast_seen SET seen_at = ? WHERE txid = ? AND provider = ?";
-        sqlx::query(sql)
-            .bind(format!("2026-01-01 00:{minute:02}:00"))
-            .bind(self.txid(at))
-            .bind(node)
-            .execute(self.store.writer())
-            .await
-            .unwrap();
-    }
-
-    async fn auth(&self) -> AuthId {
-        let identity = self.root.public_key().to_hex();
-        let (user, _) = self.store.find_or_insert_user(&identity).await.unwrap();
-        AuthId::with_user_id(&identity, user.user_id)
-    }
-
-    fn numbers<'a>(&self, txids: impl Iterator<Item = &'a String>) -> Which {
-        let at = |txid: &String| self.paid.iter().position(|tx| tx.id() == *txid);
-        txids.filter_map(at).collect()
-    }
-
-    /// What an action takes that asks for all there is.
-    async fn taken(&self, named: bool) -> Which {
-        let auth = self.auth().await;
-        let asked = |satoshis| {
-            let mut args = payment_of(satoshis, false, false);
-            args.labels = named.then(|| vec!["underReceivedRule".into()]);
-            args
-        };
-        let most = self.store.create_action(&auth, asked(90_000_000)).await;
-        let Err(Error::InsufficientFunds { available, .. }) = most else {
-            panic!("{most:?}");
-        };
-        if available == 0 {
-            return Which::new();
-        }
-        let action = self.store.create_action(&auth, asked(available - 1_500));
-        let action = action.await.unwrap();
-        let over: Vec<String> = action
-            .inputs
-            .iter()
-            .map(|i| i.source_txid.clone())
-            .collect();
-        abort(&self.w, &action.reference).await;
-        self.numbers(over.iter())
-    }
-
-    /// An action that pays `satoshis` and names the coin of each of `named`,
-    /// under the rule: the payments it is built over.
-    async fn naming(&self, named: &[usize], satoshis: u64) -> Result<Which, String> {
-        let mut args = payment_of(satoshis, false, false);
-        args.labels = Some(vec!["underReceivedRule".into()]);
-        let input = |at: &usize| CreateActionInput {
-            outpoint: Outpoint::new(self.paid[*at].txid(), 0),
-            input_description: "a coin named".into(),
-            unlocking_script: None,
-            unlocking_script_length: Some(108),
-            sequence_number: None,
-        };
-        args.inputs = Some(named.iter().map(input).collect());
-        let action = self.store.create_action(&self.auth().await, args).await;
-        let action = action.map_err(|e| e.to_string())?;
-        let over = action.inputs.iter().map(|i| &i.source_txid);
-        let over = self.numbers(over);
-        abort(&self.w, &action.reference).await;
-        Ok(over)
-    }
-
-    async fn answers(&self) -> Answers {
-        let balance = self.w.balance_and_utxos().await.unwrap();
-        let mut total = 0;
-        let in_balance: Vec<String> = (balance.utxos.iter())
-            .map(|coin| {
-                total += coin.satoshis;
-                coin.outpoint.split('.').next().unwrap().to_string()
-            })
-            .collect();
-        assert_eq!(total, balance.total);
-        Answers {
-            balance: self.numbers(in_balance.iter()),
-            listed: self.numbers(listed(&self.w).await.iter()),
-            plain: self.taken(false).await,
-            named: self.taken(true).await,
-        }
-    }
-
-    /// Why the coin of the payment `at` waits, for an action that names no
-    /// rule and for one that names it.
-    async fn waits(&self, at: usize) -> (Option<ReceivedWait>, Option<ReceivedWait>) {
-        let auth = self.auth().await;
-        let read = self.store.received_standing(&auth, &self.txid(at)).await;
-        let read = read.unwrap().expect("a received payment");
-        let payments = self.store.received_payments(&auth).await.unwrap();
-        if let Some(listed) = payments.iter().find(|p| p.txid == self.txid(at)) {
-            assert_eq!(listed.standing, read);
-            let lost = [Some(ReceivedWait::Withheld), Some(ReceivedWait::Beaten)];
-            let held_back = lost.contains(&read.plain.waits);
-            assert_eq!(held_back, listed.satoshis == 0, "{listed:?}");
-        }
-        assert_eq!(read.pick_waits(true), read.named.waits);
-        (read.plain.waits, read.named.waits)
-    }
-
-    /// Exactly `offered` of the payments are counted and offered, and each of
-    /// the others that stands says that it is withheld.
-    async fn offers(&self, offered: &[usize], scene: &str) {
-        let answers = self.answers().await;
-        println!("{scene}: {answers:?}");
-        assert_eq!(answers, Answers::all(offered), "{scene}");
-        for at in 0..self.paid.len() {
-            let withheld = Some(ReceivedWait::Withheld);
-            let waits = match offered.contains(&at) {
-                true => (None, None),
-                false => (withheld, withheld),
-            };
-            assert_eq!(self.waits(at).await, waits, "{scene}: the payment {at}");
-        }
-    }
-}
-
-/// The status frame of a node.
-struct MonitorFrame<'a>(&'a StorageSqlx);
-
-impl MonitorFrame<'_> {
-    async fn seen(&self, txid: &str, node: &str) {
-        let frame = MonitorStorage::mark_transaction_seen_on_network_by(self.0, txid, node);
-        frame.await.unwrap();
-    }
-}
-
-fn suffix(at: usize) -> String {
-    to_base64(format!("payment {at}").as_bytes())
-}
 
 /// Every order of `n`.
 fn orders(n: usize) -> Vec<Vec<usize>> {
@@ -517,35 +179,8 @@ async fn the_wallets_own_action_is_offered_ahead_of_a_received_payment() {
             scene.arrives(paid).await;
             scene.node_word(paid, 1).await;
         }
-        let mut args = payment_of(9_000, false, true);
-        let bundle = {
-            let mut beef = Beef::new();
-            let bump = MerklePath::from_coinbase_txid(scene.maker.txid(), HEIGHT + 60);
-            let bump = beef.merge_bump(bump);
-            beef.merge_raw_tx(scene.maker.to_binary(), Some(bump))
-                .unwrap();
-            beef.to_binary().unwrap()
-        };
-        args.input_beef = Some(bundle);
-        args.inputs = Some(vec![CreateActionInput {
-            outpoint: Outpoint::new(scene.maker.txid(), 1),
-            input_description: "a stranger's coin".into(),
-            unlocking_script: None,
-            unlocking_script_length: Some(1),
-            sequence_number: None,
-        }]);
-        let made = scene.w.create_action(args, APP).await.unwrap();
-        let spend = SignActionSpend {
-            unlocking_script: anyone_unlock().to_binary(),
-            sequence_number: None,
-        };
-        let args = SignActionArgs {
-            spends: [(0, spend)].into(),
-            reference: to_base64(&made.signable_transaction.unwrap().reference),
-            options: None,
-        };
-        let made = scene.w.sign_action(args, APP).await.unwrap();
-        let own = made.txid.unwrap().to_string();
+        let own = scene.starts_own(1, 9_000).await.unwrap();
+        let own = scene.signs_own(&own, false).await;
         seen(&scene.store, &own).await;
         if own_first {
             scene.arrives(paid).await;
@@ -597,10 +232,10 @@ async fn a_word_heard_again_changes_nothing() {
     scene.offers(&[0], "heard again, hours later").await;
 }
 
-/// A payment kept in a basket of its own is held as one in the balance is,
-/// and an action that names its coin is refused by name.
+/// A payment kept in a basket of its own is held as one in the balance is. An
+/// action that names its coin is answered as on any other coin: it is built.
 #[tokio::test]
-async fn a_withheld_payment_in_a_basket_is_not_listed_and_not_spent_by_name() {
+async fn a_withheld_payment_in_a_basket_is_not_listed_and_is_spent_by_name() {
     let mut scene = Scene::new().await;
     for minute in 0..2 {
         let at = scene.made(&[1], &[]);
@@ -613,10 +248,8 @@ async fn a_withheld_payment_in_a_basket_is_not_listed_and_not_spent_by_name() {
         .map(|o| o.outpoint.txid.to_string())
         .collect();
     assert_eq!(kept, [scene.txid(0)]);
-    for (at, taken) in [(1, false), (0, true)] {
-        let answer = scene.naming(&[at], 1_000).await;
-        println!("named {at}: {answer:?}");
-        assert_eq!(answer.is_ok(), taken, "{answer:?}");
+    for at in [1, 0] {
+        assert_eq!(scene.naming(&[at], 1_000).await, Ok(which(&[at])));
     }
 }
 
@@ -696,11 +329,11 @@ async fn beside_a_named_coin_its_rival_is_never_added() {
 }
 
 /// `inputs` that name the coins of two payments, each built on one of two
-/// unproven payments of one coin: what is built on the later one is held back,
-/// and the call is refused by that coin's name, in either order. The coin of
-/// the other is spent by a call that names it alone.
+/// unproven payments of one coin, all of them in the store: THE CALL IS
+/// ANSWERED, over both, in either order. What a call names is not asked of
+/// here (#1128): only what the wallet picks is.
 #[tokio::test]
-async fn of_two_named_children_of_two_spenders_the_later_ones_is_refused_by_name() {
+async fn a_call_that_names_a_child_of_each_of_two_spenders_is_built_over_both() {
     let mut scene = Scene::new().await;
     for minute in 0..2 {
         let parent = scene.received(&[1], &[]).await;
@@ -711,14 +344,11 @@ async fn of_two_named_children_of_two_spenders_the_later_ones_is_refused_by_name
         scene.arrives_as(child as usize, Some("kept")).await;
         scene.node_word(child as usize, 5).await;
     }
-    let why = "is not spendable: its transaction, or one it is built on, spends an input";
-    for named in [[2, 3], [3, 2]] {
-        let said = scene.naming(&named, 1_000).await.unwrap_err();
-        println!("{named:?}: {said}");
-        let coin = format!("output {}.0 {why}", scene.txid(3));
-        assert!(said.contains(&coin), "{said}");
+    for named in [&[2, 3][..], &[3, 2], &[3], &[2]] {
+        let answered = scene.naming(named, 1_000).await;
+        println!("{named:?}: {answered:?}");
+        assert_eq!(answered, Ok(which(named)));
     }
-    assert_eq!(scene.naming(&[2], 1_000).await, Ok(which(&[2])));
 }
 
 /// A call that names one coin while two others the wallet holds spend one: it

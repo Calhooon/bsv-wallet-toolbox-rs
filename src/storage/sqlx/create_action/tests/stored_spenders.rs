@@ -733,13 +733,14 @@ fn mined(group: &[Paid]) -> BTreeSet<usize> {
 
 /// Of any linked payments, whatever is proven, whichever the store has no row
 /// of and whenever a node's word of each was heard: no two that are offered
-/// spend one coin, and one is held back only where a mined one, or one that
-/// stood earlier, spends a coin it spends, or where a payment it is built on is
-/// held back.
+/// spend one coin, and one is held back only where one THAT IS OFFERED spends a
+/// coin it spends, a mined one or, of payments built on none, one that stood
+/// earlier; or where a payment it is built on is held back.
 #[tokio::test]
 async fn no_two_payments_that_are_offered_spend_one_coin() {
     let mut rng = StdRng::seed_from_u64(1_090);
     let (mut withheld_in, mut pairs, mut payments) = (0, 0, 0);
+    let mut unfounded = 0;
     let mut draw = 0;
     while draw < DRAWN {
         let (storage, user_id) = store().await;
@@ -788,7 +789,7 @@ async fn no_two_payments_that_are_offered_spend_one_coin() {
         for (group, words, made) in &groups {
             let held = arrivals(group);
             let mined = mined(group);
-            let is_withheld = |at: usize| withheld.contains(&rows[&made.txs[at].id()]);
+            let is_withheld = |at: usize| withheld.contains_key(&rows[&made.txs[at].id()]);
             let place = |at: usize| {
                 let row = rows[&made.txs[at].id()];
                 (!mined.contains(&at), words[at].is_none(), words[at], row)
@@ -803,12 +804,19 @@ async fn no_two_payments_that_are_offered_spend_one_coin() {
                 pairs += rivals().count();
                 if is_withheld(at) {
                     withheld_in += 1;
-                    let earlier = rivals().any(|other| place(other) < place(at));
+                    let ahead = |other: &usize| {
+                        let apart = group.iter().all(|one| one.on.is_empty());
+                        !is_withheld(*other) && (!apart || place(*other) < place(at))
+                    };
                     let below = group[at].on.iter().map(|(on, _)| *on);
                     let below = below.filter(|on| group[*on].stood.is_some());
                     let below = below.into_iter().any(is_withheld);
                     assert!(!mined.contains(&at), "{at} of {group:?}");
-                    assert!(earlier || below, "{at} of {group:?}, words {words:?}");
+                    let why = rivals().any(|other| ahead(&other)) || below;
+                    unfounded += usize::from(!why);
+                    if !why && unfounded == 1 {
+                        println!("held back for none: {at} of {group:?}, words {words:?}");
+                    }
                 } else {
                     let both = rivals().find(|other| !is_withheld(*other));
                     assert_eq!(both, None, "{at} of {group:?}, words {words:?}");
@@ -817,7 +825,9 @@ async fn no_two_payments_that_are_offered_spend_one_coin() {
         }
     }
     println!(
-        "{draw} groups, {payments} payments, {} pairs, {withheld_in} held back",
+        "{draw} groups, {payments} payments, {} pairs, {withheld_in} held back, \
+         {unfounded} of them for none that is offered",
         pairs / 2
     );
+    assert_eq!(unfounded, 0);
 }

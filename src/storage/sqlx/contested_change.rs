@@ -4,19 +4,18 @@
 //! Two transactions of the wallet that both stand and spend one coin cannot
 //! both be mined, whether or not the wallet holds a row of the coin. Offering
 //! the change of both would count one coin twice, and a payment funded by the
-//! loser's change is lost with it. So they are walked in the one order of
-//! [`withheld_of_line`], and one is offered where it shares no coin with one
-//! offered before it: the mined ones first, then the wallet's own actions
-//! (the one the coin's row names, else the oldest), then the received
-//! payments by the node's word that stood first
-//! (`held_receipts::first_node_word`), those with none last, the lower row
-//! ahead between equals. In the same way what is built on a transaction that
-//! is ended is not offered while that one is, whatever a mined sibling shows
-//! of it: a mined child says nothing of the others. What is built on a
-//! withheld change is withheld with it. Both stop at a transaction that is
-//! `completed`. Of a received payment every output is withheld, one kept in a
-//! basket too; of an action of the wallet's its change, and an action that
-//! names another output of it is refused ([`withheld_by_maker_on`]).
+//! loser's change is lost with it. So of those that share a coin one is
+//! offered, by the one order of [`withheld_of_line`]: the mined one, then one
+//! a standing action of the wallet is built on already, then the wallet's own
+//! actions, then the received payments by the node's word that stood first
+//! (`held_receipts::first_node_word`). NO ACTION IS SO EVER BUILT OVER TWO
+//! SPENDERS OF ONE COIN, AND ONE WAITS ONLY WHERE AN OFFERED OR MINED ONE
+//! HOLDS A COIN IT SPENDS, OR WHAT IT IS BUILT ON WAITS. In the same way what
+//! is built on a transaction that is ended is not offered while that one is,
+//! whatever a mined sibling shows of it: a mined child says nothing of the
+//! others. What is built on a withheld one is withheld with it. Both stop at
+//! a transaction that is `completed`. Every output of a withheld one is held
+//! back from the picks, the counts and the lists, one kept in a basket too.
 //!
 //! A CHILD THAT IS MINED SHOWS ITS PARENTS. A transaction with a descendant
 //! `completed` on a proof this store checked is in the chain ahead of it,
@@ -30,9 +29,10 @@
 //! transaction COMES TO STAND calls [`record_standing_on`] and each in which
 //! one ENDS goes through
 //! `ended_line`, which calls [`record_ended_with`]; between them they keep one
-//! `monitor_events` row for each transaction and coin that may be withheld.
+//! `monitor_events` row for each transaction and coin that may be withheld,
+//! and take it away once no other wants the coin ([`drop_settled_on`]).
 //! Everything else is read when a coin is looked for
-//! ([`withheld_change_on`]), so nothing has to be opened again and no
+//! ([`WithheldOnce`]), so nothing has to be opened again and no
 //! provider is asked. A store with no such row pays one seek of an index.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -48,7 +48,8 @@ use crate::storage::sqlx::stored_rows::{fits, flag, get, whole};
 /// `{"transactionId":<a transaction that stands>,"outputId":<a coin it
 /// spends, which another holds or whose maker is ended>}`; for a coin the
 /// store holds no row of `"coin":[<its txid>,<its number>]` in the place of
-/// `outputId`. Neither purge deletes it; the end of the transaction does.
+/// `outputId`. Neither purge deletes it: the end of the transaction does, or
+/// of the last other that spends the coin.
 pub(crate) const CONTESTED_INPUT_EVENT: &str = "inputHeldByAnother";
 
 /// Why a coin withheld is refused to an action that names it.
@@ -74,60 +75,79 @@ const RECORDED_SQL: &str = "\
     FROM pair CROSS JOIN transactions t ON t.transaction_id = pair.tx \
     WHERE t.user_id = ?1 AND pair.source IS NOT NULL";
 
-/// The free change of the user `?1` that the transactions `?2` made, and
-/// every free output of those of them that are received payments.
-const FREE_CHANGE_SQL: &str = "\
+/// The free outputs of the user `?1` that the transactions `?2` made.
+const FREE_SQL: &str = "\
     SELECT o.output_id FROM json_each(?2) made \
-      CROSS JOIN transactions t ON t.transaction_id = made.value \
       CROSS JOIN outputs o ON o.transaction_id = made.value \
-    WHERE o.user_id = ?1 AND (o.change = 1 OR t.is_outgoing = 0) AND +o.spendable = 1 \
+    WHERE o.user_id = ?1 AND +o.spendable = 1 \
     ORDER BY o.output_id";
 
 /// A coin a record names.
 struct Coin {
     /// `None` where its row holds no index: the bytes of no transaction name it.
     outpoint: Option<Outpoint>,
+    /// `None` where the store holds none.
+    row: Option<i64>,
     /// Whom its row names; `None` too where there is no row.
     named: Option<i64>,
     /// Who spends it, as the records and the bytes say.
     by: BTreeSet<i64>,
 }
 
-/// The coins the records name, each by its row, else by its place.
-type Coins = BTreeMap<(Option<i64>, Option<Outpoint>), Coin>;
+/// The coins the records name, each by its place, else by its row: a coin
+/// recorded by its place before the store held its row is one with it.
+type Coins = BTreeMap<(Option<Outpoint>, Option<i64>), Coin>;
+
+/// The withheld transactions, by row, each with the txid of the one that holds
+/// the coin it, or what it is built on, lost: `None` where that one is not
+/// signed, and under one that ended.
+pub(crate) type Makers = BTreeMap<i64, Option<String>>;
 
 /// Whether the store holds any record: one seek of the event's index.
 pub(crate) const ANY_RECORD: &str =
     "EXISTS (SELECT 1 FROM monitor_events WHERE event = 'inputHeldByAnother')";
 
-/// The free change of `user_id` that no pick takes and no listing shows, by
-/// `output_id`, read ahead of a pick, a count or a listing on its own
-/// connection; nothing is written. Its cost grows with the records and with
-/// what is built on the transactions they name, never with the coins.
-pub(crate) async fn withheld_change_on(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-) -> Result<Vec<i64>> {
-    Ok(withheld_from_on(conn, user_id).await?.0)
-}
-
-/// [`withheld_change_on`] for one pass over the coins of an action, read once,
-/// the first time a pick or a named coin asks: the coins the pass itself takes
-/// change nothing of it.
+/// The free outputs of the user that no pick takes, by `output_id`, for one
+/// pass over the coins of an action, the pre-check's or that of the write:
+/// read once, the first time its count, a pick or a named coin asks, since the
+/// coins the pass itself takes change nothing of it. Its cost grows with the
+/// records and with what is built on the transactions they name, never with the
+/// coins.
 #[derive(Default)]
-pub(crate) struct WithheldOnce(Option<Vec<i64>>);
+pub(crate) struct WithheldOnce {
+    coins: Option<Vec<i64>>,
+    judged: Option<Judged>,
+}
 
 impl WithheldOnce {
     /// What was read, `None` where nothing asked yet.
     pub fn known(&self) -> Option<&[i64]> {
-        self.0.as_deref()
+        self.coins.as_deref()
     }
 
     pub async fn read(&mut self, conn: &mut SqliteConnection, user_id: i64) -> Result<&[i64]> {
-        if self.0.is_none() {
-            self.0 = Some(withheld_change_on(conn, user_id).await?);
+        if self.coins.is_none() {
+            self.judged = judged_on(conn, user_id, AsThey::Stand).await?;
+            let made_by = self.judged.iter().flat_map(|judged| judged.withheld.keys());
+            self.coins = Some(free_of(conn, user_id, made_by).await?);
         }
-        Ok(self.0.as_deref().unwrap_or_default())
+        Ok(self.coins.as_deref().unwrap_or_default())
+    }
+
+    /// The action `id` was made over coins this pass offered, and is not
+    /// signed or not yet stored: each transaction it is built on that shares a
+    /// coin with another keeps its place from this write on
+    /// ([`Judged::keep_places_on`]).
+    pub async fn built_on(&self, conn: &mut SqliteConnection, id: i64) -> Result<()> {
+        let Some(judged) = &self.judged else {
+            return Ok(());
+        };
+        let makers = "SELECT DISTINCT transaction_id FROM outputs WHERE spent_by = ?";
+        let makers: Vec<i64> = sqlx::query_scalar(makers)
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+        judged.keep_places_on(conn, &makers).await
     }
 }
 
@@ -275,7 +295,7 @@ impl ReadFrom {
             txids: line.members.keys().filter_map(txid).collect(),
             open_txids: open.iter().filter_map(txid).collect(),
             open,
-            coins: coins.keys().filter_map(|(row, _)| *row).collect(),
+            coins: coins.values().filter_map(|coin| coin.row).collect(),
             outpoints: coins
                 .values()
                 .filter_map(|coin| coin.outpoint.clone())
@@ -307,39 +327,102 @@ impl ReadFrom {
     }
 }
 
-/// [`withheld_change_on`], and what it was read from: `None` where the store
-/// holds no record.
+/// What is held back from a user.
+pub(crate) struct HeldBack {
+    /// The free outputs, by `output_id`, in order.
+    pub coins: Vec<i64>,
+    pub makers: Makers,
+    pub from: ReadFrom,
+}
+
+/// All of it, and what it was read from: `None` where the store holds no
+/// record.
 pub(crate) async fn withheld_from_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-) -> Result<(Vec<i64>, Option<ReadFrom>)> {
-    let Some((made_by, read_from)) = withheld_makers_on(conn, user_id).await? else {
-        return Ok((Vec::new(), None));
+) -> Result<Option<HeldBack>> {
+    let Some((makers, from)) = withheld_makers_on(conn, user_id).await? else {
+        return Ok(None);
     };
-    let withheld = sqlx::query_scalar(FREE_CHANGE_SQL)
+    let coins = free_of(conn, user_id, makers.keys()).await?;
+    Ok(Some(HeldBack {
+        coins,
+        makers,
+        from,
+    }))
+}
+
+/// The free outputs of `user_id` that `made_by` made.
+async fn free_of(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    made_by: impl Iterator<Item = &i64>,
+) -> Result<Vec<i64>> {
+    let made_by: Vec<&i64> = made_by.collect();
+    if made_by.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(FREE_SQL)
         .bind(user_id)
         .bind(serde_json::to_string(&made_by)?)
         .fetch_all(&mut *conn)
-        .await?;
-    Ok((withheld, Some(read_from)))
+        .await?)
 }
 
-/// The transactions whose outputs are withheld: asked of the outputs an
-/// action names.
-pub(crate) async fn withheld_by_maker_on(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-) -> Result<BTreeSet<i64>> {
-    let withheld = withheld_makers_on(conn, user_id).await?;
-    Ok(withheld.map(|(made_by, _)| made_by).unwrap_or_default())
-}
-
-/// The transactions of `user_id` whose change is withheld, and what that was
-/// read from: `None` where the store holds no record.
+/// The transactions of `user_id` that are withheld, and what that was read
+/// from: `None` where the store holds no record.
 pub(crate) async fn withheld_makers_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-) -> Result<Option<(BTreeSet<i64>, ReadFrom)>> {
+) -> Result<Option<(Makers, ReadFrom)>> {
+    let judged = judged_on(conn, user_id, AsThey::Stand).await?;
+    Ok(judged.map(|judged| {
+        let txid = |id: &i64| judged.line.members.get(id).and_then(|m| m.txid.clone());
+        let withheld = judged.withheld.iter();
+        let withheld = withheld.map(|(id, holder)| (*id, holder.as_ref().and_then(txid)));
+        (
+            withheld.collect(),
+            ReadFrom::of(&judged.line, &judged.coins),
+        )
+    }))
+}
+
+/// How many coins the records of `user_id` name.
+#[cfg(test)]
+pub(crate) async fn coins_recorded(conn: &mut SqliteConnection, user_id: i64) -> usize {
+    let judged = judged_on(conn, user_id, AsThey::Stand).await.unwrap();
+    judged.map_or(0, |judged| judged.coins.len())
+}
+
+/// Whose places are asked for.
+#[derive(Clone, Copy)]
+enum AsThey<'a> {
+    /// As the store holds them.
+    Stand,
+    /// In the write in which these came to stand, before any place is kept
+    /// beside them: one that stood before them and that an action is built on
+    /// is ahead of them.
+    CameToStand(&'a [i64]),
+    /// The same of what no write of this version told of, a store an earlier
+    /// version wrote or a sync's rows: of these too, one that is built on is
+    /// ahead of one that is not.
+    WereBrought(&'a [i64]),
+}
+
+/// The transactions that share coins, and which of them are withheld, each
+/// with the row of the one that holds the coin lost.
+struct Judged {
+    line: Line,
+    coins: Coins,
+    stood: HashMap<i64, Stood>,
+    withheld: BTreeMap<i64, Option<i64>>,
+}
+
+async fn judged_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    as_they: AsThey<'_>,
+) -> Result<Option<Judged>> {
     let any: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {ANY_RECORD}")))
         .fetch_one(&mut *conn)
         .await?;
@@ -358,12 +441,16 @@ pub(crate) async fn withheld_makers_on(
         let outpoint = vout.map(|vout| (source.unwrap_or_default(), vout));
         let named: Option<i64> = get(row, "spent_by")?;
         let held: Option<i64> = get(row, "output_id")?;
-        let key = (held, outpoint.clone().filter(|_| held.is_none()));
+        let key = (outpoint.clone(), held.filter(|_| outpoint.is_none()));
         let coin = coins.entry(key).or_insert_with(|| Coin {
             outpoint,
-            named,
-            by: named.into_iter().collect(),
+            row: None,
+            named: None,
+            by: BTreeSet::new(),
         });
+        coin.row = coin.row.or(held);
+        coin.named = coin.named.or(named);
+        coin.by.extend(named);
         coin.by.insert(get(row, "tx")?);
         line_of.extend(get::<Option<i64>>(row, "maker")?);
     }
@@ -379,8 +466,76 @@ pub(crate) async fn withheld_makers_on(
     let members: BTreeSet<i64> = line.members.keys().copied().collect();
     let stood = stood_on(conn, &members).await?;
     let coins_of: Vec<&Coin> = coins.values().collect();
-    let withheld = withheld_of_line(&line, &coins_of, &stood);
-    Ok(Some((withheld, ReadFrom::of(&line, &coins))))
+    let withheld = withheld_of_line(&line, &coins_of, &stood, as_they);
+    Ok(Some(Judged {
+        line,
+        coins,
+        stood,
+        withheld,
+    }))
+}
+
+impl Judged {
+    /// A coin `id` spends that a mined one spends, and the txid of that one.
+    fn spent_by_a_mined(&self, id: i64) -> Option<(&Outpoint, &str)> {
+        // Of a `completed` one the change is offered, its proof checked or not.
+        let mined = self.line.on_a_checked_proof(&self.stood).into_iter();
+        let mined = self
+            .line
+            .with_what_it_is_built_on(mined.chain(self.line.mined()));
+        let ours = self.coins.values().filter(|coin| coin.by.contains(&id));
+        ours.into_iter().find_map(|coin| {
+            let by = coin.by.iter().find(|by| **by != id && mined.contains(by))?;
+            let txid = self.line.members.get(by)?.txid.as_deref()?;
+            Some((coin.outpoint.as_ref()?, txid))
+        })
+    }
+
+    /// THE PLACE KEPT: of `over` and what they are built on, and of the mined
+    /// ones, whose proof may be taken back and what is built on which is not
+    /// read here, each that is offered and shares a coin with another that
+    /// stands. An action of the wallet is built on it, so it keeps its place from here on
+    /// (`held_receipts`: beside the time of the first word, and gone when that
+    /// goes, but not by a proof, which may be taken back). Nothing is written of
+    /// one whose place is kept ahead of its rivals' already.
+    async fn keep_places_on(&self, conn: &mut SqliteConnection, over: &[i64]) -> Result<()> {
+        let mut mined = self.line.on_a_checked_proof(&self.stood);
+        mined.extend(self.line.mined());
+        let kept = |id: &i64| self.stood.get(id).and_then(|stood| stood.kept);
+        let below = self.line.with_what_it_is_built_on(over.iter().copied());
+        let mut keep: BTreeSet<i64> = BTreeSet::new();
+        for coin in self.coins.values() {
+            let by = coin.by.iter().filter(|by| self.line.stands(**by, &mined));
+            let by: Vec<&i64> = by.collect();
+            for id in by
+                .iter()
+                .filter(|id| below.contains(id) || mined.contains(id))
+            {
+                let first = by.iter().all(|by| by == id || kept(by) < kept(id));
+                let offered = !self.withheld.contains_key(id);
+                if by.len() > 1 && offered && !(first && kept(id).is_some()) {
+                    keep.insert(**id);
+                }
+            }
+        }
+        super::held_receipts::keep_places_on(conn, &keep).await
+    }
+}
+
+/// THE PLACES KEPT after a write in which `new` came to stand
+/// ([`Judged::keep_places_on`]): each that is offered and that an action of the
+/// wallet is built on, one of `new` or one that stood before.
+async fn settle_places_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    as_they: AsThey<'_>,
+) -> Result<Option<Judged>> {
+    let Some(judged) = judged_on(conn, user_id, as_they).await? else {
+        return Ok(None);
+    };
+    let over = judged.line.own_makers(&judged.stood);
+    judged.keep_places_on(conn, &over).await?;
+    Ok(Some(judged))
 }
 
 /// How a transaction stands beside the others that spend a coin it spends.
@@ -392,97 +547,222 @@ struct Stood {
     /// Its proof was checked, one the store keeps for later included, which
     /// is not as deep as it asks (`beaten::proof_checked`).
     checked: bool,
+    /// Its place was kept, as an action of the wallet is built on it; of two
+    /// kept the later one is the one offered since.
+    kept: Option<i64>,
 }
 
 /// [`Stood`] of each of `ids`.
 async fn stood_on(conn: &mut SqliteConnection, ids: &BTreeSet<i64>) -> Result<HashMap<i64, Stood>> {
     let sql = format!(
-        "SELECT t.transaction_id, t.is_outgoing = 0, {}, t.status <> 'failed' AND {} \
+        "SELECT t.transaction_id, t.is_outgoing = 0, {}, {}, {} \
          FROM json_each(?) asked CROSS JOIN transactions t ON t.transaction_id = asked.value",
         super::held_receipts::first_node_word("t.txid"),
-        super::beaten::proof_checked("t.txid")
+        super::beaten::proof_checked("t.txid"),
+        super::held_receipts::kept_place("t.txid")
     );
-    let rows: Vec<(i64, bool, Option<i64>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    type Row = (i64, bool, Option<i64>, bool, Option<i64>);
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(serde_json::to_string(ids)?)
         .fetch_all(&mut *conn)
         .await?;
     let stood = rows.into_iter();
     Ok(stood
-        .map(|(id, received, word, checked)| {
+        .map(|(id, received, word, checked, kept)| {
             let stood = Stood {
                 received,
                 word,
                 checked,
+                kept,
             };
             (id, stood)
         })
         .collect())
 }
 
+/// The place of one that is not mined among those that spend its coins, the
+/// least first: how far an action of the wallet built on it keeps it ahead;
+/// whether it was received; whether no node was heard to have it, and when one
+/// was; its row.
+type Place = ((u8, i64), bool, bool, Option<i64>, i64);
+
+impl Line {
+    /// Those whose proof was checked, one kept for later too, and what they
+    /// are built on.
+    fn on_a_checked_proof(&self, stood: &HashMap<i64, Stood>) -> HashSet<i64> {
+        let checked = stood.iter().filter(|(_, stood)| stood.checked);
+        self.with_what_it_is_built_on(checked.map(|(id, _)| *id))
+    }
+
+    /// What the standing actions of the wallet's own spend an output of; and
+    /// each `completed` one, since what is built on it is not read here: a proof
+    /// this store has yet to check, or takes back, leaves what it is built on
+    /// with the actions over it.
+    fn own_makers(&self, stood: &HashMap<i64, Stood>) -> Vec<i64> {
+        let mined = self.mined();
+        let own = |by: &i64| stood.get(by).is_some_and(|stood| !stood.received);
+        let spends = self.spends.iter();
+        let spends = spends.filter(|(_, _, by)| own(by) && self.stands(*by, &mined));
+        let makers = spends.map(|(maker, _, _)| *maker);
+        let completed = self.members.iter().filter(|(_, m)| m.status == "completed");
+        makers.chain(completed.map(|(id, _)| *id)).collect()
+    }
+}
+
 /// WHICH ARE WITHHELD, THE ONE DEFINITION: of the transactions of `line`,
 /// those that ended, those that lose one of `coins`, and what is built on
-/// either, no further than a `completed` one.
+/// either, no further than a `completed` one. Each with the transaction that
+/// holds the coin it, or what it is built on, lost: `None` under one that
+/// ended.
 ///
-/// The transactions that spend the coins are walked in one order: the mined
-/// ones, a proof the store keeps for later among what shows them; the wallet's
-/// own actions; the received payments, the one whose node's word stood earlier
-/// first and those with no word last; between equals the lower row. One that is not withheld when its turn comes takes its
-/// coins, and one that finds a coin taken is withheld with what is built on
-/// it: so a payment is withheld only where a mined or an earlier one spends a
-/// coin it spends, or what it is built on is withheld, and one that is
-/// withheld keeps no coin from a later one. Of the wallet's own actions the
-/// one a coin's row names has it, whichever is older.
-fn withheld_of_line(line: &Line, coins: &[&Coin], stood: &HashMap<i64, Stood>) -> BTreeSet<i64> {
-    let checked = stood.iter().filter(|(_, stood)| stood.checked);
-    let checked = line.with_what_it_is_built_on(checked.map(|(id, _)| *id));
+/// THE ORDER: the mined ones, a proof the store keeps for later among what
+/// shows them; one that a standing action of the wallet was built on while it
+/// was offered, which keeps its place whatever is heard, started, brought or
+/// brought back later ([`Judged::keep_places_on`]); the wallet's own actions; the received payments, the one whose node's word
+/// stood earlier first and those with no word last; between equals the lower
+/// row. Of the wallet's own actions the one a coin's row names has it,
+/// whichever is older.
+///
+/// One is offered, and holds its coins, once what it is built on is offered
+/// and each one ahead of it at its coins is withheld; one that finds a coin
+/// held is withheld with what is built on it. So one is withheld only where
+/// one that is offered holds a coin it spends, or where what it is built on
+/// is withheld: a withheld one holds no coin. Where each of several waits for
+/// another of them (one ahead of what it is built on), the first whose
+/// ground is offered goes on.
+fn withheld_of_line(
+    line: &Line,
+    coins: &[&Coin],
+    stands_as: &HashMap<i64, Stood>,
+    as_they: AsThey<'_>,
+) -> BTreeMap<i64, Option<i64>> {
+    let checked = line.on_a_checked_proof(stands_as);
     let mined: HashSet<i64> = line.mined().union(&checked).copied().collect();
     let stands = |id: &i64| line.stands(*id, &mined);
-    let stood = |id: &i64| stood.get(id).copied().unwrap_or_default();
+    let stood = |id: &i64| stands_as.get(id).copied().unwrap_or_default();
+
+    let mut withheld = BTreeMap::new();
+    let ended = line.members.iter();
+    let ended = ended.filter(|(id, m)| m.status == "failed" && !stood(id).checked);
+    for (id, _) in ended {
+        withhold(line, *id, None, &checked, &mut withheld);
+    }
     let mut spent: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    let mut holds: Vec<Option<i64>> = vec![None; coins.len()];
     for (at, coin) in coins.iter().enumerate() {
         for by in coin.by.iter().filter(|by| stands(by)) {
-            spent.entry(*by).or_default().push(at);
+            if mined.contains(by) {
+                holds[at].get_or_insert(*by);
+            } else {
+                spent.entry(*by).or_default().push(at);
+            }
         }
     }
-    let mut walk: Vec<i64> = spent.keys().copied().collect();
-    walk.sort_by_key(|id| {
-        let Stood { received, word, .. } = stood(id);
-        let word = word.filter(|_| received);
-        (!mined.contains(id), received, word.is_none(), word, *id)
-    });
-    let mut withheld = BTreeSet::new();
-    let ended = line.members.iter().filter(|(_, m)| m.status == "failed");
-    for (id, _) in ended {
-        withhold(line, *id, &checked, &mut withheld);
-    }
-    let mut taken = vec![false; coins.len()];
-    for id in walk {
-        let own = !stood(&id).received;
-        let is_anothers = |at: &usize| {
-            let named = coins[*at].named.filter(|by| *by != id && stands(by));
-            taken[*at] || (own && named.is_some_and(|by| !stood(&by).received))
-        };
-        if !mined.contains(&id) {
-            if spent[&id].iter().any(is_anothers) {
-                withhold(line, id, &checked, &mut withheld);
+    // What each of them is built on, of those still to be judged.
+    let mut ground: HashMap<i64, Vec<i64>> = HashMap::new();
+    for id in spent.keys() {
+        for above in built_over(line, *id, &checked) {
+            if above != *id && spent.contains_key(&above) {
+                ground.entry(above).or_default().push(*id);
             }
-            if withheld.contains(&id) {
+        }
+    }
+    let built_on = line.own_makers(stands_as).into_iter();
+    let built_on = line.with_what_it_is_built_on(built_on);
+    let place = |id: &i64| -> Place {
+        let Stood {
+            received,
+            word,
+            kept,
+            ..
+        } = stood(id);
+        let word = word.filter(|_| received);
+        let ahead = match (kept.filter(|_| built_on.contains(id)), as_they) {
+            (Some(kept), _) => (0, kept.saturating_neg()),
+            _ if !built_on.contains(id) => (3, 0),
+            (None, AsThey::CameToStand(new) | AsThey::WereBrought(new)) if !new.contains(id) => {
+                (1, 0)
+            }
+            (None, AsThey::WereBrought(_)) => (2, 0),
+            _ => (3, 0),
+        };
+        (ahead, received, word.is_none(), word, *id)
+    };
+    let ahead = |other: &i64, id: &i64, at: usize| {
+        let (theirs, ours) = (place(other), place(id));
+        let own = !theirs.1 && !ours.1 && theirs.0 == ours.0;
+        match coins[at].named.filter(|_| own) {
+            Some(named) if named == *other => true,
+            Some(named) if named == *id => false,
+            _ => theirs < ours,
+        }
+    };
+    let mut left: Vec<i64> = spent.keys().copied().collect();
+    left.sort_by_key(place);
+    let mut open: HashSet<i64> = left.iter().copied().collect();
+    while !left.is_empty() {
+        let mut waiting = Vec::new();
+        let mut first_grounded = None;
+        let mut moved = false;
+        for id in left {
+            if withheld.contains_key(&id) {
+                open.remove(&id);
+                moved = true;
                 continue;
             }
+            let ours = &spent[&id];
+            if let Some(holder) = ours.iter().find_map(|at| holds[*at]) {
+                withhold(line, id, Some(holder), &checked, &mut withheld);
+                open.remove(&id);
+                moved = true;
+                continue;
+            }
+            // One withheld since is open no more.
+            let is_open = |other: &i64| open.contains(other) && !withheld.contains_key(other);
+            let grounded = !ground.get(&id).into_iter().flatten().any(is_open);
+            let is_first = |at: &usize| {
+                let others = coins[*at].by.iter().filter(|by| **by != id && is_open(by));
+                !others.into_iter().any(|other| ahead(other, &id, *at))
+            };
+            if grounded && ours.iter().all(is_first) {
+                for at in ours {
+                    holds[*at] = Some(id);
+                }
+                open.remove(&id);
+                moved = true;
+                continue;
+            }
+            if grounded && first_grounded.is_none() {
+                first_grounded = Some(id);
+            }
+            waiting.push(id);
         }
-        for at in &spent[&id] {
-            taken[*at] = true;
+        if let Some(id) = first_grounded.filter(|_| !moved) {
+            for at in &spent[&id] {
+                holds[*at] = Some(id);
+            }
+            open.remove(&id);
+            waiting.retain(|other| *other != id);
+        } else if !moved {
+            // None of them stands on ground: a ring of parents, which no
+            // bytes make.
+            for id in &waiting {
+                withhold(line, *id, None, &checked, &mut withheld);
+            }
+            break;
         }
+        left = waiting;
     }
     withheld
 }
 
-/// Puts `id` in `withheld`, and what is built on it, no further than one
-/// `completed` or of `checked`.
-fn withhold(line: &Line, id: i64, checked: &HashSet<i64>, withheld: &mut BTreeSet<i64>) {
+/// `id` and what is built on it, no further than one `completed` or of
+/// `checked`.
+fn built_over(line: &Line, id: i64, checked: &HashSet<i64>) -> BTreeSet<i64> {
+    let mut over = BTreeSet::new();
     let mut next = vec![id];
     while let Some(id) = next.pop() {
-        if withheld.insert(id) {
+        if over.insert(id) {
             let built = line.children(id).map(|(_, by)| by);
             let open = |by: &i64| {
                 let word = line.members.get(by).map(|m| m.status.as_str());
@@ -490,6 +770,20 @@ fn withhold(line: &Line, id: i64, checked: &HashSet<i64>, withheld: &mut BTreeSe
             };
             next.extend(built.filter(open));
         }
+    }
+    over
+}
+
+/// Puts `id` in `withheld`, for `holder`, and what is built on it.
+fn withhold(
+    line: &Line,
+    id: i64,
+    holder: Option<i64>,
+    checked: &HashSet<i64>,
+    withheld: &mut BTreeMap<i64, Option<i64>>,
+) {
+    for id in built_over(line, id, checked) {
+        withheld.entry(id).or_insert(holder);
     }
 }
 
@@ -503,17 +797,13 @@ pub(crate) fn leaving_out(withheld: &[i64]) -> String {
     format!("AND o.output_id NOT IN ({})", ids.join(","))
 }
 
-/// The SQL condition "change of the transaction `t` is among `withheld`".
-pub(crate) fn withheld_of(withheld: &[i64]) -> String {
+/// The SQL condition "the transaction `t` is among `withheld`".
+pub(crate) fn withheld_of(withheld: &Makers) -> String {
     if withheld.is_empty() {
         return "0".to_string();
     }
-    let ids: Vec<String> = withheld.iter().map(i64::to_string).collect();
-    format!(
-        "EXISTS (SELECT 1 FROM outputs o WHERE o.transaction_id = t.transaction_id \
-         AND o.output_id IN ({}))",
-        ids.join(",")
-    )
+    let ids: Vec<String> = withheld.keys().map(i64::to_string).collect();
+    format!("t.transaction_id IN ({})", ids.join(","))
 }
 
 /// Which of `ids` are shown to be in the chain by a transaction built on
@@ -547,8 +837,6 @@ struct Input {
     spent_by: Option<i64>,
     /// The spender the row names, not ended.
     held: bool,
-    maker: i64,
-    maker_txid: Option<String>,
     maker_status: String,
 }
 
@@ -560,7 +848,7 @@ struct Input {
 /// one pass: every payment asks it and nearly always there is none.
 const INPUTS_SQL: &str = "\
     SELECT c.key AS at, o.output_id, o.spendable, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
-           maker.transaction_id AS maker, maker.txid AS maker_txid, maker.status AS maker_status \
+           maker.status AS maker_status \
     FROM json_each(?1) c \
     LEFT JOIN transactions maker \
       ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) AND +maker.user_id = ?2 \
@@ -633,8 +921,6 @@ async fn rows_at(
             spendable: flag(&row, "spendable")?,
             spent_by: get(&row, "spent_by")?,
             held: get(&row, "held")?,
-            maker: get(&row, "maker")?,
-            maker_txid: get(&row, "maker_txid")?,
             maker_status: get(&row, "maker_status")?,
         };
         inputs.push((at, input));
@@ -690,19 +976,22 @@ pub(crate) async fn take_inputs_on(
 /// or a stranger's, or whose maker is ended, is recorded for it, and for each
 /// of the others. A row
 /// `completed` on a checked proof then shows its parents
-/// ([`show_parents_on`]).
+/// ([`show_parents_on`]). One that ended and whose proof is checked, which the
+/// store keeps for later, stands from then on (`proven_txs`).
 pub(crate) async fn record_standing_on(
     conn: &mut SqliteConnection,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT transaction_id, user_id, status FROM transactions \
-         WHERE txid = ? AND status <> 'failed'",
-    )
-    .bind(txid)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows = format!(
+        "SELECT transaction_id, user_id, status FROM transactions t \
+         WHERE txid = ? AND (status <> 'failed' OR {})",
+        super::beaten::proof_checked("t.txid")
+    );
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(rows))
+        .bind(txid)
+        .fetch_all(&mut *conn)
+        .await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -715,9 +1004,10 @@ pub(crate) async fn record_standing_on(
             id,
             txid: txid.to_string(),
             status,
+            makers: makers_of(&tx),
             spends,
         };
-        record_rows_on(conn, user_id, vec![standing], now).await?;
+        record_rows_on(conn, user_id, vec![standing], false, now).await?;
     }
     Ok(())
 }
@@ -745,13 +1035,14 @@ pub(crate) async fn record_brought_on(
     let coins: Vec<i64> = inputs.map(|i| i.output_id).collect();
     super::stored_spenders::close_if_spent_here(conn, &coins, None).await?;
     let standing = held.into_iter().zip(spends);
-    let standing = standing.map(|(((id, txid, status), _), spends)| Standing {
+    let standing = standing.map(|(((id, txid, status), tx), spends)| Standing {
         id,
         txid,
         status,
+        makers: makers_of(&tx),
         spends,
     });
-    record_rows_on(conn, user_id, standing.collect(), now).await
+    record_rows_on(conn, user_id, standing.collect(), true, now).await
 }
 
 /// A row that stands, and what it spends.
@@ -759,13 +1050,40 @@ struct Standing {
     id: i64,
     txid: String,
     status: String,
+    /// The txids of what it spends an output of.
+    makers: Vec<String>,
     spends: Spends,
+}
+
+fn makers_of(tx: &bsv_rs::transaction::Transaction) -> Vec<String> {
+    let makers: BTreeSet<String> = inputs_of(tx).into_iter().map(|(txid, _)| txid).collect();
+    makers.into_iter().collect()
+}
+
+/// The transactions of `user_id` among `txids` that are not `completed`, by
+/// row, txid and word: found by their txids, since a transaction may spend an
+/// output of theirs that is a stranger's, which the store holds no row of.
+async fn not_completed_of(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txids: &[String],
+) -> Result<Vec<(i64, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT t.transaction_id, t.txid, t.status FROM json_each(?1) asked \
+           CROSS JOIN transactions t ON t.txid IN (asked.value, upper(asked.value)) \
+         WHERE +t.user_id = ?2 AND t.status <> 'completed'",
+    )
+    .bind(serde_json::to_string(txids)?)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 async fn record_rows_on(
     conn: &mut SqliteConnection,
     user_id: i64,
     standing: Vec<Standing>,
+    brought: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<String>> {
     let spending: Vec<(i64, &Input)> = standing
@@ -778,23 +1096,35 @@ async fn record_rows_on(
         coins.map(|coin| (row.id, coin.clone()))
     });
     record_outside_on(conn, user_id, outside.collect(), now).await?;
+    // One that ended and stands again: what is built on it stands on ground.
+    let ids: Vec<i64> = standing.iter().map(|row| row.id).collect();
+    drop_settled_on(conn, &ids, &[]).await?;
+    let completed = standing.iter().filter(|row| row.status == "completed");
+    let completed: Vec<i64> = completed.map(|row| row.id).collect();
+    super::held_receipts::settle_first_node_words_on(conn, &completed).await?;
     let mut to_check = Vec::new();
     for row in standing {
-        if row.status != "completed"
-            || row
-                .spends
-                .held
-                .iter()
-                .all(|i| i.maker_status == "completed")
-        {
+        if row.status != "completed" {
+            continue;
+        }
+        let makers = not_completed_of(conn, user_id, &row.makers).await?;
+        if makers.is_empty() {
             continue;
         }
         if has_checked_proof(conn, &row.txid).await? {
-            show_parents_on(conn, user_id, row.spends.held, now).await?;
+            show_parents_on(conn, user_id, makers, now).await?;
         } else {
             to_check.push(row.txid);
         }
     }
+    // What stood already and is built on keeps its place beside these; so does
+    // what one of these is built on, and one that is mined now.
+    let as_they = if brought {
+        AsThey::WereBrought(&ids)
+    } else {
+        AsThey::CameToStand(&ids)
+    };
+    settle_places_on(conn, user_id, as_they).await?;
     Ok(to_check)
 }
 
@@ -859,21 +1189,52 @@ pub(crate) async fn record_shared_on(
         }
     }
     spending.retain(|(_, coin)| !rows.contains_key(coin));
-    record_outside_on(conn, user_id, spending, now).await
+    record_outside_on(conn, user_id, spending, now).await?;
+    settle_places_on(conn, user_id, AsThey::WereBrought(&[])).await?;
+    Ok(())
+}
+
+/// The records of the action `id`, not signed yet, that spends `coins` from
+/// outside the store ([`record_outside_on`]); what is built on already keeps its
+/// place beside it. One of them that a mined transaction of the wallet spends
+/// is gone, and refuses the action by name: it could never be mined, and may
+/// be paid for with what that one made, whose bundle ends at a proof and does
+/// not show it.
+pub(crate) async fn record_started_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    id: i64,
+    coins: Vec<Outpoint>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let spending = coins.into_iter().map(|coin| (id, coin)).collect();
+    if record_outside_on(conn, user_id, spending, now).await? {
+        let judged = settle_places_on(conn, user_id, AsThey::CameToStand(&[id])).await?;
+        let gone = judged
+            .as_ref()
+            .and_then(|judged| judged.spent_by_a_mined(id));
+        if let Some(((txid, vout), by)) = gone {
+            return Err(Error::ValidationError(format!(
+                "the input {txid}.{vout} is spent by {by}, which is mined"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The records of each of `spending`, a transaction that stands and a coin it
 /// spends THAT THE STORE HOLDS NO ROW OF, and those of each other that stands
 /// and spends that coin, by the index of inputs. What two of them share is
-/// recorded by one coin: a second says nothing more of the two.
-pub(crate) async fn record_outside_on(
+/// recorded by one coin: a second says nothing more of the two. Answers whether
+/// any is new.
+async fn record_outside_on(
     conn: &mut SqliteConnection,
     user_id: i64,
     spending: Vec<(i64, Outpoint)>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
+) -> Result<bool> {
     let Some((first, _)) = spending.first() else {
-        return Ok(());
+        return Ok(false);
     };
     // Of one alone the others are asked for: nearly always there is none.
     let alone = Some(*first).filter(|first| spending.iter().all(|(id, _)| id == first));
@@ -898,9 +1259,9 @@ pub(crate) async fn record_outside_on(
         }
     }
     if records.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    sqlx::query(
+    let written = sqlx::query(
         "INSERT INTO monitor_events (event, details, created_at, updated_at) \
          SELECT ?1, value, ?3, ?3 FROM json_each(?2) WHERE value NOT IN \
            (SELECT details FROM monitor_events WHERE event = ?1 AND details IS NOT NULL)",
@@ -910,12 +1271,12 @@ pub(crate) async fn record_outside_on(
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(written.rows_affected() > 0)
 }
 
-/// THE PARENTS OF A MINED CHILD, from `inputs`, the coins it spends: each
-/// maker the store does not hold as `completed` was in the chain ahead of
-/// the child, and so was each one that is built on. Its coins are spent,
+/// THE PARENTS OF A MINED CHILD, `makers` ([`not_completed_of`] what it
+/// spends): each was in the chain ahead of the child, and so was each one that
+/// is built on. Its coins are spent,
 /// whatever ended it: those free are closed as spent by it, and one another
 /// payment holds is recorded, so that payment's change is withheld. Its
 /// word stays; its own proof is asked for ([`ask_for_proof_on`]) and
@@ -929,18 +1290,15 @@ pub(crate) async fn record_outside_on(
 async fn show_parents_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-    inputs: Vec<Input>,
+    makers: Vec<(i64, String, String)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let mut seen = HashSet::new();
-    let mut to_show = inputs;
-    while let Some(input) = to_show.pop() {
-        if input.maker_status == "completed" || !seen.insert(input.maker) {
+    let mut to_show = makers;
+    while let Some((maker, txid, was)) = to_show.pop() {
+        if !seen.insert(maker) {
             continue;
         }
-        let Some(txid) = input.maker_txid.filter(|t| !t.is_empty()) else {
-            continue;
-        };
         // Of bytes the store does not hold, or that are not this
         // transaction's, nothing is known to be spent, and a proof of it
         // could not be stored.
@@ -948,6 +1306,7 @@ async fn show_parents_on(
             continue;
         };
         ask_for_proof_on(conn, &txid, now).await?;
+        let makers = makers_of(&tx);
         let tx = [&tx];
         let mut spends = inputs_on(conn, user_id, &tx).await?.remove(0);
         // One not ended holds its coins as a rule, and to mark them passes
@@ -960,17 +1319,17 @@ async fn show_parents_on(
             super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
             spends = inputs_on(conn, user_id, &tx).await?.remove(0);
         }
-        let held = spends.held.iter().map(|i| (input.maker, i));
+        let held = spends.held.iter().map(|i| (maker, i));
         record_inputs_of(conn, user_id, &held.collect::<Vec<_>>(), now).await?;
-        let outside = spends.outside.into_iter().map(|coin| (input.maker, coin));
+        let outside = spends.outside.into_iter().map(|coin| (maker, coin));
         record_outside_on(conn, user_id, outside.collect(), now).await?;
         tracing::warn!(
             txid = %txid,
-            was = %input.maker_status,
+            was = %was,
             marker = "parent_shown_by_mined_child",
             "a transaction built on this one is proven: its coins are spent and its own proof is asked for"
         );
-        to_show.extend(spends.held);
+        to_show.extend(not_completed_of(conn, user_id, &makers).await?);
     }
     Ok(())
 }
@@ -1018,15 +1377,20 @@ pub(crate) async fn record_ended_with(
     ids: &[i64],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    sqlx::query(
+    let gone: Vec<String> = sqlx::query_scalar(
         "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
          AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END \
-             IN (SELECT value FROM json_each(?))",
+             IN (SELECT value FROM json_each(?)) RETURNING details",
     )
     .bind(serde_json::to_string(ids)?)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
     record_standing_over(conn, line, ids, now).await?;
+    if !gone.is_empty() {
+        super::held_receipts::settle_first_node_words_on(conn, ids).await?;
+        super::held_receipts::give_up_places_on(conn, ids).await?;
+        drop_settled_on(conn, &[], &gone).await?;
+    }
     // It may be the last one whose bytes could not be read.
     super::unread_bytes::one_ended_on(conn).await
 }
@@ -1062,6 +1426,129 @@ pub(crate) async fn record_standing_over(
         }
     }
     Ok(())
+}
+
+/// The records, by row: the transaction, its user, whether it stands and has
+/// bytes, the first word of its note; the coin as [`RECORDED_SQL`] reads it;
+/// whether its maker is ended.
+const TO_SETTLE_SQL: &str = "\
+    WITH record(id, details) AS (SELECT event_id, CASE WHEN json_valid(details) THEN details END \
+      FROM monitor_events WHERE event = 'inputHeldByAnother') \
+    SELECT record.id, t.transaction_id AS tx, t.user_id, \
+           t.status <> 'failed' OR EXISTS (SELECT 1 FROM proof_root_checks c WHERE c.txid = t.txid) AS stands, \
+           COALESCE(length(t.raw_tx), 0) = 0 AND t.proven_tx_id IS NULL AS unsigned, \
+           o.spent_by, maker.transaction_id AS maker, COALESCE(maker.status = 'failed', 0) AS over, \
+           COALESCE(o.vout, json_extract(details, '$.coin[1]')) AS vout, record.details, \
+           lower(COALESCE(NULLIF(o.txid, ''), maker.txid, json_extract(details, '$.coin[0]'))) AS source \
+    FROM record CROSS JOIN transactions t \
+        ON t.transaction_id = json_extract(details, '$.transactionId') \
+      LEFT JOIN outputs o ON o.output_id = json_extract(details, '$.outputId') \
+      LEFT JOIN transactions maker ON maker.transaction_id = o.transaction_id";
+
+/// THE RECORDS THAT SAY NOTHING ANY MORE GO, in the write that settles them:
+/// those of the coins that the records `gone`, of transactions that ended,
+/// named, and those of the coins that `back`, which stand again, made. A
+/// record stays while two that stand want its coin, or while the coin's maker
+/// is ended; and that of an action not signed yet whose coin's row does not
+/// name it, which says alone that the action holds it
+/// ([`unsigned_holders_on`]). With the last record of a transaction goes the
+/// time kept of its first word.
+async fn drop_settled_on(conn: &mut SqliteConnection, back: &[i64], gone: &[String]) -> Result<()> {
+    struct Record {
+        id: i64,
+        tx: i64,
+        stands: bool,
+        alone: bool,
+    }
+    #[derive(Default)]
+    struct Wanted {
+        records: Vec<Record>,
+        holder: Option<i64>,
+        over: bool,
+        touched: bool,
+    }
+    let any: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {ANY_RECORD}")))
+        .fetch_one(&mut *conn)
+        .await?;
+    if !any {
+        return Ok(());
+    }
+    // What a record names beside its transaction: a coin's row or its place.
+    let named = |details: &str| -> Option<(Option<i64>, Option<Outpoint>)> {
+        let details: serde_json::Value = serde_json::from_str(details).ok()?;
+        let place = serde_json::from_value(details["coin"].clone()).ok();
+        Some((details["outputId"].as_i64(), place))
+    };
+    let gone: HashSet<_> = gone.iter().filter_map(|details| named(details)).collect();
+    let rows = sqlx::query(TO_SETTLE_SQL).fetch_all(&mut *conn).await?;
+    let mut coins: BTreeMap<(i64, Outpoint), Wanted> = BTreeMap::new();
+    // How many records each transaction has.
+    let mut held: HashMap<i64, usize> = HashMap::new();
+    for row in &rows {
+        let tx: i64 = get(row, "tx")?;
+        *held.entry(tx).or_default() += 1;
+        let vout = whole(row, "vout")?.and_then(|vout| u32::try_from(vout).ok());
+        // Of a coin whose row says no place, who else spends it is not known.
+        let (Some(source), Some(vout)) = (get::<Option<String>>(row, "source")?, vout) else {
+            continue;
+        };
+        let holder: Option<i64> = get(row, "spent_by")?;
+        let details: String = get(row, "details")?;
+        let is_gone = named(&details).is_some_and(|coin| gone.contains(&coin))
+            || gone.contains(&(None, Some((source.clone(), vout))));
+        let is_back = get::<Option<i64>>(row, "maker")?.is_some_and(|by| back.contains(&by));
+        let coin = coins
+            .entry((get(row, "user_id")?, (source, vout)))
+            .or_default();
+        coin.touched |= is_gone || is_back;
+        coin.over |= get::<bool>(row, "over")?;
+        coin.holder = coin.holder.or(holder);
+        coin.records.push(Record {
+            id: get(row, "id")?,
+            tx,
+            stands: get(row, "stands")?,
+            alone: get::<bool>(row, "unsigned")? && holder != Some(tx),
+        });
+    }
+    coins.retain(|_, coin| coin.touched && !coin.over && !coin.records.iter().any(|r| r.alone));
+    let mut dropped: Vec<i64> = Vec::new();
+    let mut settled: Vec<i64> = Vec::new();
+    for ((user_id, outpoint), coin) in coins {
+        let by_bytes = spends::who_spends(conn, user_id, &[outpoint], None).await?;
+        let by_bytes = by_bytes.iter().flatten().map(|s| s.transaction_id);
+        let mut wanted_by: BTreeSet<i64> = by_bytes.collect();
+        let recorded = coin.records.iter().filter(|r| r.stands);
+        wanted_by.extend(recorded.map(|r| r.tx));
+        if let Some(holder) = coin.holder.filter(|by| !wanted_by.contains(by)) {
+            let stands = "SELECT EXISTS (SELECT 1 FROM transactions \
+                          WHERE transaction_id = ? AND status <> 'failed')";
+            let stands = sqlx::query_scalar(stands).bind(holder);
+            if stands.fetch_one(&mut *conn).await? {
+                wanted_by.insert(holder);
+            }
+        }
+        if wanted_by.len() > 1 {
+            continue;
+        }
+        for record in coin.records {
+            dropped.push(record.id);
+            if let Some(left) = held.get_mut(&record.tx) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    settled.push(record.tx);
+                }
+            }
+        }
+    }
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM monitor_events WHERE event_id IN (SELECT value FROM json_each(?))")
+        .bind(serde_json::to_string(&dropped)?)
+        .execute(&mut *conn)
+        .await?;
+    super::held_receipts::settle_first_node_words_on(conn, &settled).await?;
+    super::held_receipts::give_up_places_on(conn, &settled).await
 }
 
 /// The coin `output_id` names another spender than `holder`, or none, after a

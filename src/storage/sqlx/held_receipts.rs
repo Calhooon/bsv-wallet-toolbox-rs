@@ -93,28 +93,73 @@ pub(crate) fn node_condition(txid_expr: &str) -> String {
 
 /// The `monitor_state` key, the txid after it, of when a node's word of a
 /// payment was first heard, in seconds ([`keep_first_node_word_on`]).
+///
+/// ITS BOUND: one row for a payment that stands, has no proof and shares a
+/// coin with another that stands, and none for any other. It goes in the write
+/// in which the payment completes or ends, or the last other that spends its
+/// coin does ([`settle_first_node_words_on`]), so none is read of a payment
+/// that ended and came back; a purge removes any an older build left.
 const FIRST_NODE_WORD_PREFIX: &str = "first_node_word:";
 
-/// The SQL value "when the node's word of `txid_expr` on record was first
-/// heard", in seconds, `NULL` where none is on record: the earliest `seen_at`
-/// of its rows of a node's word, or the time kept of one heard before them. A
-/// time that does not read is later than every one that does.
+/// The `monitor_state` key, followed by the txid, of the place a payment keeps
+/// among those that spend its coins, as an action of the wallet was built on it
+/// while it was offered (`contested_change`): a number, the later kept the
+/// greater. As many as there are such payments at most, and none of one that
+/// shares no coin: it goes with the time above, but not on a proof, which may
+/// be taken back while the other stands.
+const KEPT_PLACE_PREFIX: &str = "kept_place:";
+
+/// The SQL value of the place kept of `txid_expr`, `NULL` where none is.
+pub(crate) fn kept_place(txid_expr: &str) -> String {
+    format!(
+        "(SELECT value FROM monitor_state \
+          WHERE key = '{KEPT_PLACE_PREFIX}' || lower({txid_expr}))"
+    )
+}
+
+/// Each of `ids` keeps its place, ahead of every place kept before.
+pub(crate) async fn keep_places_on(
+    conn: &mut SqliteConnection,
+    ids: &std::collections::BTreeSet<i64>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO monitor_state (key, value, updated_at) \
+         SELECT '{KEPT_PLACE_PREFIX}' || lower(t.txid), last.at + 1, CURRENT_TIMESTAMP \
+         FROM json_each(?) kept CROSS JOIN transactions t ON t.transaction_id = kept.value \
+           CROSS JOIN (SELECT COALESCE(MAX(value), 0) AS at FROM monitor_state \
+             WHERE key >= '{KEPT_PLACE_PREFIX}' AND key < '{KEPT_PLACE_PREFIX}g') last \
+         WHERE t.txid IS NOT NULL \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )))
+    .bind(serde_json::to_string(ids)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The SQL value "when a node was first heard to have `txid_expr`", in
+/// seconds, `NULL` where none was: the earliest `seen_at` of its rows of a
+/// node's word, or the time kept of one heard before them, whatever word was
+/// written over it since. A time that does not read is later than every one
+/// that does.
 pub(crate) fn first_node_word(txid_expr: &str) -> String {
     format!(
-        "CASE WHEN {} THEN (SELECT MIN(at) FROM ( \
+        "(SELECT MIN(at) FROM ( \
            SELECT COALESCE(unixepoch(seen_at), {}) AS at FROM broadcast_seen \
            WHERE txid = {txid_expr} AND status IN ({NODE_WORDS}) \
            UNION ALL SELECT value FROM monitor_state \
-           WHERE key = '{FIRST_NODE_WORD_PREFIX}' || lower({txid_expr}))) END",
-        node_condition(txid_expr),
+           WHERE key = '{FIRST_NODE_WORD_PREFIX}' || lower({txid_expr})))",
         i64::MAX
     )
 }
 
-/// A node's word of `txid` is about to be heard again, which moves the time
-/// its row keeps: that of the first is kept, once, where the payment shares a
-/// coin with another (`contested_change`), whose order it says. Of any other
-/// payment nothing is written.
+/// A word of `txid` is about to be written over a node's, or the node's to be
+/// heard again, which moves the time its row keeps: that of the first is kept,
+/// once, where the payment shares a coin with another (`contested_change`),
+/// whose order it says. Of any other payment nothing is written.
 pub(crate) async fn keep_first_node_word_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     // The memory of a broadcaster is kept in a store with no other table too.
     let whole: bool = sqlx::query_scalar(
@@ -130,17 +175,89 @@ pub(crate) async fn keep_first_node_word_on(conn: &mut SqliteConnection, txid: &
         "INSERT INTO monitor_state (key, value, updated_at) \
          SELECT '{FIRST_NODE_WORD_PREFIX}' || lower(?1), first.at, CURRENT_TIMESTAMP \
          FROM (SELECT MIN(unixepoch(seen_at)) AS at FROM broadcast_seen \
-               WHERE txid = ?1 AND status IN ({NODE_WORDS})) first \
+               WHERE txid IN (?1, lower(?1), upper(?1)) AND status IN ({NODE_WORDS})) first \
          WHERE first.at IS NOT NULL AND EXISTS (SELECT 1 FROM monitor_events e \
            CROSS JOIN transactions t ON t.transaction_id = \
              CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.transactionId') END \
-           WHERE e.event = 'inputHeldByAnother' AND t.txid = ?1) \
+           WHERE e.event = 'inputHeldByAnother' AND lower(t.txid) = lower(?1) \
+             AND t.status NOT IN ('failed', 'completed')) \
          ON CONFLICT(key) DO NOTHING"
     )))
     .bind(txid)
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The transactions `ids` ended, or share a coin with no other any more: none
+/// of them keeps a place.
+pub(crate) async fn give_up_places_on(conn: &mut SqliteConnection, ids: &[i64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM monitor_state WHERE key IN ( \
+           SELECT '{KEPT_PLACE_PREFIX}' || lower(t.txid) FROM json_each(?) asked \
+             CROSS JOIN transactions t ON t.transaction_id = asked.value)"
+    )))
+    .bind(serde_json::to_string(ids)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The transactions `ids` completed, ended, or share a coin with no other any
+/// more: the time kept of the first word of each goes. Of one that is mined it
+/// goes to the row that says so, which a proof taken back is read from
+/// ([`keep_block_word_on`]).
+pub(crate) async fn settle_first_node_words_on(
+    conn: &mut SqliteConnection,
+    ids: &[i64],
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let kept: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT s.key, t.txid, s.value FROM json_each(?) asked \
+           CROSS JOIN transactions t ON t.transaction_id = asked.value \
+           CROSS JOIN monitor_state s ON s.key = '{FIRST_NODE_WORD_PREFIX}' || lower(t.txid)"
+    )))
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (key, txid, first) in kept {
+        sqlx::query(
+            "UPDATE broadcast_seen SET seen_at = datetime(?1, 'unixepoch') \
+             WHERE txid = ?2 AND status = 'mined'",
+        )
+        .bind(first)
+        .bind(&txid)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+            .bind(&key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A purge: no time and no place is kept of a payment that no longer stands,
+/// nor a time of one that is mined.
+pub(crate) fn stray_first_node_words() -> String {
+    let stray = |prefix: &str, over: &str| {
+        let txid = format!("substr(key, {})", prefix.len().saturating_add(1));
+        format!(
+            "key >= '{prefix}' AND key < '{prefix}g' AND NOT EXISTS ( \
+               SELECT 1 FROM transactions t WHERE t.txid IN ({txid}, upper({txid})) \
+               AND t.status NOT IN ({over}))"
+        )
+    };
+    format!(
+        "DELETE FROM monitor_state WHERE ({}) OR ({})",
+        stray(FIRST_NODE_WORD_PREFIX, "'failed', 'completed'"),
+        stray(KEPT_PLACE_PREFIX, "'failed'")
+    )
 }
 
 /// The SQL condition "the received payment `txid_expr` is taken": a stored
@@ -317,7 +434,8 @@ pub(crate) async fn refuse_unreachable(
 /// the store holds a received row of the txid, that word is kept: `seen`, by
 /// [`REPLACED_BLOCK`]. From a proof nobody checked nothing is known, and
 /// nothing is kept. Called ahead of the write that removes the proof and its
-/// check; [`settle_received_on`] follows it.
+/// check; [`settle_received_on`] follows it. The word keeps the time of the
+/// first one heard, so what stood ahead of a rival stands ahead of it still.
 pub(crate) async fn keep_block_word_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     // Of a row an earlier version stored, nobody has asked yet.
     let raw: Option<Vec<u8>> = sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
@@ -336,7 +454,22 @@ pub(crate) async fn keep_block_word_on(conn: &mut SqliteConnection, txid: &str) 
         .fetch_one(&mut *conn)
         .await?;
     if held_by_a_block {
+        // It is no new word: it stands from when a node was first heard.
+        let first = format!("SELECT {}", first_node_word("?1"));
+        let first: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(first))
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?;
         record_take_on(conn, txid, REPLACED_BLOCK, BROADCAST_STATUS_SEEN).await?;
+        sqlx::query(
+            "UPDATE broadcast_seen SET seen_at = COALESCE(datetime(?1, 'unixepoch'), seen_at) \
+             WHERE txid = ?2 AND provider = ?3",
+        )
+        .bind(first)
+        .bind(txid)
+        .bind(REPLACED_BLOCK)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }

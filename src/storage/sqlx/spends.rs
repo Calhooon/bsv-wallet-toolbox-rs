@@ -36,7 +36,8 @@ pub(crate) const NO_TRANSACTION: &str =
 pub(crate) struct Member {
     pub txid: Option<String>,
     pub status: String,
-    /// `completed` on a proof this store checked.
+    /// `completed` on a proof this store checked; or `failed`, and a proof of
+    /// it checked since, one the store keeps for later (`beaten`) included.
     pub proven: bool,
 }
 
@@ -144,14 +145,16 @@ const NAMES: &str = "names:";
 
 /// The transactions of the user `?1` the index names at the coins `?2`
 /// (`[txid, vout]` each), by the coin's place, then the actions not signed
-/// that name one: but for one that is `failed` and that nothing was built on,
-/// by the index or a coin's row, which spends nothing.
+/// that name one: but for one that is `failed`, with no proof checked here, and
+/// that nothing was built on, by the index or a coin's row, which spends
+/// nothing.
 const AT_COINS_SQL: &str = "\
     SELECT c.key, t.transaction_id, 1 AS signed FROM json_each(?2) c \
       CROSS JOIN tx_inputs i ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
       CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
       WHERE i.vin IS NOT NULL AND +t.user_id = ?1 \
         AND (t.status <> 'failed' \
+             OR EXISTS (SELECT 1 FROM proof_root_checks c WHERE c.txid = t.txid) \
              OR EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = lower(t.txid)) \
              OR EXISTS (SELECT 1 FROM outputs o \
                         WHERE o.transaction_id = t.transaction_id AND +o.spent_by IS NOT NULL)) \
@@ -191,6 +194,7 @@ pub(crate) async fn record_named_on(
 /// at has the statement prepared again at every call.
 fn line_sql() -> String {
     let proven = super::held_receipts::checked_proof_condition("t.txid");
+    let checked = super::beaten::proof_checked("t.txid");
     let opened = "JOIN transactions m ON m.transaction_id = line.id \
                   AND (+m.status <> 'completed' OR (?2 AND line.maker IS NULL))";
     format!(
@@ -207,7 +211,8 @@ fn line_sql() -> String {
              CROSS JOIN outputs o ON o.transaction_id = m.transaction_id \
              WHERE +o.spent_by IS NOT NULL) \
          SELECT line.maker, line.vout, t.transaction_id AS id, t.txid, t.status, \
-                t.status = 'completed' AND {proven} AS proven \
+                CASE t.status WHEN 'completed' THEN {proven} WHEN 'failed' THEN {checked} \
+                  ELSE 0 END AS proven \
          FROM line CROSS JOIN transactions t ON t.transaction_id = line.id"
     )
 }
