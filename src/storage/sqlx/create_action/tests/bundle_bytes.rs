@@ -5,7 +5,7 @@
 
 use super::super::*;
 use super::bundle_shapes::*;
-use super::{assemble_input_beef, split_txid_only_entries, AssemblyTrackers};
+use super::{assemble_input_beef, change_coin_gap, split_txid_only_entries, AssemblyTrackers};
 use crate::storage::sqlx::create_action::gathered::one_at_a_time;
 use crate::storage::sqlx::create_action::inputs::ExtendedInput;
 use bsv_rs::primitives::{sha256, sha256d};
@@ -266,4 +266,44 @@ a_bundle_holds_what_one_proof_at_a_time_gives_it! {
     a_copy_written_as_its_hash: CopyWritten,
     roots_of_one_block_that_do_not_compute: OneNoRoot,
     paths_of_one_block_that_disagree: Disagree,
+}
+
+/// Where the walk refuses and the bundle could not be built either, the walk's
+/// refusal is the call's, as it was when nothing was built after the walk.
+#[tokio::test]
+async fn a_refusal_of_the_walk_stands_ahead_of_one_of_the_build() {
+    let (store, mut coins) = received(40, Shape::OwnHeights).await;
+    let whole = assembled(&store.storage, &[], &coins, None, false, false);
+    one_at_a_time::BUILD_REFUSED.set(true);
+    let built = whole.await.unwrap_err().to_string();
+    // The last coin's transaction is not in the store.
+    let gone = text(&sha256d(b"not stored"));
+    coins.push(change_input(gone.clone()));
+    let refused = async |coins: &[AllocatedChangeInput]| {
+        let answer = assembled(&store.storage, &[], coins, None, false, false).await;
+        answer.unwrap_err().to_string()
+    };
+    let both = refused(&coins).await;
+    let mut conn = store.storage.pool().acquire().await.unwrap();
+    let mut queue: Vec<_> = coins.iter().map(|coin| (coin.txid.clone(), 0)).collect();
+    let (mut beef, mut walked) = (Beef::new(), HashSet::new());
+    let (tracker, storage) = (None, None);
+    let by_walk = beef_bfs_walk(
+        &mut conn,
+        None,
+        &mut beef,
+        &mut queue,
+        &mut walked,
+        storage,
+        tracker,
+    );
+    let by_walk = by_walk.await.unwrap_err().to_string();
+    let gap = change_coin_gap(&mut conn, None, None, &gone).await.unwrap();
+    one_at_a_time::BUILD_REFUSED.set(false);
+    let walk_alone = refused(&coins).await;
+    assert!(built.contains("the build is refused"), "{built}");
+    assert!(walk_alone.contains(&gone), "{walk_alone}");
+    assert_eq!(both, walk_alone);
+    assert_eq!(by_walk, walk_alone);
+    assert_eq!(gap.unwrap().missing(), [gone]);
 }

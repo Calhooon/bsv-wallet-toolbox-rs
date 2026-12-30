@@ -135,8 +135,11 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         None,
     )
     .await;
-    *beef = gathered.build()?;
-    walked
+    // The walk's own refusal ahead of the build's.
+    let built = gathered.build();
+    walked?;
+    *beef = built?;
+    Ok(())
 }
 
 /// `beef_bfs_walk`, the bundles it left out for want of the tracker's answer

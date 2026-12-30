@@ -234,8 +234,14 @@ pub(super) async fn assemble_input_beef(
         Some(&mut unread),
     )
     .await;
-    let mut beef = gathered.build()?;
-    walked.map_err(|refusal| fault_for_refusal(refusal, &beef, &unread, &root_txids))?;
+    let mut beef = match (walked, gathered.build()) {
+        (Ok(()), built) => built?,
+        (Err(refusal), Ok(beef)) => {
+            return Err(fault_for_refusal(refusal, &beef, &unread, &root_txids));
+        }
+        // The walk's refusal came first, and is the call's.
+        (Err(refusal), Err(_)) => return Err(refusal),
+    };
 
     // One root transaction plus only its recursive proof dependencies: drop
     // everything a merged BEEF dragged along that no root reaches through an
@@ -689,16 +695,18 @@ pub(super) async fn change_coin_gap(
         Some(&mut unread),
     )
     .await;
-    let mut beef = gathered.build()?;
-    match walked {
-        Ok(()) => {}
+    let mut beef = match (walked, gathered.build()) {
+        (Ok(()), built) => built?,
         // The coin's own transaction is not stored.
-        Err(Error::TransactionError(_)) => {
-            let fault = fault_for_unread(&beef, &unread, &roots);
+        (Err(Error::TransactionError(_)), built) => {
+            let fault = built
+                .ok()
+                .and_then(|b| fault_for_unread(&b, &unread, &roots));
             return gap(roots.to_vec(), fault);
         }
-        Err(e) => return Err(fault_for_refusal(e, &beef, &unread, &roots)),
-    }
+        (Err(e), Ok(beef)) => return Err(fault_for_refusal(e, &beef, &unread, &roots)),
+        (Err(e), Err(_)) => return Err(e),
+    };
     prune_beef_to_roots(&mut beef, &roots)?;
     // Judged in the order `to_binary` writes, as the assembly above is.
     beef.sort_txs();

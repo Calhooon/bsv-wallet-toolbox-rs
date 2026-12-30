@@ -305,6 +305,10 @@ impl Parts {
     /// The paths first, then each entry by the path it took, so that the
     /// library looks for none.
     fn build(self) -> Result<Beef> {
+        #[cfg(test)]
+        if one_at_a_time::BUILD_REFUSED.get() {
+            return Err(crate::Error::Internal("the build is refused".into()));
+        }
         let folded = self.blocks.into_iter().map(Block::fold);
         let paths = folded.collect::<Result<Vec<_>>>()?;
         // A txid alone names no path as it is added: up to the last such, the
@@ -636,6 +640,8 @@ pub(super) mod one_at_a_time {
         /// [`super::MERGED_PATHS`].
         pub(in super::super) static MERGED_PATHS: Cell<usize> =
             const { Cell::new(super::MERGED_PATHS) };
+        /// Every bundle gathered apart is refused as it is built.
+        pub(in super::super) static BUILD_REFUSED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// `run` with the first `few` paths and entries merged as they come.
