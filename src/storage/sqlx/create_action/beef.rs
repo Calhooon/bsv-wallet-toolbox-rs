@@ -744,13 +744,18 @@ pub(super) async fn change_coin_gap(
                 .and_then(|b| fault_for_unread(&b, &unread, &roots));
             return gap(roots.to_vec(), fault);
         }
-        (Err(e), Ok(beef)) => {
-            return match fault_for_refusal(e, &beef, &unread, &roots) {
-                Error::FailedAncestor { txid } => stands_on(txid),
-                other => Err(other),
-            }
+        // Over a failed payment, or come to its row only for want of the
+        // tracker's answer: another coin may pay either way.
+        (Err(Error::FailedAncestor { txid }), built) => {
+            let fault = built
+                .ok()
+                .and_then(|b| fault_for_unread(&b, &unread, &roots));
+            return match fault {
+                Some(fault) => gap(roots.to_vec(), Some(fault)),
+                None => stands_on(txid),
+            };
         }
-        (Err(e), Err(_)) => return Err(e),
+        (Err(e), _) => return Err(e),
     };
     prune_beef_to_roots(&mut beef, &roots)?;
     let proofs = Proofs { writer, tracker };

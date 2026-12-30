@@ -262,7 +262,7 @@ fn bundled_parent(
 ) -> (Transaction, u32) {
     let lock = LockingScript::from_hex("7551").unwrap();
     let source = format!("{:064x}", 76 + tag);
-    let parent = spending(&[&source], 100_000, lock);
+    let parent = spending(&[&source], 300_000, lock);
     (parent, above_genesis(wallet, tag))
 }
 
@@ -288,7 +288,7 @@ async fn bundled_parent_scene(
 ) -> (String, String, u32) {
     let (parent, height) = bundled_parent(wallet, 1);
     let lock = LockingScript::from_binary(&own_lock(wallet)).unwrap();
-    let coin = spending(&[&parent.id()], 100_000, lock);
+    let coin = spending(&[&parent.id()], 200_000, lock);
     let (parent_txid, txid) = (parent.id(), coin.id());
     let mut bundle = bundle_of(&[(parent, height)]);
     bundle.merge_raw_tx(coin.to_binary(), None).unwrap();
@@ -451,6 +451,19 @@ async fn create_answers_a_fault_for_a_named_coin_with_a_bundled_root() {
     assert!(message.contains(&format!("fetches none: [{parent}]")));
 }
 
+/// The wallet's own row of `parent`, `failed`.
+async fn the_parent_failed(wallet: &Wallet<StorageSqlx, MockWalletServices>, parent: &str) {
+    sqlx::query(
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, description, txid) \
+         VALUES (?, 'failed', 'the-parent', 1, 0, 'the parent, ended', ?)",
+    )
+    .bind(wallet.user_id)
+    .bind(parent)
+    .execute(wallet.storage().writer())
+    .await
+    .unwrap();
+}
+
 /// The parent's own row reads `failed` while the bundle proves it: with the
 /// headers silent that row is reached only because the proof was not read.
 /// Refuted, the coin stands on the failed payment and is left out of the pick.
@@ -458,15 +471,7 @@ async fn create_answers_a_fault_for_a_named_coin_with_a_bundled_root() {
 async fn create_answers_a_fault_for_a_bundled_root_over_a_failed_row() {
     let (_dir, wallet) = wallet().await;
     let (_, parent, height) = bundled_parent_scene(&wallet, true).await;
-    sqlx::query(
-        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, description, txid) \
-         VALUES (?, 'failed', 'the-parent', 1, 0, 'the parent, ended', ?)",
-    )
-    .bind(wallet.user_id)
-    .bind(&parent)
-    .execute(wallet.storage().writer())
-    .await
-    .unwrap();
+    the_parent_failed(&wallet, &parent).await;
     let silent = Err(ChainTrackerError::Other("unavailable".into()));
     let error = refused(&wallet, &payment(1_000), [silent], height).await;
     assert!(matches!(error, bsv_rs::Error::WalletFault(_)), "{error:?}");
@@ -475,4 +480,54 @@ async fn create_answers_a_fault_for_a_bundled_root_over_a_failed_row() {
         panic!("expected a refusal, got {error:?}");
     };
     assert!(message.starts_with("Insufficient funds: "), "{message}");
+}
+
+/// Headers that do not answer for one height, and hold every other root.
+struct SilentAt(u32);
+
+#[async_trait::async_trait]
+impl ChainTracker for SilentAt {
+    async fn is_valid_root_for_height(&self, _root: &str, height: u32) -> Answer {
+        match height == self.0 {
+            true => Err(ChainTrackerError::Other("unavailable".into())),
+            false => Ok(true),
+        }
+    }
+
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(880_000)
+    }
+}
+
+/// A coin whose proof nobody could look up is left out of the pick, whether or
+/// not its parent's own row reads `failed`: of three coins the one that alone
+/// covers the action is picked first, and the other two pay.
+#[tokio::test]
+async fn create_pays_from_another_coin_where_a_bundled_root_is_unanswered() {
+    for ended in [false, true] {
+        let (_dir, wallet) = wallet().await;
+        let (outpoint, parent, height) = bundled_parent_scene(&wallet, true).await;
+        if ended {
+            the_parent_failed(&wallet, &parent).await;
+        }
+        for tag in [2, 3] {
+            fund_tagged(&wallet, &own_lock(&wallet), tag).await;
+        }
+        // As a payment of the wallet's own: one received is picked last.
+        let store = wallet.storage();
+        let own = "UPDATE transactions SET is_outgoing = 1 WHERE status = 'unproven'";
+        sqlx::query(own).execute(store.writer()).await.unwrap();
+        store.set_chain_tracker(Arc::new(SilentAt(height))).await;
+        let made = wallet
+            .create_action(payment(150_000), Some(ORIGINATOR))
+            .await;
+        made.unwrap_or_else(|e| panic!("{ended}: {e}"));
+        let taken = "SELECT spent_by IS NOT NULL FROM outputs WHERE txid || '.' || vout = ?";
+        let taken: bool = sqlx::query_scalar(taken)
+            .bind(&outpoint)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(!taken, "{ended}");
+    }
 }
