@@ -23,9 +23,10 @@ impl StorageSqlx {
     /// given one below its proof carries the rule's label.
     ///
     /// The claim is the guarded `UPDATE` (`spendable = 1 AND spent_by IS
-    /// NULL`), not the read: two callers never allocate the same coin. A
-    /// candidate another caller took between the read and the claim is
-    /// skipped and the next one is read.
+    /// NULL`), not the read: two callers never allocate the same coin. It asks
+    /// the received rule again, in its own write. A candidate another caller
+    /// took between the read and the claim, or which the rule no longer gives
+    /// on the ground it was picked on, is skipped and the next one is read.
     ///
     /// # Arguments
     /// * `user_id` - The user who owns the outputs
@@ -52,11 +53,12 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let rule = self.unnamed_rule().await?;
-        let (received, received_last) = (rule.offered_clause(), rule.received_last());
         let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
-        let base_query = format!(
-            r#"
+        loop {
+            let rule = self.unnamed_rule().await?;
+            let (received, received_last) = (rule.offered_clause(), rule.received_last());
+            let base_query = format!(
+                r#"
             SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, o.txid, o.vout,
                    o.satoshis, o.locking_script, o.script_length, o.script_offset,
                    o.type, o.provided_by, o.purpose, o.output_description, o.sequence_number,
@@ -81,10 +83,8 @@ impl StorageSqlx {
               CASE WHEN o.satoshis >= ? THEN o.satoshis ELSE -o.satoshis END
             LIMIT 1
             "#
-        );
-
-        loop {
-            let Some(row) = sqlx::query(sqlx::AssertSqlSafe(base_query.as_str()))
+            );
+            let Some(row) = sqlx::query(sqlx::AssertSqlSafe(base_query))
                 .bind(user_id)
                 .bind(basket_id)
                 .bind(transaction_id)
@@ -137,14 +137,21 @@ impl StorageSqlx {
             };
 
             // Claim the output (allocated to this transaction) only if it is
-            // still free: the read above holds no lock.
+            // still free, and still the action's by the rule, below its proof
+            // or not as it was picked: the read above holds no lock.
             let mut write = self.of_user(user_id).write_tx().await?;
-            let claimed = sqlx::query(
+            let rule = ReceivedRule::read_on(&mut write, NAMES_THE_RULE).await?;
+            let claimed = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE outputs SET spendable = 0, spent_by = ? \
-                 WHERE output_id = ? AND spendable = 1 AND spent_by IS NULL",
-            )
+                 WHERE output_id = ? AND spendable = 1 AND spent_by IS NULL \
+                 AND EXISTS (SELECT 1 FROM transactions t \
+                     WHERE t.transaction_id = outputs.transaction_id \
+                     AND {RECEIVED_BELOW_PROOF} = ? {})",
+                rule.offered_clause()
+            )))
             .bind(transaction_id)
             .bind(output_id)
+            .bind(received)
             .execute(&mut *write)
             .await?
             .rows_affected();
@@ -214,6 +221,7 @@ impl StorageSqlx {
 #[cfg(test)]
 mod tests {
     use super::super::{Arc, StorageSqlx, Utc, WalletStorageWriter};
+    use sqlx::{Connection, SqliteConnection};
 
     /// Review F7 of bsv-wallet-cli #44: the public `allocate_change_input`
     /// read on the reader and wrote on the writer with no guard, so two
@@ -315,6 +323,156 @@ mod tests {
                     .unwrap();
             assert_eq!(spent_by, Some(spender));
         }
+    }
+
+    /// The rule is asked again as the coin is claimed. Between the read that
+    /// picks a received coin and its claim another connection's change is
+    /// committed: the coin is claimed only where the rule still gives it, on
+    /// the same ground, and else the pick goes on to the next one.
+    #[tokio::test]
+    async fn a_received_coin_the_rule_no_longer_gives_is_not_claimed() {
+        const PROOF_GONE: &str = "UPDATE transactions SET status = 'unproven' \
+                                  WHERE reference = 'first'";
+        const NODE_WORD: &str = "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+                                 VALUES (printf('%064d', 1), 'a node', 'seen', CURRENT_TIMESTAMP)";
+        const OF_THE_FORM: &str = "INSERT INTO monitor_state (key, value, updated_at) \
+             VALUES ('confiscation:' || printf('%064d', 1), 1, CURRENT_TIMESTAMP)";
+        const WAITS_FOR_PROOFS: &str = "INSERT INTO monitor_state (key, value, updated_at) \
+                                        VALUES ('received_take', 2, CURRENT_TIMESTAMP)";
+        // Before the read, between it and the claim, and the coin claimed with
+        // whether the action carries the rule's label then.
+        type Cell = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            (i64, bool),
+        );
+        let cells: [Cell; 8] = [
+            ("proven", &[], &[], (1, false)),
+            ("its proof taken back", &[], &[PROOF_GONE], (2, false)),
+            (
+                "its proof taken back, a node holds it",
+                &[NODE_WORD],
+                &[PROOF_GONE],
+                (2, false),
+            ),
+            ("unproven", &[PROOF_GONE, NODE_WORD], &[], (1, true)),
+            (
+                "found to be of the form",
+                &[PROOF_GONE, NODE_WORD],
+                &[OF_THE_FORM],
+                (2, false),
+            ),
+            (
+                "of the form, its proof taken back",
+                &[NODE_WORD, OF_THE_FORM],
+                &[PROOF_GONE],
+                (2, false),
+            ),
+            (
+                "the store asks for proofs",
+                &[PROOF_GONE, NODE_WORD],
+                &[WAITS_FOR_PROOFS],
+                (2, false),
+            ),
+            (
+                "proven, the store asks for proofs",
+                &[],
+                &[WAITS_FOR_PROOFS],
+                (1, false),
+            ),
+        ];
+        for (name, before, between, claimed) in cells {
+            // A coin of the first received payment, and of a proven one that
+            // is picked after it.
+            let (dir, storage, user, basket) = two_received_coins().await;
+            if before.contains(&PROOF_GONE) {
+                // A proven coin is picked first: that one comes free later.
+                sqlx::query("UPDATE outputs SET spendable = 0 WHERE satoshis = 2000")
+                    .execute(storage.writer())
+                    .await
+                    .unwrap();
+            }
+            for sql in before {
+                sqlx::query(*sql).execute(storage.writer()).await.unwrap();
+            }
+            let file = format!("sqlite:{}", dir.path().join("claim.db").display());
+            let mut other = SqliteConnection::connect(&file).await.unwrap();
+
+            // The claim waits for the writer: the read is over.
+            let writer = storage.writer().acquire().await.unwrap();
+            let call = storage.allocate_change_input(user, basket, 1_000, false, 3);
+            tokio::pin!(call);
+            let waits = tokio::time::timeout(std::time::Duration::from_millis(400), &mut call);
+            assert!(waits.await.is_err(), "{name}");
+            for sql in between {
+                sqlx::query(*sql).execute(&mut other).await.unwrap();
+            }
+            sqlx::query("UPDATE outputs SET spendable = 1 WHERE spent_by IS NULL")
+                .execute(&mut other)
+                .await
+                .unwrap();
+            drop(writer);
+
+            let coin = call.await.unwrap().unwrap();
+            let labelled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tx_labels_map)")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+            assert_eq!((coin.transaction_id, labelled), claimed, "{name}");
+            let held: Vec<i64> = sqlx::query_scalar(
+                "SELECT transaction_id FROM outputs WHERE spendable = 0 AND spent_by = 3",
+            )
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+            assert_eq!(held, [claimed.0], "{name}");
+        }
+    }
+
+    /// A store on a file with two received payments, both proven, a coin of
+    /// 1,000 and one of 2,000, and the action, the third, that asks for one.
+    async fn two_received_coins() -> (tempfile::TempDir, StorageSqlx, i64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claim.db");
+        let storage = StorageSqlx::open(&path.to_string_lossy()).await.unwrap();
+        storage.migrate("claim", &"0".repeat(64)).await.unwrap();
+        storage.make_available().await.unwrap();
+        let (user, _) = storage.find_or_insert_user(&"a".repeat(66)).await.unwrap();
+        let user = user.user_id;
+        let basket = storage.find_or_create_default_basket(user).await.unwrap();
+        let basket = basket.basket_id;
+        sqlx::query(
+            "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, \
+             satoshis, version, lock_time, description, txid, created_at, updated_at) \
+             SELECT column1, ?, column2, column3, column4, 0, 1, 0, 'claim', \
+             printf('%064d', column1), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
+             FROM (VALUES (1, 'completed', 'first', 0), (2, 'completed', 'second', 0), \
+             (3, 'unsigned', 'action', 1))",
+        )
+        .bind(user)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO action_records (transaction_id, over_unproven) VALUES (1, 0), (2, 0)",
+        )
+        .execute(storage.writer())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, \
+             locking_script, txid, type, spendable, change, provided_by, purpose, \
+             derivation_prefix, derivation_suffix, output_description, created_at, updated_at) \
+             SELECT user_id, transaction_id, ?, 0, 1000 * transaction_id, X'51', txid, 'P2PKH', \
+             1, 1, 'storage', 'receive', 'prefix', 'suffix', 'claim', created_at, updated_at \
+             FROM transactions WHERE transaction_id < 3",
+        )
+        .bind(basket)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+        (dir, storage, user, basket)
     }
 
     /// A row that holds no amount is not offered and not counted.
