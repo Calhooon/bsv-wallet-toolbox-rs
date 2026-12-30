@@ -150,8 +150,11 @@ impl WithheldOnce {
     /// payment ended, or waits, which it does too where what it is built on
     /// does. One the store holds nothing of is asked about by what it is built
     /// on itself, as `brought`, the caller's bundle, has it, no further than
-    /// one that is proven there. One whose proof the store checked, with a row
-    /// or with none, needs nothing of what it was built on, and bars nothing.
+    /// one that is proven there; and by who in the store spends a coin that it,
+    /// or one of those, spends too: a mined one, and it is never mined itself;
+    /// one that is offered, and it waits as a payment beside that one does. One
+    /// whose proof the store checked, with a row or with none, needs nothing of
+    /// what it was built on, and bars nothing.
     ///
     /// Read for all of them at once, in as many statements for one coin as for
     /// many and however long what they are built on is.
@@ -168,16 +171,19 @@ impl WithheldOnce {
         self.read(conn, user_id).await?;
         let withheld = self.judged.as_ref().map(|judged| &judged.withheld);
         let mut held = held_on(conn, user_id, &named, withheld).await?;
-        let new = named.into_iter().filter(|txid| !held.contains_key(txid));
-        let brought = brought_below(brought, new.collect());
-        // Those they are built on, most of which are nothing's of the store.
+        let new = named.iter().filter(|txid| !held.contains_key(*txid));
+        let brought = brought_below(brought, new.cloned().collect());
+        // And what these are built on.
         let below = brought.values().flatten().map(|(maker, _)| maker.clone());
         held.extend(held_on(conn, user_id, &below.collect(), withheld).await?);
-        Ok(Bars {
+        let mut bars = Bars {
             held,
             brought,
             clear: HashSet::new(),
-        })
+        };
+        let beside = bars.spent_beside(conn, user_id, named, withheld).await?;
+        bars.held.extend(beside);
+        Ok(bars)
     }
 
     /// The action `id` was made over coins this pass offered, and is not
@@ -204,8 +210,11 @@ impl WithheldOnce {
 pub(crate) enum Barred {
     /// This payment, its maker or one that is built on, ended.
     Ended(String),
-    /// Its maker is withheld.
+    /// Its maker is withheld, or would be if the store held it.
     Waits,
+    /// This coin, which its maker or one that is built on spends, is spent by
+    /// this other one, which is mined.
+    Spent(Outpoint, String),
 }
 
 /// What bars the coins an action names, by their makers.
@@ -220,6 +229,76 @@ pub(crate) struct Bars {
 }
 
 impl Bars {
+    /// Those of the caller's bundle that `named` are built on, themselves among
+    /// them, and that the store holds nothing of: why each that spends a coin
+    /// another of the store spends bars what is built on it. No more is asked
+    /// where none spends a coin.
+    async fn spent_beside(
+        &self,
+        conn: &mut SqliteConnection,
+        user_id: i64,
+        named: BTreeSet<String>,
+        withheld: Option<&BTreeMap<i64, Option<i64>>>,
+    ) -> Result<Vec<(String, Option<Barred>)>> {
+        let mut by_coin: BTreeMap<&Outpoint, Vec<&str>> = BTreeMap::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut next: Vec<&str> = named.iter().map(String::as_str).collect();
+        while let Some(txid) = next.pop() {
+            if self.held.contains_key(txid) || !seen.insert(txid) {
+                continue;
+            }
+            for coin in self.brought.get(txid).into_iter().flatten() {
+                by_coin.entry(coin).or_default().push(txid);
+                next.push(&coin.0);
+            }
+        }
+        let coins: Vec<Outpoint> = by_coin.keys().map(|coin| (*coin).clone()).collect();
+        if coins.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        ASKED.set(ASKED.get() + 1);
+        let proven = super::beaten::proven_at(conn, &coins).await?;
+        let mut mined: HashMap<Outpoint, String> = HashMap::new();
+        for (source, vout, by) in proven {
+            mined.insert((source, vout), by);
+        }
+        let mut spenders = spends::who_spends(conn, user_id, &coins, None).await?;
+        // An action not signed that spends a coin of the wallet's: its row says it.
+        for (at, input) in rows_at(conn, user_id, &coins).await?.rows {
+            let by = input.spent_by.filter(|_| input.held);
+            spenders[at].extend(by.map(|transaction_id| spends::Spender {
+                transaction_id,
+                mined: false,
+                signed: false,
+            }));
+        }
+        let mut barred = Vec::new();
+        for ((coin, by), spenders) in by_coin.into_iter().zip(spenders) {
+            let mut winner = mined.remove(coin);
+            if let (None, Some(first)) = (&winner, spenders.iter().find(|by| by.mined)) {
+                winner = sqlx::query_scalar(
+                    "SELECT lower(txid) FROM transactions WHERE transaction_id = ?",
+                )
+                .bind(first.transaction_id)
+                .fetch_one(&mut *conn)
+                .await?;
+            }
+            let offered = |by: &spends::Spender| {
+                !withheld.is_some_and(|withheld| withheld.contains_key(&by.transaction_id))
+            };
+            let why = match winner {
+                Some(winner) => Barred::Spent(coin.clone(), winner),
+                None if spenders.iter().any(offered) => Barred::Waits,
+                None => continue,
+            };
+            barred.extend(by.iter().map(|txid| (txid.to_string(), Some(why.clone()))));
+        }
+        // Of one that both bar, that it is never mined.
+        barred.sort_by_key(|(_, why)| matches!(why, Some(Barred::Spent(..))));
+        Ok(barred)
+    }
+
     /// Why no action is built over a coin of `txid`, one of those asked of.
     pub fn of(&mut self, txid: &str) -> Option<Barred> {
         let mut seen: HashSet<&str> = HashSet::new();

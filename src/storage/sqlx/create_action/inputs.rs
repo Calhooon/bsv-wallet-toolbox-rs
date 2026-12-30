@@ -134,8 +134,19 @@ pub(super) async fn validate_and_extend_inputs(
             // A failed creator's output is a phantom, whatever its flag says
             // (bsv-wallet-toolbox-rs #42 point 4).
             let barred = bars.of(&txid);
-            if let Some(Barred::Ended(txid)) = barred {
-                return Err(Error::FailedAncestor { txid });
+            match &barred {
+                Some(Barred::Ended(txid)) => {
+                    let txid = txid.clone();
+                    return Err(Error::FailedAncestor { txid });
+                }
+                Some(Barred::Spent((source, at), by)) => {
+                    return Err(Error::ValidationError(format!(
+                        "inputs[{i}]: output {txid}.{vout} is not spendable: the input \
+                         {source}.{at} of its transaction, or of one it is built on, \
+                         is spent by {by}, which is mined"
+                    )));
+                }
+                Some(Barred::Waits) | None => {}
             }
             if let Some(ref out) = output {
                 if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
