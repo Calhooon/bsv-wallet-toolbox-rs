@@ -280,7 +280,8 @@ mod arcade_reduced {
         let mut server = mockito::Server::new_async().await;
         let single = server
             .mock("POST", "/tx")
-            .with_status(465)
+            // Arcade writes its verdicts as a 400 with the code in the body.
+            .with_status(400)
             .with_header("content-type", "application/json")
             .with_body(r#"{"status":465,"title":"Fee too low","detail":"The fees are too low"}"#)
             .expect(1)
@@ -297,7 +298,7 @@ mod arcade_reduced {
         single.assert_async().await;
         batch.assert_async().await;
         assert_eq!(result.status, "error");
-        assert_eq!(result.txid_results[0].status, "465");
+        assert_eq!(result.txid_results[0].status, "400");
         assert!(delivery.reduced);
         assert!(
             !delivery.fallback_full,
@@ -1289,7 +1290,10 @@ mod arcade_stale_probe {
             .mock("GET", format!("/tx/{}", c.a).as_str())
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(tx_info(&c.a, "REJECTED"))
+            .with_body(format!(
+                r#"{{"txid":"{}","txStatus":"REJECTED","status":467}}"#,
+                c.a
+            ))
             // The probe, then the member read after the accepted batch.
             .expect(2)
             .create_async()

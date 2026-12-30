@@ -297,8 +297,11 @@ Broadcasts transactions waiting to be sent.
 #### ArcadeEventsTask
 
 `apply_event` serves the SSE and webhook paths. The SEEN, IN_BLOCK
-(`STUMP_PROCESSING`) and MINED arms all call
-`mark_transaction_seen_on_network_by`. A frame that says the network has
+(`STUMP_PROCESSING`) and MINED arms all take
+`mark_transaction_seen_on_network_by`'s write. Every word reaches the store
+whole, through `MonitorStorage::hear_pushed_word`, which also keeps it on the
+record of what each service said (#1094); a `reorg_unmined` alone is not
+passed on. A frame that says the network has
 seen or mined a transaction is a take: the SQLx implementation asks the
 competitor lookup before the writer (`competitor_check`), then applies it
 through the one take write (`competitor_proof::apply_take_on`) in one

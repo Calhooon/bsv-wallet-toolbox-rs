@@ -66,16 +66,17 @@ async fn status_reads(server: &mut mockito::ServerGuard, word: Word) -> mockito:
         "GET",
         mockito::Matcher::Regex(r"^/tx/[0-9a-f]{64}$".to_string()),
     );
-    let tx_status = match word {
-        Word::Accepting => "ACCEPTED_BY_NETWORK",
-        Word::Refusing => "REJECTED",
+    let (tx_status, code) = match word {
+        Word::Accepting => ("ACCEPTED_BY_NETWORK", 200),
+        // With the rule it broke: a refusal that names none is no verdict.
+        Word::Refusing => ("REJECTED", 467),
         Word::Failing => return mock.with_status(500).create_async().await,
     };
     mock.with_status(200)
         .with_header("content-type", "application/json")
         .with_body_from_request(move |req| {
             let txid = req.path().trim_start_matches("/tx/");
-            format!(r#"{{"txid":"{txid}","txStatus":"{tx_status}"}}"#).into_bytes()
+            format!(r#"{{"txid":"{txid}","txStatus":"{tx_status}","status":{code}}}"#).into_bytes()
         })
         .create_async()
         .await

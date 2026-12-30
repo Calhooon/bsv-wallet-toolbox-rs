@@ -11,7 +11,9 @@ use serde::{Deserializer, Serialize};
 
 use super::*;
 use crate::services::already_known_tests::one;
-use crate::services::post_answer::{PostAnswer, PostAnswers, Said, StatusWord, TxAnswer};
+use crate::services::post_answer::{
+    ByIdAnswer, PostAnswer, PostAnswers, Said, StatusWord, TxAnswer,
+};
 use crate::services::provider_entry_tests::bundle;
 use crate::services::providers::arcade::Arcade;
 use crate::services::{mock_server, Chain, MockServer, WhatsOnChain};
@@ -605,4 +607,70 @@ fn any_services_stay_under_the_ceiling() {
     let four = largest(&names(&FOUR), i32::from(u16::MAX));
     assert_eq!((any, four), (26_369, 6_045));
     assert!(four <= CEILING);
+}
+
+/// A word heard outside a post: of a service on record alone, once, with what
+/// is kept of its posts as it was. What a service answers a question is no
+/// news but that it has it no more, or again, and never over a word that is
+/// newer than the question.
+#[test]
+fn a_word_heard_outside_a_post_joins_the_record_once() {
+    let txid = one().1;
+    let taken = json!({"kind": "taken", "at": minute(5)});
+    let record = |last: &Value| {
+        let service = json!({"out": minute(9), "postedAt": minute(4), "last": last,
+            "lastTake": taken});
+        json!({"notes": [], HEARD: {"Arcade": service}}).to_string()
+    };
+    let history = record(&taken);
+    let said =
+        |answer: &ByIdAnswer, n| HeardWord::of_question("ArcadeV2", &txid, answer, minute(n));
+    let gone = said(&ByIdAnswer::DoesNotHaveIt, 7);
+    let has = Said::of_status("RECEIVED", None, None, None);
+    let has = said(&ByIdAnswer::Says(has), 8);
+    let after = asked(&history, "ArcadeV2", &gone, minute(6)).unwrap();
+    assert_eq!(after, record(&json!({"kind": "notHere", "at": minute(7)})));
+    // Said again, asked of another, or older than the last word.
+    assert_eq!(asked(&after, "ArcadeV2", &gone, minute(8)), None);
+    assert_eq!(asked(&history, "WoC", &gone, minute(6)), None);
+    assert_eq!(asked(&history, "ArcadeV2", &gone, minute(4)), None);
+    // That it has it is news where it had it no more.
+    assert_eq!(asked(&history, "ArcadeV2", &has, minute(7)), None);
+    let again = asked(&after, "ArcadeV2", &has, minute(7)).unwrap();
+    let again: Value = serde_json::from_str(&again).unwrap();
+    assert_eq!(again[HEARD]["Arcade"]["last"], json!(has));
+
+    let word = |word, code, n| {
+        let said = Said::of_status(word, Some("why"), code, None);
+        HeardWord::of_status("ArcadeV2", &txid, &said, minute(n))
+    };
+    let first = pushed(&history, "ArcadeV2", &word("REJECTED", Some(465), 6)).unwrap();
+    assert_eq!(
+        pushed(&first, "ArcadeV2", &word("REJECTED", Some(465), 7)),
+        None
+    );
+    assert_eq!(
+        pushed(&history, "TaalArcBeef", &word("REJECTED", Some(465), 6)),
+        None
+    );
+    let second = pushed(&first, "ArcadeV2", &word("REJECTED", Some(461), 8)).unwrap();
+    let kept = &read(&serde_json::from_str(&second).unwrap())["Arcade"];
+    assert_eq!(kinds(kept), [Some(FeeOrPolicy), Some(Invalid), Some(Taken)]);
+    assert_eq!(
+        (kept.out, kept.posted_at),
+        (Some(minute(9)), Some(minute(4)))
+    );
+    // No record, no object, and a record in no form of ours.
+    for none in [
+        "",
+        "{}",
+        "[]",
+        r#"{"heard":7}"#,
+        r#"{"heard":{"Arcade":7}}"#,
+    ] {
+        assert_eq!(
+            pushed(none, "ArcadeV2", &word("REJECTED", Some(465), 6)),
+            None
+        );
+    }
 }

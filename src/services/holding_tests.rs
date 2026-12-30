@@ -8,6 +8,7 @@
 
 use super::already_known_tests::one;
 use super::provider_entry_tests::bundle;
+use super::providers::arc::status_codes::is_rejection;
 use super::providers::arcade::Arcade;
 use super::{Arc, Bitails, Chain, Holding, PostTxResultForTxid, WhatsOnChain};
 use Holding::{DoesNotHold, Holds, NotKnown};
@@ -153,12 +154,6 @@ async fn bitails_says_whether_its_node_holds_it() {
     }
 }
 
-/// What the post record took for "keeps nothing" of ARC and Arcade before
-/// #1021: a definitive refusal that is no double-spend word.
-fn refused_before(entry: &PostTxResultForTxid) -> bool {
-    crate::storage::is_definitive_rejection(entry) && !entry.double_spend
-}
-
 /// ARC and Arcade, over every status word and every HTTP code each reads:
 /// "does not hold" is exactly the answer that freed a payment before, and
 /// "holds" every take, double-spend word and orphan word.
@@ -210,7 +205,11 @@ async fn arc_and_arcade_free_exactly_what_they_freed() {
             for entry in &post.txid_results {
                 let refused = entry.holding == DoesNotHold;
                 refusals += usize::from(refused);
-                assert_eq!(refused, refused_before(entry), "{name} {code} {entry:?}");
+                // Classic ARC's 400 is a request it could not read.
+                let by_code = is_rejection(u16::try_from(code).unwrap());
+                let unread = name == "arc" && code == 400;
+                let freed = (by_code && !unread) || holding == Some(DoesNotHold);
+                assert_eq!(refused, freed, "{name} {code} {entry:?}");
                 let holds = entry.is_success() || entry.double_spend || entry.orphan_mempool;
                 assert_eq!(entry.holding == Holds, holds, "{name} {code} {entry:?}");
                 if let Some(holding) = holding {
@@ -265,7 +264,10 @@ async fn a_members_own_status_says_the_same() {
             let of_a: Vec<_> = post.txid_results.iter().filter(|r| r.txid == b.a).collect();
             assert_eq!(of_a.len(), 1, "{word}: {post:?}");
             assert_eq!(of_a[0].holding, holding, "{word}: {post:?}");
-            assert_eq!(holding == DoesNotHold, refused_before(of_a[0]), "{word}");
+            // ARC's own word is a verdict with no code; Arcade's is none.
+            let definitive = crate::storage::is_definitive_rejection(of_a[0]);
+            let states = post.name == "arc" && holding == DoesNotHold;
+            assert_eq!(definitive && !of_a[0].double_spend, states, "{word}");
         }
     }
 }

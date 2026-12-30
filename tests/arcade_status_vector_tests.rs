@@ -121,6 +121,12 @@ fn report(what: &str, mismatches: Vec<String>, total: usize) {
     );
 }
 
+/// A `REJECTED` that gives no code states no rule: Arcade refused, and why is
+/// not said, so it is no verdict that ends a payment. The vector's word for
+/// the two is older; the file is shared byte for byte with the overlay, so
+/// the difference is stated here.
+const REJECTED_WITH_NO_CODE: [&str; 2] = ["submit_202_rejected", "submit_202_rejected_lower_case"];
+
 #[tokio::test]
 async fn every_arcade_submit_answer_is_judged_by_its_word_and_its_code() {
     let all = cases("submit");
@@ -129,6 +135,12 @@ async fn every_arcade_submit_answer_is_judged_by_its_word_and_its_code() {
         let name = case["name"].as_str().unwrap();
         let Some(expect) = case["expect"]["toolbox_arcade_submit"].as_str() else {
             continue;
+        };
+        let expect = if REJECTED_WITH_NO_CODE.contains(&name) {
+            assert_eq!(expect, "rejected", "the vector has moved: drop {name} here");
+            "service_error"
+        } else {
+            expect
         };
         let (beef, _child, txid) = one_tx_beef();
         let mut server = mockito::Server::new_async().await;

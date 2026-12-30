@@ -2,8 +2,15 @@
 // MonitorStorage Implementation
 // =============================================================================
 
-use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
+use crate::services::broadcast_memory::{
+    BROADCAST_STATUS_DOUBLE_SPEND, BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_SEEN,
+};
+use crate::services::post_answer::{Pushed, Said, StatusWord};
+use crate::storage::sent::HeardWord;
+use crate::storage::sqlx::heard;
+use crate::storage::sqlx::post_record::hear_on;
 
+use super::send_waiting::append_req_history_note;
 use super::{
     async_trait, Duration, HeaderTrackerState, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor,
     ProvenTxReqStatus, PurgeParams, PurgeResults, Result, ReviewStatusResult,
@@ -192,6 +199,74 @@ impl MonitorStorage for StorageSqlx {
         txid: &str,
         provider: &str,
     ) -> Result<bool> {
+        self.seen_by_push(txid, provider, None).await
+    }
+
+    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
+        self.mark_transaction_rejected_impl(txid, double_spend)
+            .await
+    }
+
+    async fn mark_transaction_rejected_by(
+        &self,
+        txid: &str,
+        provider: &str,
+        double_spend: bool,
+    ) -> Result<bool> {
+        let memory = if double_spend {
+            BROADCAST_STATUS_DOUBLE_SPEND
+        } else {
+            BROADCAST_STATUS_REJECTED
+        };
+        self.refused_by_push(txid, provider, (double_spend, memory), None)
+            .await
+    }
+
+    async fn hear_pushed_word(&self, txid: &str, provider: &str, said: &Said) -> Result<bool> {
+        let word = HeardWord::of_status(provider, txid, said, chrono::Utc::now());
+        match said.pushed() {
+            Pushed::Take => self.seen_by_push(txid, provider, Some(&word)).await,
+            Pushed::Refusal { conflict } => {
+                // `DOUBLE_SPEND_ATTEMPTED` alone says that both are kept.
+                let memory = match said.word {
+                    Some(StatusWord::DoubleSpend) => BROADCAST_STATUS_DOUBLE_SPEND,
+                    _ => BROADCAST_STATUS_REJECTED,
+                };
+                self.refused_by_push(txid, provider, (conflict, memory), Some(&word))
+                    .await
+            }
+            Pushed::Nothing => {
+                self.keep_pushed_word(txid, provider, &word).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
+        self.queue_competitors(txid, competitors).await.map(|_| ())
+    }
+
+    async fn ingest_push_proof(
+        &self,
+        txid: &str,
+        merkle_path: &[u8],
+        block_height: u32,
+        block_hash: &str,
+    ) -> Result<Option<ProofIngestOutcome>> {
+        self.ingest_push_proof_impl(txid, merkle_path, block_height, block_hash)
+            .await
+    }
+}
+
+/// What a pushed status writes, each in one store write that also keeps the
+/// `word` itself on the payment's record (`heard.rs`) where there is one.
+impl StorageSqlx {
+    async fn seen_by_push(
+        &self,
+        txid: &str,
+        provider: &str,
+        word: Option<&HeardWord>,
+    ) -> Result<bool> {
         // A frame that says the network has seen or mined the transaction is
         // a take, through the one write that applies a take
         // (`competitor_proof::apply_take_on`), and the frame's lift is ONE
@@ -207,6 +282,7 @@ impl MonitorStorage for StorageSqlx {
         // the request to `unmined` and every row of the txid neither
         // `failed` nor `completed` to `unproven`, and records the
         // provider's `seen` beside them.
+        let keeps = |history: &str| heard::pushed(history, provider, word?);
         let mut tx = self.write_tx().await?;
         let check = super::super::competitor_proof::recorded_check_on(&mut tx, txid).await?;
         let now = chrono::Utc::now();
@@ -233,6 +309,7 @@ impl MonitorStorage for StorageSqlx {
                 )
                 .await?;
             }
+            hear_on(&mut tx, txid, keeps).await?;
             super::commit(tx).await?;
             return Ok(false);
         }
@@ -245,6 +322,7 @@ impl MonitorStorage for StorageSqlx {
         )
         .await?;
         let recovered = failed > 0 && seen_counts_on(&mut tx, txid).await?.2 < failed;
+        hear_on(&mut tx, txid, keeps).await?;
         super::commit(tx).await?;
         let updated = applied == super::super::competitor_proof::TakeApplied::Applied
             && (rows > 0 || reqs > 0 || recovered);
@@ -256,16 +334,13 @@ impl MonitorStorage for StorageSqlx {
         Ok(updated)
     }
 
-    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
-        self.mark_transaction_rejected_impl(txid, double_spend)
-            .await
-    }
-
-    async fn mark_transaction_rejected_by(
+    /// `memory`: the word the broadcast memory keeps of the refusal.
+    async fn refused_by_push(
         &self,
         txid: &str,
         provider: &str,
-        double_spend: bool,
+        (double_spend, memory): (bool, &str),
+        word: Option<&HeardWord>,
     ) -> Result<bool> {
         // A broadcaster's word is a hint (bsv-stack-lean #66; its tracker
         // charter, section 2): `rejected` is the node's rules run locally
@@ -276,21 +351,18 @@ impl MonitorStorage for StorageSqlx {
         // and the proof task decide. A competitor the word names is queued
         // by `queue_competitor_proof_asks`. Until 0.7.4 the refusal was
         // final when no other source held the transaction (#357).
-        self.record_broadcast_status_quiet(
-            txid,
-            provider,
-            crate::services::broadcast_memory::BROADCAST_STATUS_REJECTED,
-        )
-        .await;
-        self.note_on_req_history(
-            txid,
-            serde_json::json!({
-                "when": chrono::Utc::now().to_rfc3339(),
-                "what": super::super::abort_recovery::REFUSAL_HINT,
-                "provider": provider,
-                "doubleSpend": double_spend,
-            }),
-        )
+        self.record_broadcast_status_quiet(txid, provider, memory)
+            .await;
+        let note = serde_json::json!({
+            "when": chrono::Utc::now().to_rfc3339(),
+            "what": super::super::abort_recovery::REFUSAL_HINT,
+            "provider": provider,
+            "doubleSpend": double_spend,
+        });
+        self.rewrite_req_history(txid, |history| {
+            let heard = word.and_then(|word| heard::pushed(history, provider, word));
+            append_req_history_note(heard.as_deref().unwrap_or(history), txid, note)
+        })
         .await?;
         tracing::warn!(
             txid = %txid,
@@ -302,21 +374,25 @@ impl MonitorStorage for StorageSqlx {
         Ok(false)
     }
 
-    async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
-        self.queue_competitors(txid, competitors).await.map(|_| ())
-    }
-
-    async fn ingest_push_proof(
-        &self,
-        txid: &str,
-        merkle_path: &[u8],
-        block_height: u32,
-        block_hash: &str,
-    ) -> Result<Option<ProofIngestOutcome>> {
-        self.ingest_push_proof_impl(txid, merkle_path, block_height, block_hash)
-            .await
+    /// A word that applies nothing: it is kept, and that alone. Read first,
+    /// so one that is no news takes no writer.
+    async fn keep_pushed_word(&self, txid: &str, provider: &str, word: &HeardWord) -> Result<()> {
+        let keeps = |history: &str| heard::pushed(history, provider, word);
+        let history: Option<String> = sqlx::query_scalar(
+            "SELECT history FROM proven_tx_reqs WHERE txid = ? AND status != 'completed'",
+        )
+        .bind(txid)
+        .fetch_optional(self.pool())
+        .await?;
+        if history.is_none_or(|history| keeps(&history).is_none()) {
+            return Ok(());
+        }
+        let mut tx = self.write_tx().await?;
+        hear_on(&mut tx, txid, keeps).await?;
+        super::commit(tx).await
     }
 }
+
 /// Of `txid`: its rows a take would lift, its requests a take would raise,
 /// its `failed` outgoing rows, which a take reads by their state
 /// (`abort_recovery`), and every row and request the store holds of it.

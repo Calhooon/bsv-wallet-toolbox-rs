@@ -39,13 +39,16 @@ use crate::services::broadcast_memory::{
     is_global_provider, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN,
 };
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
+use crate::services::post_answer::ByIdAnswer;
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
+use crate::storage::sent::HeardWord;
 use crate::storage::sqlx::beaten::beaten_condition;
+use crate::storage::sqlx::heard;
 use crate::storage::sqlx::held_receipts::{
     node_or_proof_condition, taken_condition, REPLACED_BLOCK,
 };
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
-use crate::storage::sqlx::post_record::PostStart;
+use crate::storage::sqlx::post_record::{hear_on, PostStart};
 use crate::storage::sqlx::process_action::AliveCheck;
 use crate::storage::sqlx::stored_rows::{get, readable};
 
@@ -311,6 +314,8 @@ impl Turn {
 /// The payments of one pass that are on the schedule, by txid.
 pub(super) struct ReaskPass {
     scheduled: HashMap<String, Scheduled>,
+    /// When the pass was made, ahead of what it asks.
+    made_at: DateTime<Utc>,
 }
 
 impl StorageSqlx {
@@ -385,7 +390,8 @@ impl StorageSqlx {
             };
             asked.extend(self.find_proven_tx_reqs(of_these).await?);
         }
-        Ok((asked, ReaskPass { scheduled }))
+        let made_at = turn.now;
+        Ok((asked, ReaskPass { scheduled, made_at }))
     }
 
     /// The requests, not taken by a node yet, of received payments that are
@@ -481,7 +487,8 @@ impl StorageSqlx {
                 heard.push((req.txid.as_str(), payment.before, payment.state));
             }
         }
-        self.write_reasks(&heard).await?;
+        let words = said_by_id(asked, answer, pass.made_at);
+        self.write_reasks(&heard, &words).await?;
         let offered = self
             .offer_absent(&mut pass.scheduled, absent, services)
             .await;
@@ -644,16 +651,24 @@ impl StorageSqlx {
         Ok(())
     }
 
-    /// Write each payment's new state, all in one write. Only the fields
+    /// Write each payment's new state, and beside them the `words` that the
+    /// record of what each service said keeps, all in one write. Only the fields
     /// that changed: a word pushed meanwhile stands. A request that left the
     /// schedule meanwhile is not touched.
-    async fn write_reasks(&self, states: &[(&str, Reasks, Reasks)]) -> Result<()> {
-        if states.is_empty() {
+    async fn write_reasks(
+        &self,
+        states: &[(&str, Reasks, Reasks)],
+        words: &[SaidById<'_>],
+    ) -> Result<()> {
+        if states.is_empty() && words.is_empty() {
             return Ok(());
         }
         let mut tx = self.write_tx().await?;
         for (txid, before, after) in states {
             patch_reasks_on(&mut tx, txid, &changed(before, after)?).await?;
+        }
+        for said in words {
+            hear_on(&mut tx, said.txid, |history| said.kept_in(history)).await?;
         }
         commit(tx).await
     }
@@ -698,6 +713,52 @@ impl StorageSqlx {
         patch_reasks_on(&mut tx, txid, &serde_json::json!({ "inBlock": true })).await?;
         super::commit(tx).await
     }
+}
+
+/// What one service answered to the pass, asked by the id.
+struct SaidById<'a> {
+    txid: &'a str,
+    instance: &'a str,
+    word: HeardWord,
+    /// The question was put after it.
+    asked: DateTime<Utc>,
+}
+
+impl SaidById<'_> {
+    /// `history` with the word on its record; `None` where nothing changes.
+    fn kept_in(&self, history: &str) -> Option<String> {
+        heard::asked(history, self.instance, &self.word, self.asked)
+    }
+}
+
+/// Of the answers each service gave of `reqs` by the id, those that are news
+/// on the record of their payment, as the pass read it. `made_at`: when the
+/// pass was made, ahead of its question.
+fn said_by_id<'a>(
+    reqs: &'a [TableProvenTxReq],
+    answer: &'a Result<GetStatusForTxidsResult>,
+    made_at: DateTime<Utc>,
+) -> Vec<SaidById<'a>> {
+    let histories: HashMap<&str, &str> = reqs
+        .iter()
+        .map(|req| (req.txid.as_str(), req.history.as_str()))
+        .collect();
+    let now = Utc::now();
+    let answers = answer.iter().flat_map(|answer| &answer.heard);
+    answers
+        .filter(|heard| heard.answer != ByIdAnswer::CannotSay)
+        .filter_map(|heard| {
+            let history = histories.get(heard.txid.as_str())?;
+            let word = HeardWord::of_question(&heard.instance, &heard.txid, &heard.answer, now);
+            let said = SaidById {
+                txid: &heard.txid,
+                instance: &heard.instance,
+                word,
+                asked: made_at,
+            };
+            said.kept_in(history).is_some().then_some(said)
+        })
+        .collect()
 }
 
 /// The fields of `after` that differ from `before`.

@@ -186,15 +186,16 @@ async fn arcade_refused_batch_is_a_fault_for_the_subject() {
     );
 }
 
-/// A refused `/tx` carried one transaction: its refusal, by its code.
+/// A refused `/tx` carried one transaction: its refusal, by the code in the
+/// body.
 #[tokio::test]
 async fn arcade_refused_single_is_that_transactions_refusal() {
     let b = bundle();
     let mut server = super::mock_server().await;
     let _posted = server
         .mock("POST", "/tx")
-        .with_status(422)
-        .with_body("unprocessable")
+        .with_status(400)
+        .with_body(r#"{"status":461,"error":"unprocessable"}"#)
         .create_async()
         .await;
     let arcade = Arcade::new(server.url(), None, None).unwrap();
@@ -205,7 +206,7 @@ async fn arcade_refused_single_is_that_transactions_refusal() {
         .unwrap();
     let of_t = entries(&result, &b.t);
     assert_eq!(of_t.len(), 1, "{:?}", result.txid_results);
-    assert_eq!(of_t[0].status, "422");
+    assert_eq!(of_t[0].status, "400");
     assert!(!of_t[0].service_error);
 }
 

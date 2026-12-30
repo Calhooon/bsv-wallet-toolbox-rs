@@ -531,7 +531,8 @@ Transaction broadcast service (mAPI), classic mode only (#317):
   item and an ancestor's status: REJECTED / INVALID / MALFORMED definitive,
   DOUBLE_SPEND_ATTEMPTED a double spend, any ORPHAN word an orphan wait,
   MINED_IN_STALE_BLOCK and an undefined word transient, every other ARC or
-  Arcade word accepted; a 2xx never decides by itself
+  Arcade word accepted; a 2xx never decides by itself, and a refusal whose
+  text tells of a timeout is transient under any code
 
 ### Arcade V2 (providers/arcade.rs)
 
@@ -543,8 +544,9 @@ path:
   `models/transaction.go:89-114`, all twelve words, any letter case):
   REJECTED, DOUBLE_SPEND_ATTEMPTED and any ORPHAN word fail; every other
   defined word is accepted as its hint; an undefined word is an invalid
-  answer (transient). HTTP 400 with body `status` 476 (non-final) is
-  transient; `reorg_unmined` / `reorg_reanchor` (`arcade_reorg_marker`) are
+  answer (transient). A refusal, the 400 or the word, is definitive only
+  where the body's `status` is a verdict's code (460 to 475) and no field
+  tells of a timeout; every other is transient, 476 (non-final) too; `reorg_unmined` / `reorg_reanchor` (`arcade_reorg_marker`) are
   re-asks, never a status change by themselves. Pinned by
   `tests/vectors/arcade_status_verdicts.json`
 - `GET /tx/{txid}` status document: `txStatus` plus, on `MINED` /
@@ -741,7 +743,7 @@ each transaction the post named and each unproven one of its bundle:
 | `PostAnswer` | When |
 |---|---|
 | `NeverLeft` | the request was never built or no connection was made (`RequestError::NotSent`, set where the error is made, by a `posting_client` alone); the provider gave up ahead of its request (a bundle that does not convert or parse, a rung closed by an earlier 429); every transaction proven; the transaction left out of what was sent (an explorer is sent the named ones alone, Arcade's and ARC's reduced sends leave out what they have seen) |
-| `Refused` | the post itself refused and nothing kept: Arcade's 400 to `/tx` and ARC's 460 to 469 (neither where the body tells of a check that timed out), an explorer's node's refusal, a conflict and missing inputs included |
+| `Refused` | the post itself refused and nothing kept: Arcade's 400 to `/tx` and ARC's 460 to 469 (neither where the body tells of a timeout or gives a 5xx as its own status), an explorer's node's refusal, a conflict and missing inputs included |
 | `Has` | an orphan or a double-spend word, `UNKNOWN`, `MINED_IN_STALE_BLOCK`, a refusing word inside a 2xx, a member of an accepted batch |
 | `Took` | every other word the broadcaster defines; an explorer's success, already known included |
 | `NotKnown` | everything else: a 5xx, a 429, a timeout, a refused batch, an answer that does not parse or is about another transaction |
@@ -877,6 +879,6 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   the reporting plane; proofs record `mined` for `network` (counts for every provider).
 - A double-spend word heard in a post's answer or a status read is `doubleSpend` in the memory,
   neither `rejected` nor a take: the broadcaster keeps both transactions. The ancestor goes back
-  into the package beside it. The same word pushed by an event stream still records `rejected`
-  (`mark_transaction_rejected_by`), and replaces the row.
+  into the package beside it. The same word pushed by an event stream is `doubleSpend` too
+  (`MonitorStorage::hear_pushed_word`); a `REJECTED` is `rejected`, with code 466 too.
 - No memory attached = full package, static order: nothing changes for existing callers.
