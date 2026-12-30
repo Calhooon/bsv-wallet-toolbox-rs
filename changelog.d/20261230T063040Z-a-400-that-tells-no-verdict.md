@@ -29,6 +29,11 @@
   its `INVALID` and `MALFORMED`) whatever code or text stands beside it, Arcade's
   400 with a code from 460 to 475, and ARC's 422, 460 to 469 and 471 to 473 as the
   status of the answer or of a batch's item.
+- `PostBeefResult::answers`: the word in ARC's or Arcade's 2xx that names another
+  transaction than the one sent for, where the post named that one too, is that
+  one's answer (`Has` for a refusing word, `Took` for an accepting one), as the
+  entry under it already said; it was `NotKnown`, or `NeverLeft` where that one
+  was not sent.
 - Hosts: what each of these answers now meets.
   - `is_definitive_rejection` is false for it: a host that ends a payment after a
     number of rejections counts one fewer, and should post the payment again, as

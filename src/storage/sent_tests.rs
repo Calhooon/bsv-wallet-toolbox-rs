@@ -749,6 +749,7 @@ fn a_hosts_own_result_has_the_kind_it_marks() {
         entry("error", holding, TakenBy::Broadcaster, double_spend, orphan)
     };
     let unmarked = entry("error", Holding::NotKnown, TakenBy::Broadcaster, true, true);
+    let rejected = entry("465", Holding::NotKnown, TakenBy::Broadcaster, false, false);
     let why = Some("why");
     for (txid_results, kind, text) in [
         (ok(TakenBy::Broadcaster), Taken, None),
@@ -758,6 +759,8 @@ fn a_hosts_own_result_has_the_kind_it_marks() {
         (no(false, true), MissingInputs, why),
         (no(false, false), Refused, why),
         (unmarked, Unclear, None),
+        // A rejection it states ends a payment, whatever it says it holds.
+        (rejected, Refused, why),
         // A call that ended in an error, or an answer about others.
         (Vec::new(), NoAnswer, None),
     ] {

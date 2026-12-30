@@ -42,19 +42,46 @@ enum Surface {
     ArcBatch,
     /// The same, naming the subject.
     ArcBatchNamed,
+    /// Arcade's 2xx to `POST /tx`, naming the other transaction that the post
+    /// named, which was proven and not sent.
+    ArcadeNamesOther,
+    /// ARC's 2xx to `POST /v1/tx`, naming the other one that the post named.
+    ArcNamesOther,
+    /// ARC's 2xx to the full bundle, sent after a batch it refused whole.
+    ArcPostAfterBatch,
+    /// Arcade's answer to `POST /txs`, no 2xx, or a 2xx that is no document.
+    ArcadeBatch,
+    /// ARC's HTTP refusal of the full bundle, sent after a batch it refused
+    /// whole.
+    ArcRefusalAfterBatch,
+    /// The same, sent after a batch whose item holds the subject as an orphan.
+    ArcRefusalAfterOrphan,
 }
 use Surface::{
-    ArcBatch, ArcBatchNamed, ArcItem, ArcItemError, ArcOther, ArcPost, ArcRefusal, ArcadeMember,
-    ArcadePost, ArcadeRefusal,
+    ArcBatch, ArcBatchNamed, ArcItem, ArcItemError, ArcNamesOther, ArcOther, ArcPost,
+    ArcPostAfterBatch, ArcRefusal, ArcRefusalAfterBatch, ArcRefusalAfterOrphan, ArcadeBatch,
+    ArcadeMember, ArcadeNamesOther, ArcadePost, ArcadeRefusal,
 };
 
-const WORDS: [Surface; 5] = [ArcadePost, ArcadeMember, ArcPost, ArcItem, ArcOther];
-const REFUSALS: [Surface; 5] = [
+const WORDS: [Surface; 8] = [
+    ArcadePost,
+    ArcadeMember,
+    ArcPost,
+    ArcItem,
+    ArcOther,
+    ArcadeNamesOther,
+    ArcNamesOther,
+    ArcPostAfterBatch,
+];
+const REFUSALS: [Surface; 8] = [
     ArcadeRefusal,
     ArcRefusal,
     ArcItemError,
     ArcBatch,
     ArcBatchNamed,
+    ArcadeBatch,
+    ArcRefusalAfterBatch,
+    ArcRefusalAfterOrphan,
 ];
 
 /// The reason fields of a body, and what each says.
@@ -94,6 +121,8 @@ const WHY: [Why; 13] = [
     &[("detail", "why"), ("extraInfo", LATE)],
 ];
 const BESIDE_A_WORD: usize = 5;
+/// A body that is no document: what it says, whole.
+const PLAIN: [Why; 3] = [&[("", "why")], &[("", LATE)], &[("", RANGE)]];
 
 fn every_answer() -> Vec<Answer> {
     let mut all = Vec::new();
@@ -167,6 +196,25 @@ fn every_answer() -> Vec<Answer> {
             }
         }
     }
+    // A body that is no document, of a refusal; and of Arcade's 2xx.
+    let refusals = https.into_iter().chain(460..=476);
+    let plain = [ArcadeRefusal, ArcRefusal, ArcBatch]
+        .into_iter()
+        .chain([ArcadeBatch, ArcRefusalAfterBatch, ArcRefusalAfterOrphan])
+        .flat_map(|on| refusals.clone().map(move |http| (on, http)))
+        .filter(|(on, http)| *on != ArcBatch || !matches!(http, 400 | 404))
+        .chain([(ArcadePost, 202), (ArcadeBatch, 202)]);
+    for (on, http) in plain {
+        for why in PLAIN {
+            all.push(Answer {
+                on,
+                http,
+                word: None,
+                code: None,
+                why,
+            });
+        }
+    }
     all
 }
 
@@ -174,6 +222,8 @@ fn every_answer() -> Vec<Answer> {
 struct Sent {
     one: (Vec<u8>, String),
     two: Bundle,
+    /// A proven one and its child, unproven: the BEEF, and their ids.
+    pair: (Vec<u8>, [String; 2]),
     /// Four in a line, the first proven: the BEEF, and their ids.
     line: (Vec<u8>, Vec<String>),
 }
@@ -185,6 +235,10 @@ impl Sent {
         let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(parent.txid(), 800_000);
         let bump = beef.merge_bump(path);
         beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
+        let child = spending(&parent.id(), 4_500);
+        let mut pair = beef.clone();
+        pair.merge_raw_tx(child.to_binary(), None).unwrap();
+        let pair = (pair.to_binary().unwrap(), [parent.id(), child.id()]);
         let mut ids = vec![parent.id()];
         for satoshis in [4_500, 4_000, 3_500] {
             let tx = spending(ids.last().unwrap(), satoshis);
@@ -195,22 +249,37 @@ impl Sent {
         Self {
             one: (alone, txid),
             two: bundle(),
+            pair,
             line: (beef.to_binary().unwrap(), ids),
         }
     }
 
-    /// What the crate's client makes of `answer`: its whole result, and the
-    /// transaction the answer is about.
-    async fn hear(&self, answer: &Answer) -> (PostBeefResult, String) {
+    /// What the crate's client makes of `answer`: its whole result, the
+    /// transactions the post named, and the one the answer is about.
+    async fn hear(&self, answer: &Answer) -> (PostBeefResult, Vec<String>, String) {
         let on = answer.on;
         let about = match on {
             ArcadePost | ArcadeRefusal | ArcPost | ArcRefusal => &self.one.1,
             ArcadeMember => &self.two.t,
-            ArcOther => &self.two.a,
-            ArcItem | ArcItemError | ArcBatch | ArcBatchNamed => &self.line.1[3],
+            ArcOther | ArcNamesOther => &self.two.a,
+            ArcadeNamesOther => &self.pair.1[0],
+            ArcadeBatch => &self.two.t,
+            ArcItem
+            | ArcItemError
+            | ArcBatch
+            | ArcBatchNamed
+            | ArcPostAfterBatch
+            | ArcRefusalAfterBatch
+            | ArcRefusalAfterOrphan => &self.line.1[3],
+        };
+        let named = match on {
+            ArcOther | ArcNamesOther => vec![about.clone(), self.two.t.clone()],
+            ArcadeNamesOther => self.pair.1.to_vec(),
+            _ => vec![about.clone()],
         };
         let mut body = json!({});
-        if !matches!(on, ArcadeRefusal | ArcRefusal | ArcBatch) {
+        let whole = matches!(on, ArcBatch | ArcadeBatch);
+        if !(whole || answer.of_one() && REFUSALS.contains(&on)) {
             body["txid"] = json!(about);
         }
         for (field, value) in [
@@ -224,54 +293,76 @@ impl Sent {
         for (field, why) in answer.why {
             body[field] = json!(why);
         }
-        let says = LoopbackAnswer::json(answer.http, &body);
+        let says = match answer.why {
+            [("", page)] => LoopbackAnswer::status(answer.http, *page),
+            _ => LoopbackAnswer::json(answer.http, &body),
+        };
         let table = LoopbackTable::new();
         let url = format!("http://{HOST}");
-        if matches!(on, ArcadePost | ArcadeRefusal | ArcadeMember) {
-            if on == ArcadeMember {
+        if answer.arcade() {
+            if on == ArcadeBatch {
+                table.on("POST", HOST, "/txs", says);
+            } else if on == ArcadeMember {
                 let batch = json!({"duplicates": 0, "submitted": 2, "total": 2});
                 table.on("POST", HOST, "/txs", LoopbackAnswer::json(202, &batch));
                 table.on("GET", HOST, &format!("/tx/{about}"), says);
             } else {
                 table.on("POST", HOST, "/tx", says);
             }
-            let beef = [&self.one.0, &self.two.beef][usize::from(on == ArcadeMember)];
+            let beef = match on {
+                ArcadeMember | ArcadeBatch => &self.two.beef,
+                ArcadeNamesOther => &self.pair.0,
+                _ => &self.one.0,
+            };
             let arcade = table.building(|| Arcade::new(url, None, None)).unwrap();
-            let result = arcade.post_beef(beef, std::slice::from_ref(about)).await;
-            return (result.unwrap(), about.clone());
+            let result = arcade.post_beef(beef, &named).await;
+            return (result.unwrap(), named, about.clone());
         }
         let arc = table.building(|| Arc::new(url, None, None)).unwrap();
         let taken = |txid: &str| json!({"txid": txid, "txStatus": "SEEN_ON_NETWORK"});
         let result = match on {
             ArcPost | ArcRefusal => {
                 table.on("POST", HOST, "/v1/tx", says);
-                let named = std::slice::from_ref(about);
-                arc.post_beef(&self.one.0, named).await
+                arc.post_beef(&self.one.0, &named).await
+            }
+            ArcNamesOther => {
+                table.on("POST", HOST, "/v1/tx", says);
+                // Asked by its id, it does not have the one sent.
+                let gone = LoopbackAnswer::json(404, &json!({}));
+                table.on("GET", HOST, &format!("/v1/tx/{}", self.two.t), gone);
+                arc.post_beef(&self.two.beef, &named).await
             }
             ArcOther => {
                 let took = LoopbackAnswer::json(200, &taken(&self.two.t));
                 table.on("POST", HOST, "/v1/tx", took);
                 table.on("GET", HOST, &format!("/v1/tx/{about}"), says);
-                let named = [about.clone(), self.two.t.clone()];
                 arc.post_beef(&self.two.beef, &named).await
             }
             _ => {
                 // The first unproven one is held there: two are sent.
-                let items = json!([taken(&self.line.1[2]), body]);
-                let whole = matches!(on, ArcBatch | ArcBatchNamed);
-                let says = if whole {
-                    says
-                } else {
-                    LoopbackAnswer::json(200, &items)
+                let batch =
+                    |item: Value| LoopbackAnswer::json(200, &json!([taken(&self.line.1[2]), item]));
+                match on {
+                    ArcBatch | ArcBatchNamed => table.on("POST", HOST, "/v1/txs", says),
+                    ArcItem | ArcItemError => table.on("POST", HOST, "/v1/txs", batch(body)),
+                    _ => {
+                        // Refused for what reads as a missing parent: the
+                        // full bundle is sent after it.
+                        let first = if on == ArcRefusalAfterOrphan {
+                            batch(json!({"txid": about, "txStatus": "SEEN_IN_ORPHAN_MEMPOOL"}))
+                        } else {
+                            LoopbackAnswer::json(462, &json!({"detail": "missing inputs"}))
+                        };
+                        table.on("POST", HOST, "/v1/txs", first);
+                        table.on("POST", HOST, "/v1/tx", says)
+                    }
                 };
-                table.on("POST", HOST, "/v1/txs", says);
                 let has = HashSet::from([self.line.1[1].clone()]);
-                let named = std::slice::from_ref(about);
-                let sent = arc.post_beef_seen(&self.line.0, named, &has).await;
+                let sent = arc.post_beef_seen(&self.line.0, &named, &has).await;
                 sent.map(|(result, _)| result)
             }
         };
-        (result.unwrap(), about.clone())
+        (result.unwrap(), named, about.clone())
     }
 }
 
@@ -287,7 +378,18 @@ fn entry<'a>(result: &'a PostBeefResult, txid: &str) -> &'a PostTxResultForTxid 
 
 impl Answer {
     fn arcade(&self) -> bool {
-        matches!(self.on, ArcadePost | ArcadeMember | ArcadeRefusal)
+        matches!(
+            self.on,
+            ArcadePost | ArcadeMember | ArcadeRefusal | ArcadeNamesOther | ArcadeBatch
+        )
+    }
+
+    /// Is it the HTTP refusal of a request about one transaction?
+    fn of_one(&self) -> bool {
+        matches!(
+            self.on,
+            ArcadeRefusal | ArcRefusal | ArcRefusalAfterBatch | ArcRefusalAfterOrphan
+        )
     }
 
     /// Does its word refuse, in the vocabulary of its service?
@@ -313,6 +415,10 @@ impl Answer {
             let conflict = self.arcade() && self.word == Some("DOUBLE_SPEND_ATTEMPTED");
             return conflict || self.word_refuses();
         }
+        // Arcade's batch says of nobody that it is refused.
+        if self.on == ArcadeBatch {
+            return false;
+        }
         let code = matches!(self.http, 422 | 460..=469 | 471..=473);
         if self.arcade() {
             return code || (self.http == 400 && self.code != Some(476));
@@ -337,7 +443,7 @@ impl Answer {
     /// Was it a fault for a range that was read as a timeout, and is it the
     /// refusal it states now?
     fn is_a_verdict_now(&self) -> bool {
-        matches!(self.on, ArcRefusal | ArcItemError | ArcBatchNamed)
+        !(self.arcade() || self.on == ArcBatch || WORDS.contains(&self.on))
             && self.http == 469
             && !self.late()
             && !self.was_definitive()
@@ -390,16 +496,31 @@ async fn over_every_answer(
     let (mut wrong, mut count) = (Vec::new(), BTreeMap::new());
     for answer in every_answer() {
         *count.entry(answer.on).or_insert(0) += 1;
-        let (result, txid) = sent.hear(&answer).await;
-        let entry = entry(&result, &txid);
-        let kind = HeardWord::of_post(&result, &txid, DateTime::UNIX_EPOCH).kind;
-        if let Some(what) = judge(&answer, entry, kind) {
-            wrong.push(format!("{what}: {answer:?}: {kind:?} {entry:?}"));
+        let (result, named, txid) = sent.hear(&answer).await;
+        let kind = |txid: &str| HeardWord::of_post(&result, txid, DateTime::UNIX_EPOCH).kind;
+        // A word that Arcade does not define is a fault of what was sent.
+        let about = |r: &PostTxResultForTxid| r.txid == txid;
+        let sent = named.last().unwrap();
+        let is = if result.txid_results.iter().any(about) {
+            &txid
+        } else {
+            sent
+        };
+        let (entry, kind_of_it) = (entry(&result, is), kind(&txid));
+        if let Some(what) = judge(&answer, entry, kind_of_it) {
+            wrong.push(format!("{what}: {answer:?}: {kind_of_it:?} {entry:?}"));
+        }
+        // It is no refusal of another one that the post named.
+        for other in named.iter().filter(|other| **other != txid) {
+            let mut entries = result.txid_results.iter().filter(|r| r.txid == *other);
+            if is_a_refusal(kind(other)) || entries.any(is_definitive_rejection) {
+                wrong.push(format!("the other one is refused: {answer:?}: {result:?}"));
+            }
         }
     }
     let first = wrong.iter().take(12).cloned().collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));
-    assert_eq!((count.len(), count.values().sum::<i32>()), (10, 53_440));
+    assert_eq!((count.len(), count.values().sum::<i32>()), (16, 94_162));
 }
 
 /// NO ANSWER THAT ENDS A PAYMENT IS SHOWN AS UNCLEAR, on any surface, and a
@@ -432,10 +553,7 @@ async fn no_answer_that_states_a_verdict_is_a_fault() {
             return Some("a verdict, read as a fault");
         }
         // What ARC keeps of it reads as before.
-        let arc = matches!(
-            answer.on,
-            ArcRefusal | ArcItemError | ArcBatch | ArcBatchNamed
-        );
+        let arc = !answer.arcade() && REFUSALS.contains(&answer.on);
         let open = answer.http == 469 && answer.read_as_late();
         if arc && matches!(answer.http, 422 | 460..=469 | 471..=473) {
             let kept = [Holding::DoesNotHold, Holding::NotKnown][usize::from(open)];
@@ -456,11 +574,11 @@ async fn no_answer_that_states_a_verdict_is_a_fault() {
     })
     .await;
     let of = [
-        ("469", 366),
-        ("K1", 5_592),
-        ("K2", 120),
-        ("K3", 3_024),
-        ("K4", 5_022),
+        ("469", 729),
+        ("K1", 7_999),
+        ("K2", 122),
+        ("K3", 3_052),
+        ("K4", 5_049),
     ];
     assert_eq!(moved, BTreeMap::from(of));
 }

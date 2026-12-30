@@ -18,6 +18,7 @@ use crate::services::post_answer::{
 };
 use crate::services::providers::node_word;
 use crate::services::traits::{PostBeefResult, TakenBy};
+use crate::storage::broadcast::is_definitive_rejection;
 use crate::wallet::internalize_answer::{clean_words, MAX_INSTANCE_NAME_BYTES};
 
 /// The most bytes of a service's text that is kept, cut at a character's end.
@@ -155,7 +156,14 @@ impl HeardWord {
         if let Some(heard) = tx.and_then(|tx| tx.heard.as_ref()) {
             return Self::new(txid, kind_of(service.1, heard, false), heard.into(), at);
         }
-        let answer = result.answer_to(txid);
+        let entry = result.txid_results.iter().find(|r| r.txid == txid);
+        // A try before it may have left something with the service, so the
+        // post is not refused; what the service said last is a refusal.
+        let answer = if entry.is_some_and(is_definitive_rejection) {
+            PostAnswer::Refused
+        } else {
+            result.answer_to(txid)
+        };
         if let Some(said) = tx.and_then(|tx| tx.said.as_ref()) {
             let kind = match answer {
                 PostAnswer::NeverLeft => HeardKind::NoAnswer,
@@ -167,7 +175,6 @@ impl HeardWord {
         }
         // Nothing said beside the answer: a host's own service, or a post
         // whose answer gives no word of this transaction.
-        let entry = result.txid_results.iter().find(|r| r.txid == txid);
         let kind = match (answer, entry) {
             (PostAnswer::Took, _) => match result.taken_by(txid) {
                 Some(TakenBy::Block) => HeardKind::Mined,

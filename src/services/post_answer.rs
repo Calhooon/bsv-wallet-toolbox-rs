@@ -415,11 +415,18 @@ impl PostAnswers {
 pub(crate) struct Posted {
     pub answer: PostAnswer,
     pub said: Option<Said>,
+    /// What the answer said of another transaction than the one it was read
+    /// for, which it names.
+    pub of_another: Option<(String, Said)>,
 }
 
 impl Posted {
     pub(crate) fn new(answer: PostAnswer, said: Option<Said>) -> Self {
-        Self { answer, said }
+        Self {
+            answer,
+            said,
+            of_another: None,
+        }
     }
 
     /// A post that got no HTTP answer.
@@ -438,6 +445,18 @@ impl Posted {
             .as_ref()
             .map_or(PostAnswer::NotKnown, StatusWord::answers_a_post);
         Self::new(answer, Some(said))
+    }
+
+    /// The same, of `txid`, where the answer names the transaction `named`:
+    /// of another one it says nothing of `txid`, and of none it says nothing.
+    pub(crate) fn of_word_about(named: &str, txid: &str, said: Said) -> Self {
+        if named.eq_ignore_ascii_case(txid) {
+            return Self::of_word(said);
+        }
+        Self {
+            of_another: (!named.is_empty()).then(|| (named.to_string(), said)),
+            ..Self::default()
+        }
     }
 
     /// An explorer's answer to a post, by what its node does with the
@@ -471,7 +490,7 @@ impl Posted {
 
 impl From<PostAnswer> for Posted {
     fn from(answer: PostAnswer) -> Self {
-        Self { answer, said: None }
+        Self::new(answer, None)
     }
 }
 
@@ -479,6 +498,8 @@ impl From<PostAnswer> for Posted {
 /// the whole package). A later try closes nothing an earlier one left open.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
+    /// The transactions the post named.
+    named: Vec<String>,
     /// The transactions of the post that its whole package carries.
     whole: Vec<String>,
     txs: Vec<TxAnswer>,
@@ -487,8 +508,10 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    pub(crate) fn of_package(whole: Vec<String>) -> Self {
+    /// Of a post that named `named`, whose whole package carries `whole`.
+    pub(crate) fn of_package(named: &[String], whole: Vec<String>) -> Self {
         Self {
+            named: named.to_vec(),
             whole,
             ..Self::default()
         }
@@ -503,6 +526,19 @@ impl Tally {
                 posted.of_a_member()
             };
             self.hear(&txid, posted, unread);
+        }
+        self.hear_of_another(posted);
+    }
+
+    /// The word a try's answer gave of another transaction than the try's
+    /// own is that one's, where the post named it, as the entry under it is.
+    pub(crate) fn hear_of_another(&mut self, posted: &Posted) {
+        let Some((txid, said)) = &posted.of_another else {
+            return;
+        };
+        let named = self.named.iter().find(|t| t.eq_ignore_ascii_case(txid));
+        if let Some(txid) = named.cloned() {
+            self.hear(&txid, Posted::of_word(said.clone()), false);
         }
     }
 

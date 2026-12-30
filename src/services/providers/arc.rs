@@ -450,11 +450,7 @@ impl Arc {
 
                 // A refusing word here may stand on a row an earlier post
                 // left: the post was accepted, and is not refused by it.
-                let posted = if data.txid.eq_ignore_ascii_case(&txid) {
-                    Posted::of_word(data.said())
-                } else {
-                    Posted::default()
-                };
+                let posted = Posted::of_word_about(&data.txid, &txid, data.said());
                 Ok((self.classify_arc_response(data), posted))
             }
             Ok(resp) => {
@@ -1002,7 +998,7 @@ impl Arc {
         // unproven ones of the bundle, which a try can leave out. Where the
         // bundle does not parse, its bytes go as they are and may carry any
         // transaction the post names.
-        let mut tally = Tally::of_package(txids.to_vec());
+        let mut tally = Tally::of_package(txids, txids.to_vec());
         let mut unproven: Vec<String> = Vec::new();
 
         // Strategy: use EF (Extended Format) when all BEEF ancestors are proven
@@ -1040,6 +1036,7 @@ impl Arc {
                     unproven.clone_from(&unproven_ancestors);
                     unproven.extend(new_txid.clone());
                     tally = Tally::of_package(
+                        txids,
                         beef_parsed
                             .txs()
                             .iter()
@@ -1097,6 +1094,7 @@ impl Arc {
                                             let (r, posted) = self
                                                 .post_raw_tx_heard(&ef_hex, Some(txids))
                                                 .await?;
+                                            tally.hear_of_another(&posted);
                                             // The EF carries the one unproven
                                             // transaction alone; the answer is
                                             // read for the subject.
@@ -1438,6 +1436,7 @@ impl Arc {
                 let (r, posted) = self
                     .post_raw_tx_heard(&hex::encode(ef), Some(txids))
                     .await?;
+                tally.hear_of_another(&posted);
                 tally.hear(&subject, posted, is_request_fault_result(&r));
                 let refused = r.orphan_mempool
                     || is_request_fault_result(&r)

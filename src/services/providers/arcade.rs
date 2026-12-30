@@ -519,7 +519,7 @@ impl Arcade {
         let mut delivered = batch;
         // What each try answered of each transaction it carried; one left
         // out of every try never left for this Arcade.
-        let mut tally = Tally::default();
+        let mut tally = Tally::of_package(txids, Vec::new());
         let left_out = delivered.skipped.clone();
         let mut submit_outcome = self
             .submit_ef_batch(
@@ -881,6 +881,7 @@ impl Arcade {
         for entry in &batch.entries {
             tally.hear(&entry.txid, posted.clone(), false);
         }
+        tally.hear_of_another(&posted);
         tracing::info!(
             name = %self.name,
             txid = %batch.subject_txid,
@@ -935,16 +936,13 @@ impl Arcade {
                 let named = Some(data.txid.to_ascii_lowercase()).filter(|t| !t.is_empty());
                 // A refusing word here may stand on a row an earlier post
                 // left: the post was accepted, and is not refused by it.
-                let posted = if named.as_deref() == Some(entry.txid.as_str()) {
-                    Posted::of_word(arcade_said(
-                        &data.tx_status,
-                        data.extra_info.as_deref(),
-                        data.status_code,
-                        data.competing_txs.as_deref(),
-                    ))
-                } else {
-                    Posted::default()
-                };
+                let said = arcade_said(
+                    &data.tx_status,
+                    data.extra_info.as_deref(),
+                    data.status_code,
+                    data.competing_txs.as_deref(),
+                );
+                let posted = Posted::of_word_about(&data.txid, &entry.txid, said);
                 (Ok(submit_outcome_for_word(data.tx_status, named)), posted)
             }
             Ok(resp) => {

@@ -758,7 +758,7 @@ each transaction the post named and each unproven one of its bundle:
 | `Refused` | the post itself refused and nothing kept: Arcade's 400 to `/tx` (not where its body tells of a timeout or gives a 5xx) and ARC's 422, 460 to 469 and 471 to 473 (not where it tells of a timeout, nor a batch's that does not name the transaction), a refusing word in either's body too, an explorer's node's refusal, a conflict and missing inputs included |
 | `Has` | an orphan or a double-spend word, `UNKNOWN`, `MINED_IN_STALE_BLOCK`, a refusing word inside a 2xx, a member of an accepted batch |
 | `Took` | every other word the broadcaster defines; an explorer's success, already known included |
-| `NotKnown` | everything else: a 5xx, a 429, a timeout, a refused batch, an answer that does not parse or is about another transaction |
+| `NotKnown` | everything else: a 5xx, a 429, a timeout, a refused batch, an answer that does not parse or is about another transaction (its word is that one's answer, where the post named it) |
 
 `said` is the answer's word (`StatusWord`), reason text and code, three values,
 none made from another, and the competitors it named; read the word first.
