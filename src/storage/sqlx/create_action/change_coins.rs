@@ -6,7 +6,9 @@
 //! wants more reads the coins on offer once, in order, and finds each further
 //! one there: N coins cost one read of the basket and N seeks, not N reads of
 //! it. The coin found is the query's: the same order, and its row is read
-//! again by its id, under the same conditions, before it is taken.
+//! again by its id before it is taken. That reading asks every clause the one
+//! reading asked ([`free_change`], what is withheld, and whether it is now
+//! picked last), so a coin that is no longer on offer is passed over.
 
 use super::allocation::{
     allocate_change_input_by, free_change, release_change_input, take_coin, AllocatedChangeInput,
@@ -18,7 +20,7 @@ use crate::storage::sqlx::contested_change::{withheld_change_on, ANY_RECORD};
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::get;
-use sqlx::sqlite::SqliteConnection;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use std::collections::{BTreeSet, HashSet};
 
 /// The picks an action makes by query. A small action over a large basket
@@ -94,10 +96,12 @@ impl ChangeCoins {
             return Ok(None);
         };
         let sql = format!(
-            "SELECT {COIN_COLUMNS}, {RECEIVED_BELOW_PROOF} AS received {} AND o.output_id = ?",
+            "SELECT {COIN_COLUMNS}, {RECEIVED_BELOW_PROOF} AS received, \
+             {ANY_RECORD} AS may_withhold {} AND o.output_id = ?",
             free_change(rule)
         );
-        while let Some(output_id) = on_offer.take(target, covered && rule.is_default()) {
+        while let Some(taken) = on_offer.take(target, covered && rule.is_default()) {
+            let (_, output_id) = taken.coin;
             // Another call of this process holds it.
             if let ChangePick::DryRun { reserved, .. } = pick {
                 if !reserved.try_take(output_id) {
@@ -111,11 +115,20 @@ impl ChangeCoins {
                 .fetch_optional(&mut *conn)
                 .await?;
             if let Some(row) = row {
-                return take_coin(conn, transaction_id, &row, pick, scripts)
-                    .await
-                    .map(Some);
+                let last = rule.is_default() && get(&row, "received")?;
+                if last && !taken.last {
+                    // Below its proof again since: among the last from here on.
+                    on_offer.last.insert(taken.coin);
+                } else if !withheld_now(conn, user_id, &row)
+                    .await?
+                    .contains(&output_id)
+                {
+                    return take_coin(conn, transaction_id, &row, pick, scripts)
+                        .await
+                        .map(Some);
+                }
             }
-            // Taken since the coins were read; a dry run lets it go.
+            // Not on offer since the coins were read; a dry run lets it go.
             if let ChangePick::DryRun { .. } = pick {
                 release_change_input(conn, output_id, pick).await?;
             }
@@ -148,12 +161,10 @@ impl OnOffer {
             query = query.bind(id);
         }
         let rows = query.fetch_all(&mut *conn).await?;
-        let mut withheld = HashSet::new();
-        if let Some(row) = rows.first() {
-            if get(row, "may_withhold")? {
-                withheld.extend(withheld_change_on(conn, user_id).await?);
-            }
-        }
+        let withheld = match rows.first() {
+            Some(row) => withheld_now(conn, user_id, row).await?,
+            None => HashSet::new(),
+        };
         for row in &rows {
             let coin: (i64, i64) = (get(row, "satoshis")?, get(row, "output_id")?);
             if withheld.contains(&coin.1) {
@@ -175,17 +186,40 @@ impl OnOffer {
     /// covers it before one that does not, a completed one before an unproven
     /// one, the nearest amount, the lower id; the last ones after them all, or
     /// not at all.
-    fn take(&mut self, target: i64, not_last: bool) -> Option<i64> {
-        take_among([&mut self.completed, &mut self.unproven], target).or_else(|| {
-            let last = (!not_last).then_some(&mut self.last)?;
-            take_among([last], target)
-        })
+    fn take(&mut self, target: i64, not_last: bool) -> Option<Taken> {
+        let first = take_among([&mut self.completed, &mut self.unproven], target);
+        if let Some(coin) = first {
+            return Some(Taken { coin, last: false });
+        }
+        let last = (!not_last).then_some(&mut self.last)?;
+        take_among([last], target).map(|coin| Taken { coin, last: true })
     }
+}
+
+/// A coin taken out of those on offer, and whether from the last ones.
+struct Taken {
+    coin: (i64, i64),
+    last: bool,
+}
+
+/// The change withheld now, read where `row` says that there may be any.
+async fn withheld_now(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    row: &SqliteRow,
+) -> Result<HashSet<i64>> {
+    if !get(row, "may_withhold")? {
+        return Ok(HashSet::new());
+    }
+    Ok(withheld_change_on(conn, user_id)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// Takes out of `sets`, each preferred to the next at one side of `target`,
 /// the first coin at it or above, else the nearest below it.
-fn take_among<const N: usize>(mut sets: [&mut ByAmount; N], target: i64) -> Option<i64> {
+fn take_among<const N: usize>(mut sets: [&mut ByAmount; N], target: i64) -> Option<(i64, i64)> {
     let covers = |coins: &ByAmount| coins.range((target, i64::MIN)..).next().copied();
     let short = |coins: &ByAmount| {
         let (amount, _) = *coins.range(..(target, i64::MIN)).next_back()?;
@@ -194,7 +228,7 @@ fn take_among<const N: usize>(mut sets: [&mut ByAmount; N], target: i64) -> Opti
     let covering = sets.iter().find_map(|coins| covers(coins));
     let coin = covering.or_else(|| sets.iter().find_map(|coins| short(coins)))?;
     sets.iter_mut().any(|coins| coins.remove(&coin));
-    Some(coin.1)
+    Some(coin)
 }
 
 #[cfg(test)]

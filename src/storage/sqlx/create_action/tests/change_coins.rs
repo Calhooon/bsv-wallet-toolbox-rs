@@ -139,6 +139,70 @@ async fn coins_read_once_are_picked_as_a_query_for_each_picks_them() {
     assert!(picked > 1_000 && received > 200, "{picked}, {received}");
 }
 
+/// The coins a dry run picks of `offer`, all read before the first pick, for
+/// `then` covered or not, `since` written after the first.
+async fn picked_since(offer: &[i64], ahead: &str, since: &str, then: &[bool]) -> Vec<i64> {
+    let (storage, user_id, basket_id, _) = store().await;
+    let written = sqlx::AssertSqlSafe(ahead.to_string());
+    sqlx::raw_sql(written)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+    let mut conn = storage.pool().acquire().await.unwrap();
+    let mut reserved = PickReservation::new(Default::default());
+    let mut pick = ChangePick::DryRun {
+        reserved: &mut reserved,
+        skip: &[],
+        offer: Some(offer),
+        rule: ReceivedRule::default(),
+        must_spend: &[],
+    };
+    let (mut coins, mut scripts) = (ChangeCoins::after(0), KeptScripts::default());
+    let ids = (user_id, basket_id, 0);
+    let mut picked = Vec::new();
+    for covered in std::iter::once(&false).chain(then) {
+        let coin = coins.pick(&mut conn, ids, 1, *covered, &mut pick, &mut scripts);
+        picked.extend(coin.await.unwrap().map(|coin| coin.output_id));
+        if picked.len() == 1 {
+            let written = sqlx::AssertSqlSafe(since.to_string());
+            sqlx::raw_sql(written)
+                .execute(storage.writer())
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(reserved.mine, picked, "a coin passed over is let go");
+    picked
+}
+
+const RECORD: &str = "INSERT INTO monitor_events (event, details) \
+     VALUES ('inputHeldByAnother', '{\"transactionId\":2,\"outputId\":1}')";
+const NO_RECORD: &str = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+
+/// A coin withheld after the coins were read is passed over.
+#[tokio::test]
+async fn a_coin_withheld_since_the_coins_were_read_is_passed_over() {
+    let offer = [13, 2, 6];
+    let stands = picked_since(&offer, NO_RECORD, "SELECT 1", &[false; 2]).await;
+    assert_eq!(stands, [13, 2, 6], "the next in order is the coin");
+    let withheld = picked_since(&offer, NO_RECORD, RECORD, &[false; 2]).await;
+    assert_eq!(withheld, [13, 6]);
+}
+
+/// A received coin whose proof is taken back after the coins were read is
+/// among the last: not picked for a covered action, and last for another.
+#[tokio::test]
+async fn a_received_coin_unproven_since_the_coins_were_read_is_among_the_last() {
+    let offer = [13, 37, 2, 6];
+    let proven = "UPDATE transactions SET is_outgoing = 0 WHERE transaction_id = 37; \
+         DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+    let since = "UPDATE transactions SET status = 'unproven' WHERE transaction_id = 37";
+    let stands = picked_since(&offer, proven, "SELECT 1", &[true, false, false]).await;
+    assert_eq!(stands, [13, 37, 2, 6], "the next in order is the coin");
+    let taken_back = picked_since(&offer, proven, since, &[true, true, true, false]).await;
+    assert_eq!(taken_back, [13, 2, 6, 37]);
+}
+
 /// A coin spent after the coins were read is passed over.
 #[tokio::test]
 async fn a_coin_taken_since_the_coins_were_read_is_passed_over() {
