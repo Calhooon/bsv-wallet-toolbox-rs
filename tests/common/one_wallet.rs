@@ -2,9 +2,6 @@
 //! test can say what moved.
 #![allow(dead_code)]
 
-#[path = "with_and_without.rs"]
-pub mod with_and_without;
-
 use std::collections::BTreeMap;
 
 use bsv_rs::transaction::{MerklePath, MerklePathLeaf, Transaction};
@@ -67,7 +64,6 @@ impl Fixture {
         let store = StorageSqlx::in_memory().await.unwrap();
         store.migrate("store", STORE_KEY).await.unwrap();
         store.make_available().await.unwrap();
-        with_and_without::on(store.writer()).await;
         let a = store.find_or_insert_user(&key("aa")).await.unwrap().0;
         let f = Self {
             store,
