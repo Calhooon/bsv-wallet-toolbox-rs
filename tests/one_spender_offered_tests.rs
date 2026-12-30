@@ -9,8 +9,6 @@
 //! row of them.
 #![cfg(feature = "sqlite")]
 
-#[path = "common/internalize_payment.rs"]
-mod base;
 #[path = "common/received_spend.rs"]
 mod common;
 #[path = "common/standing.rs"]
@@ -95,7 +93,7 @@ impl Scene {
             status: "error".into(),
             txid_results: Vec::new(),
             error: Some("no answer".into()),
-            ..base::accepted("")
+            ..common::base::accepted("")
         };
         let services = MockWalletServices::builder()
             .post_beef_response(MockResponse::Success(vec![silent]))
@@ -152,7 +150,7 @@ impl Scene {
                 let from = self.paid[*on].id();
                 tx.inputs()
                     .iter()
-                    .any(|i| i.get_source_txid().unwrap().to_string() == from)
+                    .any(|i| i.get_source_txid().unwrap() == from)
             });
             let vout = 1 + u32::try_from(taken.count()).unwrap();
             spending(self.paid[*on].txid(), vout)
