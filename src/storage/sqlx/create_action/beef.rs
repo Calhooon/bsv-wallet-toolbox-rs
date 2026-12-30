@@ -7,7 +7,7 @@ use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
 use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
-use crate::storage::sqlx::over_failed::failed_in;
+use crate::storage::sqlx::over_failed::{failed_in, Proofs};
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -254,7 +254,12 @@ pub(super) async fn assemble_input_beef(
     // Nothing is assembled over a payment that failed here. The walk refuses
     // one it reads by itself; one that came in a stored bundle, or in the
     // caller's, it does not read, so all that is left is asked once.
-    if let Some(txid) = failed_in(&mut *conn, &beef).await? {
+    // One proven since that bundle was written ends what it needs.
+    let proofs = Proofs {
+        writer,
+        tracker: chain_tracker.or(read_check_tracker),
+    };
+    if let Some(txid) = failed_in(&mut *conn, proofs, &mut beef, &root_txids).await? {
         let refusal = Error::FailedAncestor { txid };
         return Err(fault_for_refusal(refusal, &beef, &unread, &root_txids));
     }
@@ -748,7 +753,8 @@ pub(super) async fn change_coin_gap(
         (Err(e), Err(_)) => return Err(e),
     };
     prune_beef_to_roots(&mut beef, &roots)?;
-    if let Some(txid) = failed_in(&mut *conn, &beef).await? {
+    let proofs = Proofs { writer, tracker };
+    if let Some(txid) = failed_in(&mut *conn, proofs, &mut beef, &roots).await? {
         return match fault_for_unread(&beef, &unread, &roots) {
             Some(fault) => gap(roots.to_vec(), Some(fault)),
             None => stands_on(txid),

@@ -787,9 +787,12 @@ impl Door<'_> {
                 // store. That its inputs are the action's is asked first.
                 if let Some(tip) = self.own_tip {
                     inputs.check_bytes(&raw_tx).map_err(DoorRefusal::Process)?;
+                    let read = assembled
+                        .as_deref()
+                        .map(bsv_rs::transaction::Beef::from_binary);
                     judge_own_tx(
                         &mut tx,
-                        assembled.as_deref(),
+                        read.and_then(|read| read.ok()).as_ref(),
                         &raw_tx,
                         tip,
                         self.word.network,

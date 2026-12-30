@@ -13,11 +13,14 @@ use bsv_rs::primitives::{to_base64, PrivateKey};
 use bsv_rs::script::template::{SignOutputs, SigningContext};
 use bsv_rs::script::templates::P2PKH;
 use bsv_rs::script::Script;
-use bsv_rs::transaction::{Beef, Transaction, TransactionInput};
+use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput};
 use bsv_rs::wallet::*;
 use bsv_rs::Txid;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet};
 
+use sqlx::Connection;
+
+use super::ended_parent::*;
 use super::standing::*;
 
 /// A satoshi figure one good coin covers, one that only C's change covers, and
@@ -40,10 +43,35 @@ pub const KEEP: &str =
      UPDATE outputs SET change = 0, basket_id = 9, purpose = '', provided_by = 'you' \
      WHERE output_id = 6;";
 
+/// The records of P's second coin cannot be written.
+pub const FAULT: &str = "CREATE TRIGGER planted BEFORE INSERT ON monitor_events \
+     WHEN json_extract(NEW.details, '$.outputId') = 4 \
+     BEGIN SELECT RAISE(ABORT, 'planted'); END;";
+
+/// The words of the refusal where a transaction carried has ended.
+pub const ENDED: &str = "InvalidOperation: Failed ancestor: P is failed in this wallet; \
+     nothing built on it is assembled or broadcast";
+
+/// The words of the refusal to abort what a broadcaster took.
+pub const TAKEN: &str = "AbortAccepted InvalidParameter: Invalid transaction status: cannot \
+     abort action: action with status 'unproven' records an acceptance and \
+     cannot be aborted";
+
+/// The roads of the kept coin.
+pub const KEPT_ROADS: [&str; 5] = [
+    "kept noSend",
+    "kept unsigned noSend",
+    "kept",
+    "kept unsigned",
+    "kept delayed",
+];
+
 /// A wallet over the store, and the names its transactions go by.
 pub struct Run {
     pub store: StorageSqlx,
     pub w: W,
+    /// What the caller carries beside a coin it names.
+    pub bundle: Option<Vec<u8>>,
 }
 
 /// What a caller was handed.
@@ -82,7 +110,11 @@ impl Run {
         MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
             .await
             .unwrap();
-        Self { store, w }
+        Self {
+            store,
+            w,
+            bundle: None,
+        }
     }
 
     /// Each transaction's txid and its name: FUND, P, C and G, then T1, T2, ...
@@ -236,6 +268,29 @@ impl Run {
         let options = args.options.as_mut().unwrap();
         options.send_with = Some(vec![Txid::from_hex(txid).unwrap()]);
         self.create(args).await.answer
+    }
+
+    /// A new action of 1,000 that names `made` in its own `sendWith`.
+    pub async fn beside(&self, made: &Made, delayed: bool) -> String {
+        let mut args = args(SMALL, false, true, delayed);
+        let txid = Txid::from_hex(made.txid.as_ref().unwrap()).unwrap();
+        args.options.as_mut().unwrap().send_with = Some(vec![txid]);
+        self.create(args).await.answer
+    }
+
+    /// Whether each post since the last time the calls were asked for was too
+    /// short to carry P: shorter than the bytes of `whole` and P's.
+    pub async fn posted_without_p(&self, whole: &[i64]) -> Vec<bool> {
+        let whole = serde_json::to_string(&[whole, &[2]].concat()).unwrap();
+        let sum = "SELECT SUM(length(raw_tx)) FROM transactions \
+                   WHERE transaction_id IN (SELECT value FROM json_each(?))";
+        let sum = sqlx::query_scalar(sum).bind(whole);
+        let with_p: i64 = sum.fetch_one(self.store.pool()).await.unwrap();
+        let calls = self.w.services().call_history();
+        let posts = calls.iter().filter(|call| call.method == "post_beef");
+        let length = |arg: &String| arg.strip_prefix("beef_len=")?.parse::<i64>().ok();
+        let lengths = posts.map(|call| call.args.iter().find_map(length).unwrap());
+        lengths.map(|length| length < with_p).collect()
     }
 
     pub async fn abort(&self, reference: &str) -> String {
@@ -394,7 +449,37 @@ impl Run {
         let (input, script) = self.kept(signed).await;
         let mut args = args(7_700, no_send, true, delayed);
         args.inputs = Some(vec![input]);
+        args.input_beef.clone_from(&self.bundle);
         (self.create(args).await, script)
+    }
+
+    /// The bundle of C as its maker carried it: FUND proven, P and C with no
+    /// proof.
+    pub async fn unproven_bundle(&self) -> Vec<u8> {
+        let mut beef = Beef::new();
+        let path: Vec<u8> = sqlx::query_scalar(
+            "SELECT merkle_path FROM proven_txs p JOIN transactions t ON t.txid = p.txid \
+             WHERE t.transaction_id = 1",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        let path = beef.merge_bump(MerklePath::from_binary(&path).unwrap());
+        for (id, path) in [(1, Some(path)), (2, None), (3, None)] {
+            let raw = "SELECT raw_tx FROM transactions WHERE transaction_id = ?";
+            let raw = sqlx::query_scalar(raw).bind(id);
+            let raw: Vec<u8> = raw.fetch_one(self.store.pool()).await.unwrap();
+            beef.merge_raw_tx(raw, path).unwrap();
+        }
+        beef.to_binary().unwrap()
+    }
+
+    /// C is mined, its proof this store's own and checked.
+    pub async fn c_is_mined(&self) {
+        let c = "SELECT txid FROM transactions WHERE transaction_id = 3";
+        let c = sqlx::query_scalar(c).fetch_one(self.store.pool());
+        let c: String = c.await.unwrap();
+        mined_at(&self.store, &c, HEIGHT + 3).await;
     }
 
     /// ONE ROAD WHOLE: the action of `satoshis`, what follows it on that road,
@@ -475,4 +560,71 @@ impl Run {
         rows.push(self.row("- abort", &ended).await);
         rows
     }
+}
+
+/// The store with an action over C, made with these three words while P stood,
+/// which holds C's change and G; then P reads `failed` and `sql` is run over
+/// it. A signed one is met by the next opening, as an earlier version left it;
+/// a template by the process that made it, which alone can sign it.
+pub async fn left(sql: &str, no_send: bool, sign: bool, delayed: bool) -> (File, Run, Made) {
+    left_holding(&[KEPT, OF_C, OF_G], sql, no_send, sign, delayed).await
+}
+
+/// [`left`], the action made of `coins` and no other.
+pub async fn left_holding(
+    coins: &[i64],
+    sql: &str,
+    no_send: bool,
+    sign: bool,
+    delayed: bool,
+) -> (File, Run, Made) {
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    let args = args(SMALL, no_send, sign, delayed);
+    let made = run.offering(args, coins, &[]).await;
+    let failed = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;";
+    write_in(&file, &format!("{failed}{sql}")).await;
+    if !sign {
+        return (file, run, made);
+    }
+    close(run.store).await;
+    let run = Run::over(file.opened().await).await;
+    (file, run, made)
+}
+
+/// The store with no record and `sql` run over it, opened again.
+pub async fn scene(sql: &str) -> (File, Run) {
+    let file = File::left_as(PROVEN).await;
+    let store = file.opened().await;
+    let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+    sqlx::query(delete).execute(store.writer()).await.unwrap();
+    close(store).await;
+    write_in(&file, sql).await;
+    let run = Run::over(file.opened().await).await;
+    (file, run)
+}
+
+pub async fn write_in(file: &File, sql: &str) {
+    let mut raw = file.raw().await;
+    let sql = sqlx::AssertSqlSafe(sql.to_string());
+    sqlx::raw_sql(sql).execute(&mut raw).await.unwrap();
+    raw.close().await.unwrap();
+}
+
+pub fn same(rows: &[String], review: &str, expected: &str) {
+    let expected = expected
+        .replace("{review}", review)
+        .replace("{ended}", ENDED)
+        .replace("{taken}", TAKEN);
+    let expected: Vec<&str> = expected.trim().lines().map(str::trim).collect();
+    for (at, row) in rows.iter().enumerate() {
+        assert_eq!(row, expected.get(at).unwrap_or(&""), "row {at}");
+    }
+    assert_eq!(rows.len(), expected.len());
+}
+
+/// `sql` with P's txid for `{P}` and C's for `{C}`.
+pub fn of(sql: &str) -> String {
+    let txid = |id| format!("(SELECT txid FROM transactions WHERE transaction_id = {id})");
+    sql.replace("{P}", &txid(2)).replace("{C}", &txid(3))
 }
