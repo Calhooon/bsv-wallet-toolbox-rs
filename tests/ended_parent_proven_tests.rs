@@ -2,7 +2,7 @@
 //! carried the bytes: C stands on the ended P (`common/ended_parent.rs`), C is
 //! mined, and the store holds its checked proof. What is built on C is made,
 //! signed and posted on every road, and no bundle that leaves carries P,
-//! whether the caller's `inputBEEF` or the bundle the action was made with
+//! whether the caller's `inputBEEF`, P whole in it or by its txid alone, or the bundle the action was made with
 //! was written while C had no proof.
 //!
 //! A row is `road: answer | the actions and the coins they hold | calls`.
@@ -69,15 +69,72 @@ const MADE_BEFORE: &str = "
 /// C's kept coin named with the bundle C was made with, C over P.
 #[tokio::test]
 async fn a_proven_payment_named_with_its_old_bundle_is_spent_on_every_road() {
-    let mut rows = Vec::new();
-    for road in KEPT_ROADS {
-        let (_file, mut run) = scene(KEEP).await;
-        run.bundle = Some(run.unproven_bundle().await);
+    for by_txid in [false, true] {
+        let mut rows = Vec::new();
+        for road in KEPT_ROADS {
+            let (_file, mut run) = scene(KEEP).await;
+            run.bundle = Some(match by_txid {
+                true => run.bundle_naming_p().await,
+                false => run.unproven_bundle().await,
+            });
+            run.c_is_mined().await;
+            rows.extend(run.kept_road(road).await);
+            close(run.store).await;
+        }
+        same(&rows, "reviewed", NAMED);
+    }
+}
+
+/// With no proof of C the same call is refused: by C's record, else by P.
+#[tokio::test]
+async fn a_failed_payment_named_by_its_txid_refuses_what_has_no_proof() {
+    for (fault, refused) in [
+        (FAULT, ENDED),
+        (
+            "",
+            "InvalidParameter: Validation error: inputs[0]: output C.1 is not spendable: ",
+        ),
+    ] {
+        for road in KEPT_ROADS {
+            let (_file, mut run) = scene(&format!("{KEEP}{fault}")).await;
+            run.bundle = Some(run.bundle_naming_p().await);
+            let rows = run.kept_road(road).await;
+            assert!(
+                rows[0].starts_with(&format!("{road}: {refused}")),
+                "{}",
+                rows[0]
+            );
+            assert!(rows[0].ends_with(" | no action | no call"), "{}", rows[0]);
+            close(run.store).await;
+        }
+    }
+}
+
+/// C's proof is stored and nobody checked it. A road that asks the headers
+/// checks it and goes on without P; one that asks nobody takes it for none.
+#[tokio::test]
+async fn a_stored_proof_nobody_has_checked_cuts_nothing_until_it_is_checked() {
+    for (road, answer) in [
+        ("sign", ENDED),
+        ("sendWith later", ENDED),
+        ("sendWith", "no bytes, sendWith unproven"),
+    ] {
+        let sign = road != "sign";
+        let (file, run, made) = left_holding(&[KEPT, OF_C], "", sign, sign, false).await;
         run.c_is_mined().await;
-        rows.extend(run.kept_road(road).await);
+        let unchecked = of("DELETE FROM proof_root_checks WHERE txid = {C}");
+        write_in(&file, &unchecked).await;
+        let said = match road {
+            "sign" => run.sign(&made, Some(true), None, None).await,
+            _ => run.send_with(&made, road == "sendWith later").await,
+        };
+        assert_eq!(said, answer, "{road}");
+        assert_eq!(
+            run.posted_without_p(&[3, 5]).await.len(),
+            usize::from(road == "sendWith")
+        );
         close(run.store).await;
     }
-    same(&rows, "reviewed", NAMED);
 }
 
 /// The action was made while C had no proof; its proof came before the rest of

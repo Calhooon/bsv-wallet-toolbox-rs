@@ -470,6 +470,12 @@ impl Run {
         let mut args = args(7_700, no_send, true, delayed);
         args.inputs = Some(vec![input]);
         args.input_beef.clone_from(&self.bundle);
+        let by_txid = |bytes: &Vec<u8>| {
+            let beef = Beef::from_binary(bytes).unwrap();
+            beef.txs().iter().any(|tx| tx.is_txid_only())
+        };
+        let known = self.bundle.as_ref().is_some_and(by_txid);
+        args.options.as_mut().unwrap().trust_self = known.then_some(TrustSelf::Known);
         (self.create(args).await, script)
     }
 
@@ -491,6 +497,25 @@ impl Run {
             let raw: Vec<u8> = raw.fetch_one(self.store.pool()).await.unwrap();
             beef.merge_raw_tx(raw, path).unwrap();
         }
+        beef.to_binary().unwrap()
+    }
+
+    /// The bundle of C whose caller knows that the store holds P: P by its
+    /// txid alone.
+    pub async fn bundle_naming_p(&self) -> Vec<u8> {
+        let txid = "SELECT txid FROM transactions WHERE transaction_id = 2";
+        let txid: String = sqlx::query_scalar(txid)
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap();
+        let raw = "SELECT raw_tx FROM transactions WHERE transaction_id = 3";
+        let raw: Vec<u8> = sqlx::query_scalar(raw)
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap();
+        let mut beef = Beef::new();
+        beef.merge_txid_only(Txid::from_hex(&txid).unwrap());
+        beef.merge_raw_tx(raw, None).unwrap();
         beef.to_binary().unwrap()
     }
 

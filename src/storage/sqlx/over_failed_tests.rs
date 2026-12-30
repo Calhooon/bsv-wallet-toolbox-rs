@@ -5,7 +5,8 @@ use super::*;
 use crate::proof_leaf::{honest_path, tx_of_len, txid_of};
 use crate::services::mock::MockWalletServices;
 use crate::services::WalletServices;
-use crate::storage::WalletStorageWriter;
+use crate::storage::sqlx::beef_verification::verify_beef_merkle_proofs;
+use crate::storage::{BeefVerificationMode, WalletStorageWriter};
 
 /// P, `failed`; the second transaction spends it and has `len` bytes.
 async fn over(len: usize) -> (StorageSqlx, [Vec<u8>; 2]) {
@@ -108,4 +109,66 @@ async fn a_proof_whose_root_the_headers_refuse_cuts_nothing() {
         assert_eq!(failed.unwrap(), (!held).then(|| txid_of(&p)));
         assert_eq!(beef.txs().len(), if held { 1 } else { 2 });
     }
+}
+
+/// The headers that refuse one root.
+struct AllBut(String);
+
+#[async_trait::async_trait]
+impl ChainTracker for AllBut {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        _: u32,
+    ) -> std::result::Result<bool, bsv_rs::transaction::ChainTrackerError> {
+        Ok(root != self.0)
+    }
+    async fn current_height(
+        &self,
+    ) -> std::result::Result<u32, bsv_rs::transaction::ChainTrackerError> {
+        Ok(900_100)
+    }
+}
+
+/// Of two payments made on one proven transaction the headers hold the root of
+/// the failed one's stored proof and refuse the other's: nothing leaves the
+/// bundle, and the refused path is not in it, so a receiver takes it.
+#[tokio::test]
+async fn a_path_the_headers_refuse_does_not_leave_with_the_bundle() {
+    let fund = tx_of_len(100, 9);
+    let spending_fund = |len| {
+        let mut raw = tx_of_len(len, 2);
+        raw[5..37].copy_from_slice(&bsv_rs::primitives::hash::sha256d(&fund));
+        raw
+    };
+    let (p, other) = (spending_fund(100), spending_fund(101));
+    let (store, _) = over(100).await;
+    let is_p = "UPDATE transactions SET txid = ? WHERE status = 'failed'";
+    let is_p = sqlx::query(is_p).bind(txid_of(&p)).execute(store.writer());
+    is_p.await.unwrap();
+    for raw in [&p, &other] {
+        proven(&store, raw).await;
+    }
+    let mut beef = Beef::new();
+    let path = beef.merge_bump(honest_path(&txid_of(&fund), 899_000).0);
+    beef.merge_raw_tx(fund.clone(), Some(path)).unwrap();
+    for raw in [&p, &other] {
+        beef.merge_raw_tx(raw.clone(), None).unwrap();
+    }
+    let headers = AllBut(honest_path(&txid_of(&other), 900_000).1);
+    let proofs = Proofs {
+        writer: None,
+        tracker: Some(&headers),
+    };
+    let roots = [txid_of(&p), txid_of(&other)];
+    let mut conn = store.pool().acquire().await.unwrap();
+    let failed = failed_in(&mut conn, proofs, &mut beef, &roots).await;
+    assert_eq!(failed.unwrap(), None);
+    assert_eq!(beef.txs().len(), 3);
+    let mut sent = Beef::from_binary(&beef.to_binary().unwrap()).unwrap();
+    let (mode, known) = (BeefVerificationMode::Strict, HashSet::new());
+    let received = verify_beef_merkle_proofs(&mut sent, &headers, mode, &known).await;
+    assert!(received.unwrap());
+    let named: HashSet<usize> = beef.txs().iter().filter_map(BeefTx::bump_index).collect();
+    assert_eq!(named.len(), beef.bumps().len());
 }

@@ -901,14 +901,17 @@ async fn stored_post_beef(
     }
     super::create_action::prune_beef_to_roots(&mut beef, &roots)?;
     // Cut at the proofs that came since these bundles were stored. What stands
-    // on a failed payment still is refused in the write of the post's start.
+    // on a failed payment still is refused before anything is asked; one that
+    // fails from here on, in the write of the post's start.
     let tracker = storage.get_chain_tracker().await;
     let proofs = Proofs {
         writer: Some(storage.writer()),
         tracker: tracker.as_deref(),
     };
     let mut conn = storage.pool().acquire().await?;
-    failed_in(&mut conn, proofs, &mut beef, &roots).await?;
+    if let Some(txid) = failed_in(&mut conn, proofs, &mut beef, &roots).await? {
+        return Err(Error::FailedAncestor { txid });
+    }
     drop(conn);
     // bsv-rs 0.9.0 judges the order held: BRC-62 requires parents ahead of children.
     beef.sort_txs();
