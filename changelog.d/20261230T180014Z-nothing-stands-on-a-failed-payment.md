@@ -10,4 +10,5 @@
     - Where something `completed` stands between the two, the action is left until that one has a proof in the store. If that one has none and its request names none, only the re-check of the failed payment brings the action back.
     - One signed with `noSend` is not sent. The review ends it with whatever else is built on the failed payment where that payment is over and its request has ended; else it stays until its host aborts it.
     - One whose rows do not read is left and named in one warning (`unsent_over_failed_left_unread`), and the review goes on to the others.
+  - A limit: `signAction` over a remote store hands out, and posts at once, the bundle the server gave when the action was made, not cut at a proof that came between the two.
   - A limit: an action that waits on a coin the store holds no row of (named in `inputs` with its `inputBEEF`) is refused at `signAction` and at every send, but the review does not come to it. It holds its coins until its host aborts it.
