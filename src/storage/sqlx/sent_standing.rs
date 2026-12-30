@@ -5,8 +5,9 @@
 //! decided.
 //!
 //! WHAT THE PERSON MAY DO is asked, not worked out here. Of a live payment it
-//! is the abort's own decision (`abort_action::abort_verdict_on`), which names
-//! beside a refusal what keeps the abort closed. Of an ended one a second
+//! is the abort's own decision (`abort_action::abort_verdict_on`), which says
+//! beside a refusal what closed it; who that is is worked out here, for the
+//! reader alone (`held::closed_by_on`). Of an ended one a second
 //! payment is safe on one ground alone: a checked proof beats it as the store
 //! reads now (`held::beaten_for_good_on`). One the wallet never signed is no
 //! other: whether its caller named an input, and so can complete it alone, is
@@ -14,7 +15,7 @@
 
 use sqlx::SqliteConnection;
 
-use super::abort_action::{abort_verdict_on, find_made, AbortVerdict, TransactionRecord};
+use super::abort_action::{abort_verdict_on, find_made, AbortVerdict, ClosedBy, TransactionRecord};
 use super::abort_recovery::never_posted_on;
 use super::end_record::EndCause;
 use super::held::beaten_for_good_on;
@@ -65,7 +66,10 @@ async fn standing_on(
             let state = live_state_on(storage, conn, tx, txid, &services).await?;
             match abort_verdict_on(storage, conn, tx, &tx.reference).await? {
                 AbortVerdict::Open(..) => (state, SentMay::Abort, None),
-                AbortVerdict::Refused(_, closed_by) => (state, SentMay::Wait, closed_by),
+                AbortVerdict::Refused(_, closed_by) => {
+                    let because = why_closed_on(storage, conn, txid, &closed_by).await?;
+                    (state, SentMay::Wait, because)
+                }
             }
         }
     };
@@ -75,6 +79,26 @@ async fn standing_on(
         may,
         because,
         services,
+    })
+}
+
+/// What closed the abort of the payment `txid`, for its person; none where it
+/// is a status that this version does not know.
+async fn why_closed_on(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    txid: Option<&str>,
+    closed_by: &ClosedBy,
+) -> Result<Option<SentBecause>> {
+    Ok(match (closed_by, txid) {
+        (ClosedBy::ItsStatus, _) => None,
+        (ClosedBy::OutputSpent, _) => Some(SentBecause::OutputSpent),
+        (ClosedBy::Held { held, carried }, Some(txid)) => {
+            Some(storage.closed_by_on(conn, txid, held, *carried).await?)
+        }
+        (ClosedBy::NoTxid | ClosedBy::Held { .. }, _) => {
+            Some(SentBecause::MayBeHeld { by: Vec::new() })
+        }
     })
 }
 

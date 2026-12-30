@@ -60,7 +60,6 @@
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
 use crate::storage::entities::TransactionStatus;
-use crate::storage::sent::SentBecause;
 use crate::storage::sqlx::stored_rows::{get, one_more_attempt};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -69,7 +68,7 @@ use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
 use super::abort_recovery::AbortMark;
 use super::ended_line::{end_on, With};
-use super::held::{lost_on, Lost};
+use super::held::{lost_on, Held, Lost};
 use super::locked_inputs::LOCKED_VERDICT_UNKNOWN;
 use super::spends::{built_on_rows_of, Line};
 use super::StorageSqlx;
@@ -128,10 +127,24 @@ pub(super) enum AbortKind {
 pub(super) enum AbortVerdict {
     /// The abort is open: its kind, and the line built on the action.
     Open(AbortKind, Line),
-    /// The abort is refused, with this error; and what keeps it closed, for a
-    /// reader who tells its person. None where that is the action's status
-    /// alone.
-    Refused(Error, Option<SentBecause>),
+    /// The abort is refused, with this error; and what the decision met.
+    Refused(Error, ClosedBy),
+}
+
+/// What closed an abort, as the decision met it. It is worked out no further
+/// here: a reader who tells a person asks who that is (`sent_standing.rs`),
+/// and the abort reads nothing for it.
+#[derive(Debug)]
+pub(super) enum ClosedBy {
+    /// The action's status, or that it is a received one.
+    ItsStatus,
+    /// It was sent and has no txid: whoever holds it, nothing names them.
+    NoTxid,
+    /// It is held, or, where it is `carried`, never sent by itself and one
+    /// built on it is.
+    Held { held: Held, carried: bool },
+    /// Another action spends an output of it.
+    OutputSpent,
 }
 
 // =============================================================================
@@ -242,12 +255,12 @@ pub(super) async fn abort_verdict_on(
 ) -> Result<AbortVerdict> {
     let kind = match validate_transaction_for_abort(tx) {
         Ok(kind) => kind,
-        Err(refusal) => return Ok(AbortVerdict::Refused(refusal, None)),
+        Err(refusal) => return Ok(AbortVerdict::Refused(refusal, ClosedBy::ItsStatus)),
     };
     let has_txid = tx.txid.as_deref().is_some_and(|txid| !txid.is_empty());
     if kind == AbortKind::Taken && !has_txid {
         let refusal = taken_refusal(tx, reference);
-        return Ok(AbortVerdict::Refused(refusal, Some(held_by_nobody_named())));
+        return Ok(AbortVerdict::Refused(refusal, ClosedBy::NoTxid));
     }
     // What is built on it, read once for the guard and for the end.
     let line = built_on_rows_of(conn, tx.transaction_id, tx.txid.as_deref()).await?;
@@ -268,41 +281,34 @@ pub(super) async fn abort_verdict_on(
         if let Some(one) = rows.iter().find_map(|id| held.remove(id)) {
             let others = held.keys().any(|id| !rows.contains(id));
             let carried = others && kind == AbortKind::Pending;
-            let closed_by = storage.closed_by_on(conn, txid, &one, carried).await?;
-            let closed_by = Some(closed_by);
-            if kind == AbortKind::Taken {
-                let refusal = taken_refusal(tx, reference);
-                return Ok(AbortVerdict::Refused(refusal, closed_by));
-            }
-            let refusal = one.refusal("abort action", txid, "aborted");
-            let refusal = refusal.abort_accepted(
-                reference,
-                bsv_rs::WalletRefusalClass::InvalidOperation,
-                Some(txid),
-                Some(&tx.status),
-                Some(one.word.word()),
-            );
+            let refusal = if kind == AbortKind::Taken {
+                taken_refusal(tx, reference)
+            } else {
+                one.refusal("abort action", txid, "aborted").abort_accepted(
+                    reference,
+                    bsv_rs::WalletRefusalClass::InvalidOperation,
+                    Some(txid),
+                    Some(&tx.status),
+                    Some(one.word.word()),
+                )
+            };
+            let closed_by = ClosedBy::Held { held: one, carried };
             return Ok(AbortVerdict::Refused(refusal, closed_by));
         }
     }
     let refusal = match kind {
         AbortKind::Pending => {
             let spent = outputs_spent(conn, tx.transaction_id).await?;
-            spent.map(|refusal| (refusal, SentBecause::OutputSpent))
+            spent.map(|refusal| (refusal, ClosedBy::OutputSpent))
         }
         AbortKind::Broadcast | AbortKind::Taken => {
-            no_txid(tx).map(|refusal| (refusal, held_by_nobody_named()))
+            no_txid(tx).map(|refusal| (refusal, ClosedBy::NoTxid))
         }
     };
     Ok(match refusal {
-        Some((refusal, closed_by)) => AbortVerdict::Refused(refusal, Some(closed_by)),
+        Some((refusal, closed_by)) => AbortVerdict::Refused(refusal, closed_by),
         None => AbortVerdict::Open(kind, line),
     })
-}
-
-/// A sent action with no txid: whoever holds it, nothing on record names them.
-fn held_by_nobody_named() -> SentBecause {
-    SentBecause::MayBeHeld { by: Vec::new() }
 }
 
 /// [`abort_verdict_on`] for a reader: what an abort of the user's action

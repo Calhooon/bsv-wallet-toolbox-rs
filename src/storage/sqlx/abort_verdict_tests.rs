@@ -202,7 +202,7 @@ async fn the_verdict_asked_without_the_abort_is_the_aborts_own_answer() {
 fn an_answer_that_is_not_the_verdict_fails_the_check() {
     let refusal = |word: &str| Error::InvalidTransactionStatus(word.to_string());
     let open = || Ok(AbortVerdict::Open(AbortKind::Pending, Line::default()));
-    let refused = |word: &str| Ok(AbortVerdict::Refused(refusal(word), None));
+    let refused = |word: &str| Ok(AbortVerdict::Refused(refusal(word), ClosedBy::ItsStatus));
     let busy = || Error::DatabaseError("busy".to_string());
     let aborted = || Ok(AbortActionResult { aborted: true });
     assert!(agree(&open(), &aborted()));
@@ -213,6 +213,30 @@ fn an_answer_that_is_not_the_verdict_fails_the_check() {
     assert!(!agree(&refused("held"), &aborted()));
     assert!(!agree(&Err(busy()), &aborted()));
     assert!(!agree(&Err(busy()), &Err(refusal("held"))));
+}
+
+/// A payment a service took is refused by its own status: the history of its
+/// request is not read, so one that is not text changes no answer. Who may
+/// hold it is worked out for a reader alone.
+#[tokio::test]
+async fn an_abort_of_a_taken_payment_does_not_read_its_requests_history() {
+    let Scene { store, user_id, .. } = &scene().await;
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET history = x'ff00' \
+         WHERE txid = (SELECT txid FROM transactions WHERE reference = 'taken')",
+    )
+    .execute(store.writer())
+    .await
+    .unwrap();
+    let args = AbortActionArgs {
+        reference: "taken".to_string(),
+    };
+    let answer = abort_action_internal(store, *user_id, args).await;
+    let Err(Error::SdkError(bsv_rs::Error::AbortAccepted(_))) = &answer else {
+        panic!("not the typed refusal: {answer:?}");
+    };
+    let told = answer.unwrap_err().to_string();
+    assert!(told.contains("records an acceptance"), "{told}");
 }
 
 /// Every row of the store, each request's history among them, is as it was,
