@@ -21,6 +21,7 @@ use bsv_wallet_toolbox_rs::{
     MonitorStorage, Result as ToolboxResult, StorageSqlx, WalletStorageProvider,
     WalletStorageWriter,
 };
+use standing::with_and_without::{scenes, the_same_each_time};
 use standing::*;
 
 struct Line {
@@ -977,4 +978,30 @@ async fn a_beaten_payment_the_retire_does_not_end_is_refused() {
         }
     }
     told(&wrong);
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("held_at_the_doors_tests.rs"),
+        scenes![
+            a_payment_a_completed_one_is_built_on_is_not_aborted,
+            a_taken_payment_another_proof_has_beaten_ends_by_the_abort_and_the_retire,
+            a_coin_a_proof_shows_lost_is_not_given_back_by_an_abort,
+            a_beaten_payment_ends_with_what_is_built_on_it_in_one_write,
+            a_taken_request_beside_an_ended_row_is_not_retired,
+            a_coin_is_not_given_back_once_a_mined_grandchild_shows_it_spent,
+            an_old_word_of_a_status_source_keeps_no_beaten_line,
+            a_root_a_source_holds_is_raised_as_every_take_is,
+            an_explorers_unspent_word_gives_back_no_coin_a_proof_shows_lost,
+            a_sources_word_that_is_not_applied_is_not_recorded_and_changes_no_later_answer,
+            a_dry_run_answers_what_the_real_run_answers_and_writes_nothing,
+            the_climb_records_no_word_that_could_not_be_applied,
+            a_status_sources_word_raises_no_beaten_payment,
+            no_cut_and_no_later_ask_offers_a_coin_a_proof_shows_lost,
+            a_beaten_payment_the_retire_does_not_end_is_refused
+        ],
+    );
 }

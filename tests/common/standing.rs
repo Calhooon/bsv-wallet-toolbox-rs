@@ -2,6 +2,9 @@
 //! of them: what the tests of the coins of standing payments share.
 #![allow(dead_code)]
 
+#[path = "with_and_without.rs"]
+pub mod with_and_without;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -50,6 +53,7 @@ pub async fn open(root: &PrivateKey, key: &str) -> (StorageSqlx, W) {
     let store = StorageSqlx::in_memory().await.unwrap();
     store.migrate("standing", &key.repeat(64)).await.unwrap();
     store.make_available().await.unwrap();
+    with_and_without::on(store.writer()).await;
     let w: W = Wallet::new(Some(root.clone()), store.clone(), unspent())
         .await
         .unwrap();
@@ -129,6 +133,7 @@ pub async fn unsigned(w: &W, satoshis: u64) -> Vec<u8> {
 pub async fn try_abort(w: &W, reference: &str) -> Result<(), String> {
     let reference = reference.to_string();
     let answer = w.abort_action(AbortActionArgs { reference }, APP).await;
+    with_and_without::heard(&answer);
     answer.map(|_| ()).map_err(|e| e.to_string())
 }
 

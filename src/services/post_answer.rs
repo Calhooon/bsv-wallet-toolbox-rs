@@ -220,8 +220,9 @@ impl Said {
         }
     }
 
-    /// An ARC-family HTTP refusal: what the body says, field by field, where
-    /// it is a document, else the body as the text.
+    /// An ARC-family HTTP refusal: what the body says, field by field. A body
+    /// that is no document, or gives no reason, has no text: it can be
+    /// anybody's.
     pub(crate) fn of_refusal(http_code: u16, body: &str) -> Self {
         let document = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
         let field = |name: &str| {
@@ -232,8 +233,7 @@ impl Said {
         };
         let text = ["extraInfo", "detail", "error", "reason", "title"]
             .into_iter()
-            .find_map(field)
-            .unwrap_or(body);
+            .find_map(field);
         let code = document
             .get("status")
             .and_then(serde_json::Value::as_u64)
@@ -244,7 +244,7 @@ impl Said {
             .unwrap_or_default();
         Self::of_status(
             field("txStatus").unwrap_or_default(),
-            Some(text),
+            text,
             Some(code.unwrap_or(http_code)),
             Some(&competing),
         )

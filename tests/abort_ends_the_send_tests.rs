@@ -8,8 +8,11 @@ mod one_wallet;
 mod posted;
 #[path = "common/roads.rs"]
 mod roads;
+#[path = "common/with_and_without.rs"]
+mod with_and_without;
 
 use std::time::Duration;
+use with_and_without::{scenes, the_same_each_time};
 
 use bsv_rs::wallet::AbortActionArgs;
 use bsv_wallet_toolbox_rs::storage::*;
@@ -89,6 +92,7 @@ async fn never_posted_once_aborted(road: &str) {
     for row in ["unprocessed", "sending", "nosend", "nonfinal", "unsigned"] {
         for request in REQUESTS {
             let f = Fixture::new().await;
+            with_and_without::on(f.store.writer()).await;
             let services = Records::new();
             f.store.set_services(services.clone());
             let (t, id) = payment(&f, row, request).await;
@@ -97,6 +101,7 @@ async fn never_posted_once_aborted(road: &str) {
             };
             let road = roads::road(&f, road).await;
             let answer = road.storage.abort_action(&road.auth, args).await;
+            with_and_without::heard(&answer);
             if answer.is_err() {
                 continue;
             }
@@ -124,6 +129,7 @@ async fn never_posted_once_aborted(road: &str) {
 async fn a_payment_waiting_to_be_sent_is_not_abandoned() {
     for (request, sent) in [("unsent", true), ("sending", true), ("unprocessed", false)] {
         let f = Fixture::new().await;
+        with_and_without::on(f.store.writer()).await;
         let services = Records::new();
         f.store.set_services(services.clone());
         let (_, id) = payment(&f, "unprocessed", request).await;
@@ -142,4 +148,18 @@ async fn a_payment_waiting_to_be_sent_is_not_abandoned() {
         }
         assert_eq!(posts, usize::from(sent), "{request}");
     }
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("abort_ends_the_send_tests.rs"),
+        scenes![
+            an_aborted_payment_is_never_posted,
+            a_payment_aborted_over_the_client_is_never_posted,
+            a_payment_waiting_to_be_sent_is_not_abandoned
+        ],
+    );
 }

@@ -19,8 +19,11 @@ mod offer_clock;
 mod real_ladder;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
+#[path = "common/with_and_without.rs"]
+mod with_and_without;
 
 use real_ladder::*;
+use with_and_without::{scenes, the_same_each_time};
 
 /// ROW (a): the first rung refuses and both explorers relay their node's
 /// refusal, whatever its reason. After that one post alone, by the create
@@ -109,4 +112,19 @@ async fn a_double_spend_word_of_the_first_rung_holds() {
         }
     }
     all_as_told(&wrong);
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("real_ladder_abort_tests.rs"),
+        scenes![
+            a_payment_every_rung_refuses_is_aborted_after_one_post,
+            a_silent_rung_holds_until_every_rung_refuses_a_later_post,
+            a_payment_any_rung_took_is_not_aborted,
+            a_double_spend_word_of_the_first_rung_holds
+        ],
+    );
 }

@@ -11,11 +11,14 @@ mod common;
 mod offer_clock;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
+#[path = "common/with_and_without.rs"]
+mod with_and_without;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use with_and_without::{scenes, the_same_in_part};
 
 use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
@@ -295,6 +298,7 @@ struct Scene {
     script: Script,
     named_too: Arc<Mutex<Vec<String>>>,
     calls: Arc<AtomicUsize>,
+    answers: with_and_without::Answers,
 }
 
 /// A wallet with three proven coins of its own, one an action.
@@ -304,6 +308,7 @@ async fn scene() -> Scene {
     let identity = root.public_key().to_hex();
     store.migrate("abort", &identity).await.unwrap();
     store.make_available().await.unwrap();
+    with_and_without::on(store.writer()).await;
     let answer = Arc::new(Mutex::new(Answer::Each(Word::Takes, Word::Takes)));
     let script = Script::default();
     let named_too = Arc::default();
@@ -329,6 +334,7 @@ async fn scene() -> Scene {
     .await
     .unwrap();
     Scene {
+        answers: with_and_without::answers(),
         root,
         auth: AuthId::with_user_id(&identity, user.user_id),
         store,
@@ -571,7 +577,9 @@ impl Scene {
         let args = AbortActionArgs {
             reference: txid.to_string(),
         };
-        let answer = match self.wallet.abort_action(args, Some(ORIGIN)).await {
+        let answer = self.wallet.abort_action(args, Some(ORIGIN)).await;
+        self.answers.heard(&answer);
+        let answer = match answer {
             Ok(done) if done.aborted => "aborted",
             Ok(_) => "left",
             Err(bsv_rs::Error::AbortAccepted(_)) => "refused",
@@ -596,7 +604,9 @@ impl Scene {
         let args = AbortActionArgs {
             reference: txid.to_string(),
         };
-        let answer = match self.store.abort_action(&self.auth, args).await {
+        let answer = self.store.abort_action(&self.auth, args).await;
+        self.answers.heard(&answer);
+        let answer = match answer {
             Ok(done) if done.aborted => "aborted",
             Ok(_) => "left",
             Err(SdkError(bsv_rs::Error::AbortAccepted(_))) => "refused",
@@ -948,6 +958,7 @@ async fn a_payment_carried_by_anothers_post_waits_for_its_own_offer() {
         reference: parent.clone(),
     };
     let refused = s.wallet.abort_action(args, Some(ORIGIN)).await;
+    s.answers.heard(&refused);
     assert!(matches!(refused, Err(bsv_rs::Error::AbortAccepted(_))));
 
     // The child, refused by both, is aborted; the parent is then offered
@@ -1926,6 +1937,7 @@ async fn services_set_in_the_middle_of_a_receipt_post_only_in_flight() {
         let identity = root.public_key().to_hex();
         store.migrate("abort", &identity).await.unwrap();
         store.make_available().await.unwrap();
+        with_and_without::on(store.writer()).await;
         let (user, _) = store.find_or_insert_user(&identity).await.unwrap();
         let auth = AuthId::with_user_id(&identity, user.user_id);
         let headers = Arc::new(Lands {
@@ -2702,6 +2714,7 @@ async fn a_switch_to_a_backup_carries_the_record() {
         let key = PrivateKey::random().public_key().to_hex();
         backup.migrate("backup", &key).await.unwrap();
         backup.make_available().await.unwrap();
+        with_and_without::on(backup.writer()).await;
         let identity = s.auth.identity_key.clone();
         for store in [&s.store, &backup] {
             let (user, _) = store.find_or_insert_user(&identity).await.unwrap();
@@ -2746,7 +2759,9 @@ async fn a_switch_to_a_backup_carries_the_record() {
         let ask = AbortActionArgs {
             reference: t.clone(),
         };
-        let aborted = manager.abort_action(&auth, ask).await.is_ok();
+        let aborted = manager.abort_action(&auth, ask).await;
+        s.answers.heard(&aborted);
+        let aborted = aborted.is_ok();
         println!("R7 (6) {by}: moved by the start {}, by the words {}; here {here}; there {there:?}, aborted {aborted}", started > synced, told > started);
         let moved = started > synced && told > started;
         if !moved || here != "refused" || aborted || there != s.record(&t).await {
@@ -2754,4 +2769,60 @@ async fn a_switch_to_a_backup_carries_the_record() {
         }
     }
     assert!(wrong.is_empty(), "not carried to the backup: {wrong:#?}");
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+mod the_abort_answers_the_same_with_and_without_the_record {
+    use super::*;
+
+    const SCENES: &[(&str, fn())] = scenes![
+        the_abort_by_what_the_post_left,
+        only_a_definitive_refusal_keeps_nothing,
+        a_later_refusal_replaces_a_broadcasters_silence,
+        a_post_with_no_words_is_settled_by_the_next_posts_words,
+        a_parent_and_child_sent_together_and_refused_are_aborted,
+        a_payment_carried_by_anothers_post_waits_for_its_own_offer,
+        a_post_cut_off_is_open_until_the_next_posts_words,
+        a_post_in_flight_now_reads_apart_from_one_not_answered,
+        what_keeps_a_refused_payment_from_its_abort,
+        every_path_records_each_broadcaster_it_tried,
+        the_post_record_read,
+        a_payment_with_a_post_in_flight_is_not_aborted,
+        a_post_in_flight_that_is_then_taken_finds_its_payment_standing,
+        a_dropped_post_does_not_hold_its_payment,
+        an_abort_ahead_of_the_words_write_is_refused,
+        an_abort_that_commits_after_a_path_read_its_request_ends_the_post,
+        an_ancestors_abort_that_commits_after_a_path_read_its_request_ends_the_post,
+        the_wallets_post_holds_a_grandparent_from_its_start,
+        services_set_in_the_middle_of_a_receipt_post_only_in_flight,
+        a_bundle_out_with_a_post_of_what_it_carries_reports_on_it,
+        a_carried_payment_that_was_taken_gets_no_record_write,
+        a_refusal_beside_another_post_does_not_undo_its_word,
+        a_refusal_in_a_bundles_post_does_not_undo_the_payments_word,
+        a_carrying_post_reports_on_the_payment_whatever_started_since,
+        a_stored_send_with_nothing_left_to_send_leaves_no_mark,
+        a_start_with_no_guard_leaves_no_other_post_alone,
+        a_report_with_no_guard_is_never_solo,
+        a_switch_to_a_backup_carries_the_record
+    ];
+
+    fn part(part: usize) {
+        the_same_in_part(include_str!("abort_post_record_tests.rs"), SCENES, part, 3);
+    }
+
+    #[test]
+    fn in_a_third_of_the_scenes() {
+        part(0);
+    }
+
+    #[test]
+    fn in_another_third_of_the_scenes() {
+        part(1);
+    }
+
+    #[test]
+    fn in_the_last_third_of_the_scenes() {
+        part(2);
+    }
 }

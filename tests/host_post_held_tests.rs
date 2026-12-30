@@ -17,8 +17,11 @@ mod offer_clock;
 mod real_ladder;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
+#[path = "common/with_and_without.rs"]
+mod with_and_without;
 
 use std::sync::Arc;
+use with_and_without::{scenes, the_same_each_time};
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::{Beef, MerklePath, MockChainTracker, Transaction, TransactionOutput};
@@ -504,4 +507,21 @@ async fn a_fault_about_one_of_two_frees_neither() {
         let told = if faulty { HELD } else { FREED };
         assert_eq!(p.abort().await, told, "{}", p.record().await);
     }
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("host_post_held_tests.rs"),
+        scenes![
+            a_named_transaction_not_held_records_the_words_on_what_it_carries,
+            a_transaction_taken_in_while_the_post_is_out_is_not_reported_on,
+            a_payment_named_in_upper_case_is_reported_on,
+            a_named_transaction_with_no_request_does_not_stop_the_report,
+            a_report_that_answers_an_error_frees_nothing,
+            a_fault_about_one_of_two_frees_neither
+        ],
+    );
 }
