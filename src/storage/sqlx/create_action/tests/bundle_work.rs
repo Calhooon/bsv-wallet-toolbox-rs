@@ -6,15 +6,15 @@
 //! process has retired, as the kernel keeps it: a busy machine takes longer
 //! over them and runs no more of them. Elsewhere that count is not to be had
 //! by every process. Neither path is looked at by a pick of coins, so the
-//! statements that go over a whole basket are counted beside them
-//! (`change_coins::note_basket_read`). Each reading is taken in a process of
+//! statements that go over a whole basket, and those that read what is withheld,
+//! are counted beside them (`change_coins::note_statement`). Each reading is taken in a process of
 //! its own that runs one case and nothing else, so no other test is counted;
 //! a meter that reads nothing fails the test.
 
 use super::super::*;
 use super::bundle_shapes::*;
 use super::split_txid_only_entries;
-use crate::storage::sqlx::create_action::change_coins::{BASKET_READS, BY_QUERY};
+use crate::storage::sqlx::create_action::change_coins::{BY_QUERY, STATEMENTS};
 use crate::storage::sqlx::create_action::gathered::one_at_a_time::{self, with_few};
 use crate::storage::sqlx::create_action::gathered::FEW;
 use bsv_rs::transaction::MockChainTracker;
@@ -39,8 +39,8 @@ struct Work {
     instructions: Option<u64>,
     /// Paths looked at on this thread.
     paths: u64,
-    /// Statements on this thread that went over a whole basket.
-    basket_reads: u64,
+    /// Statements on this thread over a whole basket, or of what is withheld.
+    statements: u64,
 }
 
 impl Work {
@@ -51,7 +51,7 @@ impl Work {
             #[cfg(not(target_os = "macos"))]
             instructions: None,
             paths: one_at_a_time::LOOKED_AT.get(),
-            basket_reads: BASKET_READS.get(),
+            statements: STATEMENTS.get(),
         }
     }
 
@@ -86,7 +86,7 @@ fn read(name: &str, case: &str, n: usize) -> Work {
     Work {
         instructions: next(),
         paths: next().unwrap(),
-        basket_reads: next().unwrap(),
+        statements: next().unwrap(),
     }
 }
 
@@ -104,7 +104,7 @@ fn say(from: Work) {
         "WORK={} {} {};",
         instructions.map_or("none".into(), |(now, from)| (now - from).to_string()),
         now.paths - from.paths,
-        now.basket_reads - from.basket_reads
+        now.statements - from.statements
     );
 }
 
@@ -139,14 +139,26 @@ fn shape(name: &str) -> Shape {
     }
 }
 
-/// `createAction` that spends `n` received coins, no one of them proven.
-async fn create(n: usize, shape: Shape) {
+/// `createAction` that spends `n` received coins, no one of them proven, in a
+/// store that withholds one coin more, or none.
+async fn create(n: usize, shape: Shape, withheld: bool) {
     let (
         Store {
             storage, user_id, ..
         },
         _,
-    ) = received(n, shape).await;
+    ) = received(n + 2 * usize::from(withheld), shape).await;
+    if withheld {
+        // The first coin is the third payment's, and the second wants it too:
+        // what the second made is withheld.
+        for sql in [
+            "UPDATE outputs SET spendable = 0, spent_by = 3 WHERE output_id = 1",
+            "INSERT INTO monitor_events (event, details) \
+             VALUES ('inputHeldByAnother', '{\"transactionId\":2,\"outputId\":1}')",
+        ] {
+            sqlx::query(sql).execute(storage.writer()).await.unwrap();
+        }
+    }
     let need = ((n as f64 - 0.4) * 985.0) as u64 - 20;
     let args = serde_json::from_value(serde_json::json!({
         "description": "a payment out",
@@ -180,19 +192,33 @@ fn function(case: &str, n: usize) {
 #[tokio::test]
 async fn an_action_over_received_coins_is_linear_in_them() {
     if let Some((case, n)) = asked() {
-        return create(n, shape(&case)).await;
+        let (at, withheld) = match case.strip_suffix("-withheld") {
+            Some(at) => (at, true),
+            None => (case.as_str(), false),
+        };
+        return create(n, shape(at), withheld).await;
     }
     let name = "an_action_over_received_coins_is_linear_in_them";
-    for case in ["own", "one"] {
-        let reads = at_most_five(name, case, 250).map(|work| work.basket_reads);
-        println!("{case}: {reads:?} statements over the basket");
-        // Those of the first picks and one more, in each of the two passes.
-        let most = 2 * (BY_QUERY as u64 + 1);
-        assert!(reads[0] > 0, "{case}: no statement is counted");
-        assert!(
-            reads[1] <= most,
-            "{case}: {reads:?} statements over the basket, at most {most}"
-        );
+    for case in ["own", "one", "own-withheld"] {
+        let n = 250;
+        let statements = at_most_five(name, case, n).map(|work| work.statements);
+        println!("{case}: {statements:?} statements over the basket or of what is withheld");
+        for (count, n) in statements.into_iter().zip([n, 4 * n]) {
+            assert!(count > 0, "{case}: no statement is counted at {n}");
+            let first = BY_QUERY as u64;
+            // In each of the two passes: those of the first picks and one more.
+            let mut most = 2 * (first + 1);
+            if case.ends_with("withheld") {
+                // Each of the first picks reads what is withheld and asks
+                // again without it; the one more, and each pick after it,
+                // reads what is withheld.
+                most += 2 * (2 * first + 1 + n as u64 - first);
+            }
+            assert!(
+                count <= most,
+                "{case}: {count} statements at {n}, at most {most}"
+            );
+        }
     }
 }
 

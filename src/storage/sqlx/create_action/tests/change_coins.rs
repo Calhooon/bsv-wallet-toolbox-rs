@@ -203,6 +203,105 @@ async fn a_received_coin_unproven_since_the_coins_were_read_is_among_the_last() 
     assert_eq!(taken_back, [13, 2, 6, 37]);
 }
 
+/// A coin of the wallet's own whose proof is taken back after the coins were
+/// read is picked as a query puts it: after the proven ones that cover.
+#[tokio::test]
+async fn a_coin_unproven_since_the_coins_were_read_is_among_the_unproven() {
+    let offer = [13, 25, 37, 2];
+    let since = "UPDATE transactions SET status = 'unproven' WHERE transaction_id = 25";
+    let stands = picked_since(&offer, NO_RECORD, "SELECT 1", &[false; 3]).await;
+    assert_eq!(stands, [13, 25, 37, 2], "the next in order is the coin");
+    let taken_back = picked_since(&offer, NO_RECORD, since, &[false; 3]).await;
+    assert_eq!(taken_back[..2], [13, 37], "a proven coin goes ahead of it");
+    let by_query = {
+        let ahead = format!("{NO_RECORD}; {since}");
+        picked_since(&offer[1..], &ahead, "SELECT 1", &[false; 2]).await
+    };
+    assert_eq!(
+        taken_back[1..],
+        by_query,
+        "as coins read after it are picked"
+    );
+}
+
+/// A coin that arrives, is let go by another call or is proven after the coins
+/// were read is not seen by the pre-check, which holds no lock. The pick under
+/// the write reads the coins as they stand, and sees each of them, where it is
+/// among the coins that pick may take.
+#[tokio::test]
+async fn the_pick_under_the_write_sees_a_coin_the_pre_check_does_not() {
+    // The next in order: free, and of the least amount that covers.
+    const NEXT: i64 = 25;
+    for (what, ahead, since) in [
+        (
+            "arrives",
+            "UPDATE transactions SET status = 'sending' WHERE transaction_id = 25",
+            "UPDATE transactions SET status = 'completed' WHERE transaction_id = 25",
+        ),
+        (
+            "is let go",
+            "UPDATE outputs SET spendable = 0, spent_by = 7 WHERE output_id = 25",
+            "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE output_id = 25",
+        ),
+        (
+            "is proven",
+            "UPDATE transactions SET status = 'unproven' WHERE transaction_id = 25",
+            "UPDATE transactions SET status = 'completed' WHERE transaction_id = 25",
+        ),
+    ] {
+        let (storage, user_id, basket_id, _) = store().await;
+        let write = |sql: &'static str| {
+            let writer = storage.writer().clone();
+            async move { sqlx::raw_sql(sql).execute(&writer).await.unwrap() }
+        };
+        write(NO_RECORD).await;
+        write(ahead).await;
+        let offer = [13, NEXT, 37];
+        let mut conn = storage.pool().acquire().await.unwrap();
+        let mut reserved = PickReservation::new(Default::default());
+        let mut dry = ChangePick::DryRun {
+            reserved: &mut reserved,
+            skip: &[],
+            offer: Some(&offer),
+            rule: ReceivedRule::default(),
+            must_spend: &[],
+        };
+        let (mut coins, mut scripts) = (ChangeCoins::after(0), KeptScripts::default());
+        let mut pre_check = Vec::new();
+        for _ in 0..2 {
+            let ids = (user_id, basket_id, 0);
+            let coin = coins.pick(&mut conn, ids, 1, false, &mut dry, &mut scripts);
+            pre_check.push(coin.await.unwrap().unwrap().output_id);
+            write(since).await;
+        }
+        assert_eq!(pre_check, [13, 37], "{what}: the pre-check goes past it");
+
+        let mut tx = storage.write_tx().await.unwrap();
+        let mut picked = Vec::new();
+        for by_query in [0, usize::MAX] {
+            let mut within = ChangePick::Within {
+                allowed: &offer,
+                rule: ReceivedRule::default(),
+                must_spend: &[],
+            };
+            sqlx::raw_sql("SAVEPOINT picks")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let targets = [(1, false); 3];
+            let owner = (user_id, basket_id);
+            let coins = picks(&mut tx, owner, by_query, &targets, &mut within).await;
+            picked.push(coins.into_iter().flatten().map(|c| c.0).collect::<Vec<_>>());
+            sqlx::raw_sql("ROLLBACK TO picks")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(picked[0], [13, NEXT, 37], "{what}: the write sees it");
+        assert_eq!(picked[0], picked[1], "{what}: as a query for each");
+    }
+}
+
 /// A coin spent after the coins were read is passed over.
 #[tokio::test]
 async fn a_coin_taken_since_the_coins_were_read_is_passed_over() {

@@ -439,7 +439,7 @@ pub(super) async fn allocate_change_input_by(
             query = query.bind(*id);
         }
         #[cfg(test)]
-        super::change_coins::note_basket_read();
+        super::change_coins::note_statement();
         let row = query
             .bind(target)
             .bind(target)
@@ -450,6 +450,8 @@ pub(super) async fn allocate_change_input_by(
             None => false,
         };
         if may_withhold && not_withheld.is_none() {
+            #[cfg(test)]
+            super::change_coins::note_statement();
             let clause = leaving_out(&withheld_change_on(conn, user_id).await?);
             let some = !clause.is_empty();
             not_withheld = Some(clause);
