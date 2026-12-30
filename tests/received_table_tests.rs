@@ -1,7 +1,7 @@
 //! THE TABLE of a received coin: what each value of
 //! `WalletOptions::received_take` counts and what it lets an action spend, by
 //! the payment's word, by each road to the coin, and by whether the action
-//! names `underReceivedRule`. Beside it, one test for each thing the default
+//! names `underReceivedRule`, whole, for this payment or for another. Beside it, one test for each thing the default
 //! does. Real SQLite, a mock broadcaster; nothing is sent.
 
 #![cfg(feature = "sqlite")]
@@ -27,7 +27,7 @@ use common::{
     args, derived_key, other_lock, p2pkh_bytes, paying_out, payment, services, spend_beef_apart,
     Payment, Post, World, ORIGIN, RULE, WORTH,
 };
-use roads::{insertion, over_an_unproven_parent, Did, Road, KEPT, OUT, ROADS};
+use roads::{insertion, over_an_unproven_parent, Did, Named, Road, KEPT, NAMED, OUT, ROADS};
 use scenes::{Word, BYTES, HEIGHT, NODE};
 
 /// Another payment of [`WORTH`] to `root`, of coins no other spends.
@@ -102,7 +102,7 @@ impl World {
 }
 
 /// The table's cell: what is counted, and what an action does.
-fn cell(least: ReceivedTake, word: Word, road: Road, named: bool) -> (u64, Did) {
+fn cell(least: ReceivedTake, word: Word, road: Road, named: Named) -> (u64, Did) {
     let counted = match least {
         ReceivedTake::Node | ReceivedTake::NodeCounted => word >= Word::Node,
         ReceivedTake::CheckedProof => word == Word::Proof,
@@ -124,8 +124,14 @@ fn cell(least: ReceivedTake, word: Word, road: Road, named: bool) -> (u64, Did) 
         // The pick takes only what is counted: a payment a host holds for its
         // proof is spent by an action that names its coin.
         Did::NotOffered
-    } else if named && (road != Road::Allocator || word == Word::Proof) {
+    } else if named == Named::Whole && (road != Road::Allocator || word == Word::Proof) {
         Did::Spent { labelled: true }
+    } else if named.covers() && road != Road::Allocator {
+        // The store writes the plain label on it, as on any action given a
+        // received coin below its proof.
+        Did::Spent {
+            labelled: word < Word::Proof,
+        }
     } else if word >= any_action_spends_it_from {
         Did::Spent {
             labelled: word < Word::Proof,
@@ -148,13 +154,13 @@ async fn table_of(least: ReceivedTake) {
     let mut cells = 0;
     for word in words {
         for road in ROADS {
-            for labels in [&[][..], &[RULE]] {
+            for named in NAMED {
                 let w = World::standing_on(least, word, road == Road::Inputs).await;
                 let counted = w.counted(road == Road::Inputs).await;
-                let is = (counted, w.does(road, labels).await);
-                let name = format!("{least:?} {word:?} {road:?} named={}", !labels.is_empty());
+                let is = (counted, w.does_naming(road, named).await);
+                let name = format!("{least:?} {word:?} {road:?} named={named:?}");
                 println!("CELL {name}: {is:?}");
-                let should = cell(least, word, road, !labels.is_empty());
+                let should = cell(least, word, road, named);
                 if is != should {
                     wrong.push(format!("{name}: {is:?}, not {should:?}"));
                 }
@@ -162,7 +168,7 @@ async fn table_of(least: ReceivedTake) {
             }
         }
     }
-    assert_eq!(cells, 50);
+    assert_eq!(cells, 100);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -342,16 +348,15 @@ async fn the_table_of_a_payment_over_an_unproven_parent() {
         for arrival in ARRIVALS {
             for node in [false, true] {
                 for road in ROADS {
-                    for named in [false, true] {
+                    for named in NAMED {
                         let w = World::over_unproven(least, road, arrival, node).await;
-                        let labels = if named { &[RULE][..] } else { &[] };
-                        let did = w.does(road, labels).await;
+                        let did = w.does_naming(road, named).await;
                         let name =
-                            format!("{least:?} {arrival:?} node={node} {road:?} named={named}");
+                            format!("{least:?} {arrival:?} node={node} {road:?} named={named:?}");
                         println!("CELL {name}: {did:?}");
                         let word = if node { Word::Node } else { Word::Broadcaster };
-                        let should = if named && node && road != Road::Allocator {
-                            cell(least, word, road, true).1
+                        let should = if named.covers() && node && road != Road::Allocator {
+                            cell(least, word, road, named).1
                         } else if road.picks() {
                             Did::NotOffered
                         } else {
@@ -366,7 +371,7 @@ async fn the_table_of_a_payment_over_an_unproven_parent() {
             }
         }
     }
-    assert_eq!(cells, 180);
+    assert_eq!(cells, 360);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
 

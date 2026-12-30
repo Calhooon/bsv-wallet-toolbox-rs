@@ -14,7 +14,7 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::MonitorStorage;
 
 use crate::common::{
-    args, beef_paying_parts, derived_key, p2pkh_bytes, paying_out, payment, World, ORIGIN,
+    args, beef_paying_parts, derived_key, p2pkh_bytes, paying_out, payment, World, ORIGIN, RULE,
 };
 
 /// What an action pays beside the fee.
@@ -47,6 +47,42 @@ impl Road {
     /// Nobody names the coin: it is offered or it is not.
     pub fn picks(self) -> bool {
         matches!(self, Self::Pick | Self::Allocator)
+    }
+}
+
+/// What the labels of an action say of the received rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    Nothing,
+    /// `underReceivedRule`.
+    Whole,
+    /// `underReceivedRule:<txid>`, of the payment itself.
+    ThisPayment,
+    /// The same, of another payment.
+    Another,
+}
+
+pub const NAMED: [Named; 4] = [
+    Named::Nothing,
+    Named::Whole,
+    Named::ThisPayment,
+    Named::Another,
+];
+
+impl Named {
+    /// Does the word cover the payment?
+    pub fn covers(self) -> bool {
+        matches!(self, Self::Whole | Self::ThisPayment)
+    }
+
+    /// The labels that say it, the payment being `txid`.
+    pub fn labels(self, txid: &str) -> Vec<String> {
+        match self {
+            Self::Nothing => vec![],
+            Self::Whole => vec![RULE.to_string()],
+            Self::ThisPayment => vec![format!("{RULE}:{txid}")],
+            Self::Another => vec![format!("{RULE}:{}", "5a".repeat(32))],
+        }
     }
 }
 
@@ -222,6 +258,13 @@ impl World {
         }
     }
 
+    /// [`Self::does`], the action naming the rule so for [`World::paid`].
+    pub async fn does_naming(&self, road: Road, named: Named) -> Did {
+        let labels = named.labels(&self.paid.txid);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        self.does(road, &labels).await
+    }
+
     pub async fn does(&self, road: Road, labels: &[&str]) -> Did {
         let txid = &self.paid.txid;
         let made = match road {
@@ -260,6 +303,9 @@ impl World {
             Err(e) if e.starts_with("Insufficient funds") => Did::NotOffered,
             Err(e) if e.starts_with("Payment held") => Did::PaymentHeld,
             Err(e) if e.ends_with("the action does not name underReceivedRule") => Did::NotNamed,
+            Err(e) if e.ends_with("the action names underReceivedRule for other payments") => {
+                Did::NotNamed
+            }
             Err(e) if e.ends_with("that the proof of another transaction has beaten") => {
                 Did::NoGround
             }

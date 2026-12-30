@@ -491,3 +491,86 @@ async fn a_form_that_names_no_txid_is_refused_by_name_and_nothing_is_written() {
         }
     }
 }
+
+/// Of the change of an action over both payments, every payment below its proof
+/// is to be named: with B mined, A alone is enough. A payment to the wallet
+/// that spends a coin of another one stands on it too: its own coin asks for
+/// its own name, and the change over it for both.
+#[tokio::test]
+async fn change_is_offered_once_every_payment_below_its_proof_under_it_is_named() {
+    for least in [ReceivedTake::NodeCounted, ReceivedTake::CheckedProof] {
+        let s = Scene::at(least, false).await;
+        let both = [s.ids[4]];
+        let is = s.offered(PAYS, Word::A, &both, &both).await;
+        assert_eq!(is, Err(Did::NotNamed), "{least:?}");
+
+        // A payment B stands on: A, by a coin of A that B is said to spend.
+        let on_b = [s.ids[3]];
+        let label = |txid: &str| format!("{RULE}:{txid}");
+        let asked = |labels: Vec<String>, coin: [i64; 1]| {
+            let s = &s;
+            async move {
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let made = paying_out(PAYS, &labels);
+                let made =
+                    s.w.wallet
+                        .create_action_offering(made, Some(ORIGIN), &coin, &coin);
+                s.did(made.await).await
+            }
+        };
+        let spent = |coin: [i64; 1]| Ok(coin.to_vec());
+        assert_eq!(asked(vec![label(&s.b)], on_b).await, spent(on_b));
+        sqlx::query(
+            "INSERT INTO tx_inputs (source_txid, source_vout, txid, vin) VALUES (?, 0, ?, 7)",
+        )
+        .bind(&s.a)
+        .bind(&s.b)
+        .execute(s.w.store().writer())
+        .await
+        .unwrap();
+        let of_b = [s.ids[1]];
+        assert_eq!(asked(vec![label(&s.b)], of_b).await, spent(of_b));
+        assert_eq!(asked(vec![label(&s.b)], on_b).await, Err(Did::NotNamed));
+        let two = vec![label(&s.a), label(&s.b)];
+        assert_eq!(asked(two, on_b).await, spent(on_b));
+
+        // B mined: what stands on it asks for no name of it.
+        sqlx::query("UPDATE transactions SET status = 'completed' WHERE txid = ?")
+            .bind(&s.b)
+            .execute(s.w.store().writer())
+            .await
+            .unwrap();
+        assert_eq!(asked(vec![label(&s.a)], both).await, spent(both));
+        assert_eq!(asked(vec![label(&s.b)], both).await, Err(Did::NotNamed));
+    }
+}
+
+/// B held again, no node's word of it left: nothing on it is offered, named or
+/// not, and what stands on A is offered to the action that names A as before.
+#[tokio::test]
+async fn beside_a_payment_no_node_holds_the_named_one_is_offered_and_it_is_not() {
+    for least in SETTINGS {
+        let s = Scene::at(least, false).await;
+        for sql in [
+            "DELETE FROM broadcast_seen WHERE txid = ?",
+            "UPDATE transactions SET status = 'sending' WHERE txid = ?",
+        ] {
+            sqlx::query(sql)
+                .bind(&s.b)
+                .execute(s.w.store().writer())
+                .await
+                .unwrap();
+        }
+        for (coin, id) in COINS.into_iter().zip(&s.ids) {
+            let on_a = matches!(coin, Coin::Of('A') | Coin::ChangeOn('A') | Coin::Proven);
+            let counted = least != ReceivedTake::CheckedProof || coin != Coin::Of('A');
+            let is = s.offered(PAYS, Word::AAndB, &[*id], &[]).await;
+            let should = if on_a && counted {
+                Ok(vec![*id])
+            } else {
+                Err(Did::NotOffered)
+            };
+            assert_eq!(is, should, "{least:?} {coin:?}");
+        }
+    }
+}
