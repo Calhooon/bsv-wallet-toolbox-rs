@@ -30,6 +30,7 @@ use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 use std::collections::HashSet;
 
+use super::over_failed::refuse_over_failed_on;
 use super::recovery_records;
 use super::StorageSqlx;
 use crate::services::traits::TX_STATUS_ORPHAN;
@@ -379,17 +380,15 @@ async fn create_or_update_proven_tx_req(
 /// transaction's bytes and its input BEEF.
 type SendRequest = (i64, String, String, Vec<u8>, Option<Vec<u8>>);
 
-/// The request of `txid`, its input BEEF only where the send posts it.
+/// The request of `txid`.
 async fn find_proven_tx_req_by_txid(
     conn: &mut SqliteConnection,
     txid: &str,
-    posts: bool,
 ) -> Result<Option<SendRequest>> {
     Ok(sqlx::query_as(
-        "SELECT proven_tx_req_id, status, history, raw_tx, \
-         CASE WHEN ? THEN input_beef END FROM proven_tx_reqs WHERE txid = ?",
+        "SELECT proven_tx_req_id, status, history, raw_tx, input_beef \
+         FROM proven_tx_reqs WHERE txid = ?",
     )
-    .bind(posts)
     .bind(txid)
     .fetch_optional(&mut *conn)
     .await?)
@@ -494,6 +493,10 @@ pub async fn process_action_internal(
     let mut inputs = ActionInputs::default();
     if args.is_new_tx {
         inputs = ActionInputs::recorded_on(&mut tx, user_id, &args).await?;
+        // Whatever its options: a payment it is built on may have failed since
+        // it was made. The action stays as it was.
+        let raw_tx = args.raw_tx.as_deref().unwrap_or_default();
+        refuse_over_failed_on(&mut tx, inputs.input_beef.as_deref(), raw_tx).await?;
     }
     let results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
     // `signAction` answers with the signed bytes whatever its options say.
@@ -797,7 +800,8 @@ fn stored_post_result(posts: &[StoredPost]) -> StorageProcessActionResults {
 }
 
 /// `carried_whole`: the transactions the post after this write carries the
-/// bytes of; none where the set is only queued. `own`: that post's guard.
+/// bytes of; none where the set is only queued, which is refused as a post is
+/// where one of it stands on a failed payment. `own`: that post's guard.
 async fn prepare_stored_posts(
     storage: &StorageSqlx,
     own: Own,
@@ -821,6 +825,12 @@ async fn prepare_stored_posts(
         return Ok(posts);
     }
     // Refused, the set is as it was: nothing of this write is kept.
+    if carried_whole.is_empty() {
+        for post in posts.iter().filter(|post| post.status == "sending") {
+            let raw_tx = post.raw_tx.as_deref().unwrap_or_default();
+            refuse_over_failed_on(&mut tx, post.input_beef.as_deref(), raw_tx).await?;
+        }
+    }
     let start = storage
         .start_post_on(&mut tx, own, &sent, carried_whole)
         .await?;
@@ -1403,7 +1413,7 @@ async fn queue_sends(
         }
         let req = match made.take_if(|_| own == Some(txid.as_str())) {
             Some(made) => Some(made),
-            None => find_proven_tx_req_by_txid(&mut *tx, txid, !args.is_delayed).await?,
+            None => find_proven_tx_req_by_txid(&mut *tx, txid).await?,
         };
 
         if let Some((req_id, current_status, history, raw_tx, input_beef)) = req {
@@ -1417,6 +1427,11 @@ async fn queue_sends(
                     status: "unproven".to_string(),
                 });
             } else if args.is_delayed {
+                // Queued as it would be posted. The action this write signs was
+                // asked where its bundle was.
+                if own != Some(txid.as_str()) {
+                    refuse_over_failed_on(&mut *tx, input_beef.as_deref(), &raw_tx).await?;
+                }
                 update_proven_tx_req_status(
                     &mut *tx,
                     req_id,
