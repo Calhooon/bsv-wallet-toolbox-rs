@@ -249,9 +249,9 @@ const SHORT: &str = "
     - next: SIGNED BYTES of T1, a BEEF of G+T1 | T1 nosend/nosend holds G.0 | no call
 ";
 
-/// What was made over C's change before P failed, or by an earlier version: the
-/// pass ends what waits and frees its coins; what a caller holds with `noSend`
-/// is its host's to abort, and is neither signed nor sent.
+/// What was made over C's change before P failed: the review ends what
+/// waits and frees its coins; what is signed with `noSend` is not sent, and
+/// here, where check 4 does not come to it, is its host's to abort.
 const LEFT_OVER_C: &str = "
     delayed: left | T1 sending/unsent holds C.1 C.2 G.0 | no call
     - review: {review} | T1 failed/invalid holds nothing | is_utxo 3
