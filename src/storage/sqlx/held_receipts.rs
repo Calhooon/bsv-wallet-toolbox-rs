@@ -186,6 +186,16 @@ fn spendable_where(named: bool, no_confiscation: bool, node: &str) -> String {
     )
 }
 
+/// The SQL condition "`txid_expr` is a confiscation transaction the store
+/// holds no checked proof of": nobody judged it as it stands.
+pub(crate) fn unproven_confiscation_condition(txid_expr: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM monitor_state \
+         WHERE key = '{CONFISCATION_PREFIX}' || lower({txid_expr})) AND NOT {})",
+        checked_proof_condition(txid_expr)
+    )
+}
+
 /// The SQL condition "no transaction whose bytes this store holds is noted as
 /// a confiscation transaction": one seek of the keys that begin so.
 pub(crate) fn no_confiscation_condition() -> String {

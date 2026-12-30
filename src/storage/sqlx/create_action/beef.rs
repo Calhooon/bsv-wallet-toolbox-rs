@@ -7,6 +7,7 @@ use super::beef_walk::{walk_noting_unread, Unread};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
+use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -472,18 +473,22 @@ fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSe
 }
 
 /// The txids of `txids` the store holds: a row in `transactions`,
-/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader.
+/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader. A
+/// confiscation transaction whose proof was taken back is not one of them: it
+/// was taken on that proof, and is judged as any unproven one is.
 async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<HashSet<String>> {
     let mut held = HashSet::new();
+    let sql = format!(
+        "SELECT (EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
+         OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
+         OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)) AND NOT {}",
+        unproven_confiscation_condition("?1")
+    );
     for txid in txids {
-        let holds: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)",
-        )
-        .bind(txid)
-        .fetch_one(&mut *conn)
-        .await?;
+        let holds: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?;
         if holds {
             held.insert(txid.clone());
         }

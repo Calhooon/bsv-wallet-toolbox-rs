@@ -3,6 +3,7 @@
 //! receive door, nothing written, on both read paths.
 
 use super::*;
+use crate::storage::sqlx::held_receipts::note_confiscation_on;
 use crate::storage::sqlx::internalize_action::a8_beef_bytes_tests::Path;
 use bsv_rs::script::NotJudgedCause;
 
@@ -22,11 +23,13 @@ fn two_outputs(coin: (&str, u32), unlock: &str, first: &str, value: u64) -> Tran
 
 /// What the create door answers for a caller's coin of an unproven parent
 /// `first`, over a grandparent `maker` proven `depth` blocks below the next
-/// one; and the rows written.
+/// one, the store holding the parent as a received payment (`held`, its proof
+/// taken back) or not; and the rows written.
 async fn created(
     maker: &str,
     first: &str,
     depth: u32,
+    held: bool,
     read_once: bool,
 ) -> (crate::Result<()>, i64) {
     let _path = Path::choose(read_once);
@@ -42,6 +45,13 @@ async fn created(
     beef.merge_raw_tx(grandparent.to_binary(), Some(index))
         .unwrap();
     beef.merge_raw_tx(parent.to_binary(), None).unwrap();
+    if held {
+        internalized(&storage, user_id, &parent, &mut beef).await;
+        let mut conn = storage.writer().acquire().await.unwrap();
+        if first == FORM {
+            note_confiscation_on(&mut conn, &parent.id()).await.unwrap();
+        }
+    }
     let args = serde_json::from_value(json!({
         "description": "a caller's parent",
         "inputBEEF": beef.to_binary().unwrap(),
@@ -52,27 +62,30 @@ async fn created(
     }))
     .unwrap();
     let created = create_action_internal(&storage, Some(&tracker), user_id, args).await;
-    let rows = sqlx::query_scalar(
+    let rows: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM transactions) + (SELECT COUNT(*) FROM outputs) \
               + (SELECT COUNT(*) FROM proven_tx_reqs)",
     )
     .fetch_one(storage.pool())
     .await
     .unwrap();
-    (created.map(|_| ()), rows)
+    (created.map(|_| ()), rows - 2 * i64::from(held))
 }
 
 #[tokio::test]
 async fn a_callers_parent_not_judged_is_refused_and_nothing_is_written() {
     for read_once in [true, false] {
-        for (maker, first, depth, judged) in [
-            ("51", FORM, 6, false),
-            (FORM, "51", 999, false),
-            (FORM, "51", 1_000, true),
-            ("51", "51", 6, true),
+        for (maker, first, depth, held, judged) in [
+            ("51", FORM, 6, false, false),
+            ("51", FORM, 6, true, false),
+            (FORM, "51", 999, false, false),
+            (FORM, "51", 1_000, false, true),
+            ("51", "51", 6, false, true),
+            ("51", "51", 6, true, true),
         ] {
-            let case = format!("{maker} then {first} at {depth}, read_once {read_once}");
-            let (answer, rows) = created(maker, first, depth, read_once).await;
+            let case =
+                format!("{maker} then {first} at {depth}, held {held}, read_once {read_once}");
+            let (answer, rows) = created(maker, first, depth, held, read_once).await;
             println!("CELL create {case}: {answer:?}");
             if judged {
                 answer.expect(&case);
