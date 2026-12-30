@@ -16,7 +16,7 @@
 //! withheld change is withheld with it. Both stop at a transaction that is
 //! `completed`. Of a received payment every output is withheld, one kept in a
 //! basket too; of an action of the wallet's its change, and an action that
-//! names another output of it is refused ([`is_withheld_on`]).
+//! names another output of it is refused ([`withheld_by_maker_on`]).
 //!
 //! A CHILD THAT IS MINED SHOWS ITS PARENTS. A transaction with a descendant
 //! `completed` on a proof this store checked is in the chain ahead of it,
@@ -109,6 +109,26 @@ pub(crate) async fn withheld_change_on(
     user_id: i64,
 ) -> Result<Vec<i64>> {
     Ok(withheld_from_on(conn, user_id).await?.0)
+}
+
+/// [`withheld_change_on`] for one pass over the coins of an action, read once,
+/// the first time a pick or a named coin asks: the coins the pass itself takes
+/// change nothing of it.
+#[derive(Default)]
+pub(crate) struct WithheldOnce(Option<Vec<i64>>);
+
+impl WithheldOnce {
+    /// What was read, `None` where nothing asked yet.
+    pub fn known(&self) -> Option<&[i64]> {
+        self.0.as_deref()
+    }
+
+    pub async fn read(&mut self, conn: &mut SqliteConnection, user_id: i64) -> Result<&[i64]> {
+        if self.0.is_none() {
+            self.0 = Some(withheld_change_on(conn, user_id).await?);
+        }
+        Ok(self.0.as_deref().unwrap_or_default())
+    }
 }
 
 /// WHAT THE ANSWER WAS READ FROM: the rows and the coins that, unchanged,
@@ -304,15 +324,14 @@ pub(crate) async fn withheld_from_on(
     Ok((withheld, Some(read_from)))
 }
 
-/// Whether what the transaction `maker` made is withheld: asked of an output
-/// an action names.
-pub(crate) async fn is_withheld_on(
+/// The transactions whose outputs are withheld: asked of the outputs an
+/// action names.
+pub(crate) async fn withheld_by_maker_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-    maker: i64,
-) -> Result<bool> {
+) -> Result<BTreeSet<i64>> {
     let withheld = withheld_makers_on(conn, user_id).await?;
-    Ok(withheld.is_some_and(|(made_by, _)| made_by.contains(&maker)))
+    Ok(withheld.map(|(made_by, _)| made_by).unwrap_or_default())
 }
 
 /// The transactions of `user_id` whose change is withheld, and what that was
@@ -533,54 +552,84 @@ struct Input {
     maker_status: String,
 }
 
-/// The coins of `user_id` at the outpoints `?1`, each found by its maker's
-/// txid (`idx_transactions_txid`, then the outputs' own key).
+/// The coins of `user_id` at the outpoints `?1`, `[txid, vout]` each, found by
+/// its maker's txid (`idx_transactions_txid`, then the outputs' own key). One
+/// the store holds no row of is a row of its place alone, where two
+/// transactions name it by the index of inputs, which holds what the one asked
+/// for spends, or an action not signed yet names it. That is asked here, in
+/// one pass: every payment asks it and nearly always there is none.
 const INPUTS_SQL: &str = "\
     SELECT c.key AS at, o.output_id, o.spendable, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
            maker.transaction_id AS maker, maker.txid AS maker_txid, maker.status AS maker_status \
     FROM json_each(?1) c \
-    CROSS JOIN transactions maker ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
-    CROSS JOIN outputs o ON o.transaction_id = maker.transaction_id AND o.vout = c.value ->> 1 \
+    LEFT JOIN transactions maker \
+      ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) AND +maker.user_id = ?2 \
+    LEFT JOIN outputs o ON o.transaction_id = maker.transaction_id AND o.vout = c.value ->> 1 \
+      AND +o.user_id = ?2 \
     LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
-    WHERE +maker.user_id = ?2 AND +o.user_id = ?2 ORDER BY c.key";
+    WHERE o.output_id IS NOT NULL \
+      OR EXISTS (SELECT 1 FROM tx_inputs i \
+        WHERE i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
+          AND i.vin IS NOT NULL LIMIT 1 OFFSET 1) \
+      OR EXISTS (SELECT 1 FROM action_relations r \
+        WHERE r.other_txid = c.value ->> 0 AND r.kind = 'names:' || (c.value ->> 1) \
+          AND r.holds = 1)";
 
-/// The coins of `user_id` at the inputs of each of `txs`, in their order.
+/// What a transaction spends, as the store holds it.
+#[derive(Debug, Default)]
+struct Spends {
+    /// The coins the store holds a row of.
+    held: Vec<Input>,
+    /// Those it holds none of that another transaction names too.
+    outside: Vec<Outpoint>,
+}
+
+/// What each of `txs` spends of `user_id`, in their order.
 async fn inputs_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-    txs: &[bsv_rs::transaction::Transaction],
-) -> Result<Vec<Vec<Input>>> {
+    txs: &[&bsv_rs::transaction::Transaction],
+) -> Result<Vec<Spends>> {
     let mut of = Vec::new();
-    let mut outpoints: Vec<Outpoint> = Vec::new();
+    let mut coins: Vec<Outpoint> = Vec::new();
     for (at, tx) in txs.iter().enumerate() {
-        outpoints.extend(inputs_of(tx));
-        of.resize(outpoints.len(), at);
+        coins.extend(inputs_of(tx));
+        of.resize(coins.len(), at);
     }
-    let mut inputs: Vec<Vec<Input>> = txs.iter().map(|_| Vec::new()).collect();
-    for (at, input) in rows_at(conn, user_id, &outpoints).await? {
-        inputs[of[at]].push(input);
+    let mut spends: Vec<Spends> = txs.iter().map(|_| Spends::default()).collect();
+    let (rows, mut shared) = rows_at(conn, user_id, &coins).await?;
+    for (at, input) in rows {
+        shared.remove(&at);
+        spends[of[at]].held.push(input);
     }
-    Ok(inputs)
+    for at in shared {
+        spends[of[at]].outside.push(coins[at].clone());
+    }
+    Ok(spends)
 }
 
-/// The rows of `user_id` of the coins `outpoints`, each with its coin's place
-/// among them.
+/// The rows of `user_id` of `coins`, each with its coin's place among them;
+/// and the places of those another transaction names too.
 async fn rows_at(
     conn: &mut SqliteConnection,
     user_id: i64,
-    outpoints: &[Outpoint],
-) -> Result<Vec<(usize, Input)>> {
-    let mut inputs = Vec::new();
+    coins: &[Outpoint],
+) -> Result<(Vec<(usize, Input)>, BTreeSet<usize>)> {
     let rows = sqlx::query(INPUTS_SQL)
-        .bind(serde_json::to_string(outpoints)?)
+        .bind(serde_json::to_string(coins)?)
         .bind(user_id)
         .fetch_all(&mut *conn)
         .await?;
+    let (mut inputs, mut shared) = (Vec::new(), BTreeSet::new());
     for row in rows {
         let at = fits::<usize>("the coins asked for", "key", get(&row, "at")?)?;
+        let Some(output_id) = get(&row, "output_id")? else {
+            shared.insert(at);
+            continue;
+        };
         let input = Input {
-            output_id: get(&row, "output_id")?,
-            outpoint: outpoints[at].clone(),
+            output_id,
+            outpoint: coins[at].clone(),
             spendable: flag(&row, "spendable")?,
             spent_by: get(&row, "spent_by")?,
             held: get(&row, "held")?,
@@ -590,7 +639,8 @@ async fn rows_at(
         };
         inputs.push((at, input));
     }
-    Ok(inputs)
+    inputs.sort_by_key(|(at, _)| *at);
+    Ok((inputs, shared))
 }
 
 /// The coins of the wallet that `tx`, the bytes the action `id` is about to
@@ -603,7 +653,7 @@ pub(crate) async fn take_inputs_on(
     id: i64,
     tx: bsv_rs::transaction::Transaction,
 ) -> Result<()> {
-    let inputs = inputs_on(conn, user_id, &[tx]).await?.remove(0);
+    let inputs = inputs_on(conn, user_id, &[&tx]).await?.remove(0).held;
     let coins: Vec<Outpoint> = inputs.iter().map(|i| i.outpoint.clone()).collect();
     let spenders = spends::who_spends(conn, user_id, &coins, Some(id)).await?;
     for (input, spenders) in inputs.iter().zip(spenders) {
@@ -659,15 +709,13 @@ pub(crate) async fn record_standing_on(
     let Some(tx) = super::abort_recovery::held_transaction_on(conn, txid).await? else {
         return Ok(());
     };
-    let tx = [tx];
     for (id, user_id, status) in rows {
-        let inputs = inputs_on(conn, user_id, &tx).await?.remove(0);
+        let spends = inputs_on(conn, user_id, &[&tx]).await?.remove(0);
         let standing = Standing {
             id,
             txid: txid.to_string(),
             status,
-            outside: outside(&tx[0], &inputs),
-            inputs,
+            spends,
         };
         record_rows_on(conn, user_id, vec![standing], now).await?;
     }
@@ -685,45 +733,33 @@ pub(crate) async fn record_brought_on(
     rows: Vec<(i64, String, String)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<String>> {
-    let (mut held, mut txs) = (Vec::new(), Vec::new());
+    let mut held = Vec::new();
     for row in rows {
         if let Some(tx) = super::abort_recovery::held_transaction_on(conn, &row.1).await? {
-            held.push(row);
-            txs.push(tx);
+            held.push((row, tx));
         }
     }
-    let inputs = inputs_on(conn, user_id, &txs).await?;
-    let coins: Vec<i64> = inputs.iter().flatten().map(|i| i.output_id).collect();
+    let txs: Vec<_> = held.iter().map(|(_, tx)| tx).collect();
+    let spends = inputs_on(conn, user_id, &txs).await?;
+    let inputs = spends.iter().flat_map(|spends| &spends.held);
+    let coins: Vec<i64> = inputs.map(|i| i.output_id).collect();
     super::stored_spenders::close_if_spent_here(conn, &coins, None).await?;
-    let standing =
-        held.into_iter()
-            .zip(txs.iter().zip(inputs))
-            .map(|((id, txid, status), (tx, inputs))| Standing {
-                id,
-                txid,
-                status,
-                outside: outside(tx, &inputs),
-                inputs,
-            });
+    let standing = held.into_iter().zip(spends);
+    let standing = standing.map(|(((id, txid, status), _), spends)| Standing {
+        id,
+        txid,
+        status,
+        spends,
+    });
     record_rows_on(conn, user_id, standing.collect(), now).await
 }
 
-/// A row that stands, and the coins it spends.
+/// A row that stands, and what it spends.
 struct Standing {
     id: i64,
     txid: String,
     status: String,
-    inputs: Vec<Input>,
-    /// Those the store holds no row of.
-    outside: Vec<Outpoint>,
-}
-
-/// The coins `tx` spends that are none of `inputs`.
-fn outside(tx: &bsv_rs::transaction::Transaction, inputs: &[Input]) -> Vec<Outpoint> {
-    let held: HashSet<&Outpoint> = inputs.iter().map(|input| &input.outpoint).collect();
-    let mut coins = inputs_of(tx);
-    coins.retain(|coin| !held.contains(coin));
-    coins
+    spends: Spends,
 }
 
 async fn record_rows_on(
@@ -734,21 +770,27 @@ async fn record_rows_on(
 ) -> Result<Vec<String>> {
     let spending: Vec<(i64, &Input)> = standing
         .iter()
-        .flat_map(|row| row.inputs.iter().map(|input| (row.id, input)))
+        .flat_map(|row| row.spends.held.iter().map(|input| (row.id, input)))
         .collect();
     record_inputs_of(conn, user_id, &spending, now).await?;
     let outside = standing.iter().flat_map(|row| {
-        let coins = row.outside.iter();
+        let coins = row.spends.outside.iter();
         coins.map(|coin| (row.id, coin.clone()))
     });
     record_outside_on(conn, user_id, outside.collect(), now).await?;
     let mut to_check = Vec::new();
     for row in standing {
-        if row.status != "completed" || row.inputs.iter().all(|i| i.maker_status == "completed") {
+        if row.status != "completed"
+            || row
+                .spends
+                .held
+                .iter()
+                .all(|i| i.maker_status == "completed")
+        {
             continue;
         }
         if has_checked_proof(conn, &row.txid).await? {
-            show_parents_on(conn, user_id, row.inputs, now).await?;
+            show_parents_on(conn, user_id, row.spends.held, now).await?;
         } else {
             to_check.push(row.txid);
         }
@@ -806,7 +848,7 @@ pub(crate) async fn record_shared_on(
 ) -> Result<()> {
     let coins: BTreeSet<Outpoint> = spending.iter().map(|(_, coin)| coin.clone()).collect();
     let coins: Vec<Outpoint> = coins.into_iter().collect();
-    let rows = rows_at(conn, user_id, &coins).await?;
+    let (rows, _) = rows_at(conn, user_id, &coins).await?;
     let rows: HashMap<Outpoint, i64> = rows
         .into_iter()
         .map(|(_, input)| (input.outpoint, input.output_id))
@@ -906,23 +948,29 @@ async fn show_parents_on(
             continue;
         };
         ask_for_proof_on(conn, &txid, now).await?;
-        let tx = [tx];
-        let mut parents = inputs_on(conn, user_id, &tx).await?.remove(0);
+        let tx = [&tx];
+        let mut spends = inputs_on(conn, user_id, &tx).await?.remove(0);
         // One not ended holds its coins as a rule, and to mark them passes
         // over every coin of the store: asked for only where one is not held.
-        if parents.iter().any(|i| i.spendable || i.spent_by.is_none()) {
+        if spends
+            .held
+            .iter()
+            .any(|i| i.spendable || i.spent_by.is_none())
+        {
             super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
-            parents = inputs_on(conn, user_id, &tx).await?.remove(0);
+            spends = inputs_on(conn, user_id, &tx).await?.remove(0);
         }
-        let spending: Vec<(i64, &Input)> = parents.iter().map(|i| (input.maker, i)).collect();
-        record_inputs_of(conn, user_id, &spending, now).await?;
+        let held = spends.held.iter().map(|i| (input.maker, i));
+        record_inputs_of(conn, user_id, &held.collect::<Vec<_>>(), now).await?;
+        let outside = spends.outside.into_iter().map(|coin| (input.maker, coin));
+        record_outside_on(conn, user_id, outside.collect(), now).await?;
         tracing::warn!(
             txid = %txid,
             was = %input.maker_status,
             marker = "parent_shown_by_mined_child",
             "a transaction built on this one is proven: its coins are spent and its own proof is asked for"
         );
-        to_show.extend(parents);
+        to_show.extend(spends.held);
     }
     Ok(())
 }

@@ -563,6 +563,7 @@ mod sync_received {
                     rule,
                 },
                 &mut KeptScripts::default(),
+                &mut crate::storage::sqlx::contested_change::WithheldOnce::default(),
             )
             .await
             .unwrap();
