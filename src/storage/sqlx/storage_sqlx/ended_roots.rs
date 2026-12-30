@@ -7,16 +7,19 @@
 //! This version writes a record in the write that ends a payment or in which
 //! one comes to stand. A version from before 0.14 wrote none, and offers the
 //! change of a payment built on an ended one, over which no action can be
-//! posted. So the opening writes what is missing ahead of the first call.
+//! posted. So the opening writes what is missing ahead of the first call, and
+//! where it could not, the first write that picks a coin does
+//! ([`StorageSqlx::write_tx_to_pick`]).
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-use sqlx::Connection;
+use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
 use super::super::super::one_wallet::{refusal_on, Asks};
 use super::super::super::stored_rows::{get, Unreadable};
-use super::super::super::{abort_action, contested_change, held, spends};
+use super::super::super::{abort_action, contested_change, held, poisoned_chain, spends};
 use super::{commit, Result, StorageSqlx};
 use crate::error::{Error, StoreBusyReason};
 
@@ -91,13 +94,16 @@ impl StorageSqlx {
 
     /// The chain evidence held for `txid`, but where another transaction's
     /// checked proof has beaten it (`held.rs`).
-    async fn standing_evidence_for(&self, txid: &str) -> Result<Option<String>> {
-        let evidence = abort_action::chain_evidence_for(self, txid).await?;
+    async fn standing_evidence_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<Option<String>> {
+        let evidence = abort_action::chain_evidence_on(self, conn, txid).await?;
         let Some(evidence) = evidence else {
             return Ok(None);
         };
-        let mut conn = self.pool().acquire().await?;
-        let beaten = held::beaten_at_depth_on(&mut conn, txid).await?;
+        let beaten = held::beaten_at_depth_on(conn, txid).await?;
         Ok((!beaten).then_some(evidence))
     }
 
@@ -108,7 +114,13 @@ impl StorageSqlx {
     /// then disagrees with its end, the unfail canary judges it, and what is
     /// built on it is left as it is. No service is asked.
     pub(super) async fn root_is_over(&self, txid: &str) -> Result<bool> {
-        if let Some(evidence) = self.standing_evidence_for(txid).await? {
+        self.root_is_over_on(&mut *self.pool().acquire().await?, txid)
+            .await
+    }
+
+    /// [`Self::root_is_over`], read on `conn`.
+    async fn root_is_over_on(&self, conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+        if let Some(evidence) = self.standing_evidence_on(conn, txid).await? {
             tracing::warn!(
                 txid = %txid,
                 evidence = %evidence,
@@ -116,7 +128,7 @@ impl StorageSqlx {
             );
             return Ok(false);
         }
-        let descendants = self.poisoned_descendants(txid).await?;
+        let descendants = poisoned_chain::poisoned_descendants_on(conn, txid).await?;
         if descendants.iter().any(|d| d.status == "completed") {
             tracing::debug!(
                 txid = %txid,
@@ -125,7 +137,7 @@ impl StorageSqlx {
             return Ok(false);
         }
         for descendant in &descendants {
-            if let Some(evidence) = self.standing_evidence_for(&descendant.txid).await? {
+            if let Some(evidence) = self.standing_evidence_on(conn, &descendant.txid).await? {
                 tracing::debug!(
                     txid = %txid,
                     descendant = %descendant.txid,
@@ -149,11 +161,49 @@ impl StorageSqlx {
     /// in one warning, and the others go on. Where the records cannot be
     /// written (another process holds the write lock past [`LOCK_WAIT`], the
     /// store was opened read-only, a fault of the file, which the next call
-    /// meets itself) another warning says so. The next opening, or the status
-    /// review, meets again what was left.
+    /// meets itself) another warning says so, and the next write that picks a
+    /// coin writes them ([`Self::write_tx_to_pick`]).
     pub(in crate::storage::sqlx) async fn record_what_stands_on_the_ended(&self) {
         let mut left = Unreadable::default();
         let recorded = self.record_what_is_owed(&mut left).await;
+        self.say_what_is_left(left, recorded.err());
+    }
+
+    /// The write in which a coin is picked. Where an opening left its records
+    /// owed ([`Self::say_what_is_left`]) the same pass runs in it first and is
+    /// committed for itself, so that the end of the action does not undo it:
+    /// `None`, and the caller reads again what is offered, which this process
+    /// or another has changed. An error of the pass is a warning, and the write
+    /// is begun anew without it.
+    pub(in crate::storage::sqlx) async fn write_tx_to_pick(
+        &self,
+    ) -> Result<Option<Transaction<'static, Sqlite>>> {
+        let mut write = self.write_tx().await?;
+        if !self.owes_records.load(SeqCst) {
+            return Ok(Some(write));
+        }
+        let mut left = Unreadable::default();
+        let recorded = match self.record_owed_on(&mut write, &mut left).await {
+            Ok(()) => commit(write).await,
+            Err(why) => {
+                drop(write);
+                Err(why)
+            }
+        };
+        let fault = recorded.err();
+        let cut_short = fault.is_some();
+        self.say_what_is_left(left, fault);
+        if cut_short {
+            return self.write_tx().await.map(Some);
+        }
+        Ok(None)
+    }
+
+    /// The warnings of one pass, and whether the next pick runs it again:
+    /// where it was cut short by `fault`, and not for a payment it looked at
+    /// and could not judge, whose rows read the same at every call.
+    fn say_what_is_left(&self, left: Unreadable, fault: Option<Error>) {
+        self.owes_records.store(fault.is_some(), SeqCst);
         if let Some((payments, why)) = left.told() {
             tracing::warn!(
                 payments,
@@ -162,11 +212,11 @@ impl StorageSqlx {
                 "what stands on an ended payment is not recorded where a row does not read"
             );
         }
-        if let Err(why) = recorded {
+        if let Some(why) = fault {
             tracing::warn!(
                 error = %why,
                 marker = "ended_parent_records_not_written",
-                "what stands on the ended payments is not recorded at this opening: the next one, or the status review, does it"
+                "what stands on the ended payments is not recorded yet: the next action that picks a coin, the next opening or the status review does it"
             );
         }
     }
@@ -184,7 +234,16 @@ impl StorageSqlx {
     /// The ended payments with a record missing that are over, each with what
     /// is built on it. One that cannot be judged goes to `left`.
     async fn owed(&self, left: &mut Unreadable) -> Result<Vec<(i64, spends::Line)>> {
-        let roots = sqlx::query(NOT_RECORDED).fetch_all(self.pool()).await?;
+        self.owed_on(&mut *self.pool().acquire().await?, left).await
+    }
+
+    /// [`Self::owed`], read on `conn`.
+    async fn owed_on(
+        &self,
+        conn: &mut SqliteConnection,
+        left: &mut Unreadable,
+    ) -> Result<Vec<(i64, spends::Line)>> {
+        let roots = sqlx::query(NOT_RECORDED).fetch_all(&mut *conn).await?;
         let (mut owed, mut judged) = (Vec::new(), HashSet::new());
         for row in &roots {
             let id: i64 = get(row, "transaction_id")?;
@@ -192,7 +251,7 @@ impl StorageSqlx {
             if !judged.insert(id) {
                 continue;
             }
-            match self.line_over(id, get(row, "txid")).await {
+            match self.line_over(conn, id, get(row, "txid")).await {
                 Ok(line) => owed.extend(line.map(|line| (id, line))),
                 Err(why) => left.leave(format!("the ended payment {id} is left: {why}")),
             }
@@ -200,10 +259,23 @@ impl StorageSqlx {
         Ok(owed)
     }
 
-    /// The write. What is owed is READ AGAIN UNDER ITS LOCK, on a reader,
-    /// which sees all that was committed before it: nobody else writes until
-    /// it ends, so a pair another process settled, or recorded, since the
-    /// first reading is given nothing.
+    /// What is owed, read and recorded in `write`, a write that has begun. It
+    /// is READ UNDER THE LOCK, so a pair another process settled, or recorded,
+    /// before it is given nothing, and on `write` itself: nothing waits for a
+    /// reader while the lock is held.
+    async fn record_owed_on(
+        &self,
+        write: &mut SqliteConnection,
+        left: &mut Unreadable,
+    ) -> Result<()> {
+        let now = chrono::Utc::now();
+        for (root, line) in self.owed_on(write, left).await? {
+            contested_change::record_standing_over(write, &line, &[root], now).await?;
+        }
+        Ok(())
+    }
+
+    /// The opening's write, in which what is owed is read again.
     ///
     /// It is on the store's one writer, which waits for the lock no
     /// longer than [`LOCK_WAIT`] here. Its connection is not used again: the
@@ -223,21 +295,22 @@ impl StorageSqlx {
             return Err(refusal_on(&mut write, None).await?);
         }
         *left = Unreadable::default();
-        let now = chrono::Utc::now();
-        for (root, line) in self.owed(left).await? {
-            contested_change::record_standing_over(&mut write, &line, &[root], now).await?;
-        }
+        self.record_owed_on(&mut write, left).await?;
         commit(write).await
     }
 
     /// What is built on the ended payment `id`, where it is over
     /// ([`Self::root_is_over`]).
-    async fn line_over(&self, id: i64, txid: Result<String>) -> Result<Option<spends::Line>> {
-        if !self.root_is_over(&txid?).await? {
+    async fn line_over(
+        &self,
+        conn: &mut SqliteConnection,
+        id: i64,
+        txid: Result<String>,
+    ) -> Result<Option<spends::Line>> {
+        if !self.root_is_over_on(conn, &txid?).await? {
             return Ok(None);
         }
-        let mut conn = self.pool().acquire().await?;
-        Ok(Some(spends::built_on(&mut conn, &[id]).await?))
+        Ok(Some(spends::built_on(conn, &[id]).await?))
     }
 }
 

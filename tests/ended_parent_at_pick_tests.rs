@@ -13,10 +13,26 @@ mod standing;
 #[path = "common/warnings.rs"]
 mod warnings;
 
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::wallet::WalletInterface;
+use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet, WalletStorageWriter};
 use ended_parent::*;
+use sqlx::Connection;
+use standing::*;
+
+/// The coins of the stores: two of C's change and G's one.
+const OF_C: i64 = 6;
+const OF_G: i64 = 8;
 
 /// The marker of the warning that says an opening wrote no record.
 const NOT_WRITTEN: &str = "ended_parent_records_not_written";
+
+/// The marker of the warning that names a payment left unread.
+const LEFT: &str = "ended_parent_left_unread";
 
 /// The store as 0.13.10 left it, opened once by this version, with no record.
 async fn owing(dump: &'static str) -> File {
@@ -44,4 +60,211 @@ async fn the_first_action_after_an_opening_beside_a_writer_takes_the_good_coin()
         assert_eq!(records(&store).await.len(), 2);
         close(store).await;
     }
+}
+
+async fn wallet(store: &StorageSqlx) -> W {
+    let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
+    let w = Wallet::new(Some(root), store.clone(), unspent())
+        .await
+        .unwrap();
+    store.set_chain_tracker(Arc::new(Headers)).await;
+    let gate = MonitorStorage::set_max_acceptable_proof_height(store, u32::MAX);
+    gate.await.unwrap();
+    w
+}
+
+async fn change(file: &File, statement: &'static str) {
+    let mut raw = file.raw().await;
+    sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
+    raw.close().await.unwrap();
+}
+
+/// A listing and the balance ahead of the first action write nothing and
+/// count C's change still; after that action they do not.
+#[tokio::test]
+async fn a_read_ahead_of_the_first_action_writes_nothing_and_counts_the_change() {
+    let file = owing(PROVEN).await;
+    let store = file.opened_beside_a_writer().await;
+    let [_, _, c, g] = names(&store).await;
+    let w = wallet(&store).await;
+    let before = rows(&store).await;
+    assert_eq!(listed(&w).await, only(&[&c, &g]));
+    assert_eq!(w.balance().await.unwrap().total, 7_831 + 10_000 + 4_000);
+    assert_eq!(rows(&store).await, before);
+    assert_eq!(pays_from(&store).await, [g]);
+    assert!(!listed(&w).await.contains(&c));
+    assert!(w.balance().await.unwrap().total < 4_000);
+    close(store).await;
+}
+
+/// The public allocator's first claim writes the records, and gives the good
+/// coin where C's covers what is asked for.
+#[tokio::test]
+async fn the_public_allocator_gives_no_coin_of_it() {
+    let file = owing(PROVEN).await;
+    let store = file.opened_beside_a_writer().await;
+    let another = "INSERT INTO transactions (transaction_id, user_id, status, reference, \
+                   is_outgoing, description) VALUES (50, 1, 'unsigned', 'another', 1, '')";
+    change(&file, another).await;
+    let given = store.allocate_change_input(1, 1, 5_000, false, 50).await;
+    assert_eq!(given.unwrap().map(|coin| coin.output_id), Some(OF_G));
+    assert_eq!(records(&store).await.len(), 2);
+    let given = store.allocate_change_input(1, 1, 5_000, false, 50).await;
+    assert!(given.unwrap().is_none());
+    close(store).await;
+}
+
+/// A coin of C's that the action must spend is refused by name, as it is
+/// where the opening wrote the records.
+#[tokio::test]
+async fn a_coin_of_it_that_must_be_spent_is_refused_by_name() {
+    let file = owing(PROVEN).await;
+    let store = file.opened_beside_a_writer().await;
+    let w = wallet(&store).await;
+    let must = [OF_C];
+    let made = w.create_action_offering(at_once(1_000), APP, &[OF_C, OF_G], &must);
+    let refused = made.await.unwrap_err().to_string();
+    assert!(refused.contains("built on one that ended"), "{refused}");
+    assert_eq!(records(&store).await.len(), 2);
+    assert_eq!(w.services().call_count("post_beef"), 0);
+    close(store).await;
+}
+
+/// Where the records cannot be written the action goes on as it did, none of
+/// them is left in part, and the next action writes them.
+#[tokio::test]
+async fn a_fault_of_the_records_stops_no_action() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let file = owing(PROVEN).await;
+    let fault = "CREATE TRIGGER planted BEFORE INSERT ON monitor_events \
+                 WHEN json_extract(NEW.details, '$.outputId') = 4 \
+                 BEGIN SELECT RAISE(ABORT, 'planted'); END";
+    change(&file, fault).await;
+    heard.with("");
+    let store = file.opened().await;
+    assert_eq!(heard.with(NOT_WRITTEN).len(), 1);
+    let [_, _, _, g] = names(&store).await;
+    let w = wallet(&store).await;
+    let paid = pay(&w, 1_000).await;
+    let said = heard.with(NOT_WRITTEN);
+    assert!(said.len() == 1 && said[0].contains("planted"), "{said:?}");
+    assert!(records(&store).await.is_empty());
+    change(&file, "DROP TRIGGER planted").await;
+    abort(&w, &paid).await;
+    assert_eq!(pays_from(&store).await, [g]);
+    assert_eq!(records(&store).await.len(), 2);
+    assert!(heard.with(NOT_WRITTEN).is_empty());
+    close(store).await;
+}
+
+/// A payment that cannot be judged is left and named by the first action, as
+/// by an opening, and by no later one; both pay.
+#[tokio::test]
+async fn a_payment_that_does_not_read_is_named_once_and_the_action_pays() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let file = owing(PROVEN).await;
+    let store = file.opened_beside_a_writer().await;
+    let damage = "UPDATE transactions SET status = X'01' WHERE transaction_id = 3";
+    change(&file, damage).await;
+    let w = wallet(&store).await;
+    heard.with("");
+    for named in [1, 0] {
+        w.create_action(at_once(500), APP).await.unwrap();
+        let said = heard.with(LEFT);
+        assert_eq!(said.len(), named, "{said:?}");
+    }
+    assert!(records(&store).await.is_empty());
+    close(store).await;
+}
+
+/// The file a second process opens, and which of the two it is.
+const FILE: &str = "ENDED_PARENT_PICK_FILE";
+const WHICH: &str = "ENDED_PARENT_PICK_WHICH";
+
+/// Waits for `path` to be there.
+async fn there(path: &str) {
+    for _ in 0..6_000 {
+        if std::path::Path::new(path).exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{path} never came");
+}
+
+/// Two processes open the store beside a writer, so both leave the records;
+/// it lets go and both pay at one moment: each does, from a good coin of its
+/// own, and each record is there once.
+#[tokio::test]
+async fn two_processes_that_both_owe_the_records_both_pay() {
+    for _ in 0..3 {
+        let file = owing(PROVEN).await;
+        let store = file.opened().await;
+        let [_, _, _, g] = names(&store).await;
+        let w = wallet(&store).await;
+        let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
+        let second = fund(&root, &w, SUFFIXES[1]).await;
+        mined_at(&store, &second, HEIGHT + 1).await;
+        drop(w);
+        close(store).await;
+        // An action takes one coin and wishes for no more change.
+        change(
+            &file,
+            "UPDATE output_baskets SET number_of_desired_utxos = 1; \
+             DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'",
+        )
+        .await;
+
+        let mut writer = file.raw().await;
+        let begin = sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await;
+        begin.unwrap();
+        let start = |which: &str| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["the_process_that_pays", "--exact", "--nocapture"])
+                .env(FILE, &file.path)
+                .env(WHICH, which)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let both = [start("one"), start("two")];
+        for which in ["one", "two"] {
+            there(&format!("{}.{which}", file.path)).await;
+        }
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+        writer.close().await.unwrap();
+        std::fs::write(format!("{}.go", file.path), "").unwrap();
+        let mut from = Vec::new();
+        for one in both {
+            let done = one.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout).into_owned();
+            let errors = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "{said}\n{errors}");
+            let paid = said.lines().find_map(|line| line.split("PAID ").nth(1));
+            from.push(paid.unwrap_or_else(|| panic!("{said}")).to_string());
+        }
+        from.sort();
+        let mut good = [g, second];
+        good.sort();
+        assert_eq!(from, good);
+        let store = StorageSqlx::open(&file.path).await.unwrap();
+        assert_eq!(records(&store).await.len(), 2);
+        close(store).await;
+    }
+}
+
+/// One process's part; nothing where no test started it.
+#[tokio::test]
+async fn the_process_that_pays() {
+    let (Ok(path), Ok(which)) = (std::env::var(FILE), std::env::var(WHICH)) else {
+        return;
+    };
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.make_available().await.unwrap();
+    assert!(records(&store).await.is_empty());
+    std::fs::write(format!("{path}.{which}"), "").unwrap();
+    there(&format!("{path}.go")).await;
+    println!("PAID {}", pays_from(&store).await.join(" "));
+    close(store).await;
 }
