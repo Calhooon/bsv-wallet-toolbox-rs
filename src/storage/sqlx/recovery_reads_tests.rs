@@ -176,7 +176,8 @@ async fn a_write_beside_the_read_never_makes_a_no() {
     let path = dir.path().join("wallet.db");
     let storage = StorageSqlx::open(path.to_str().unwrap()).await.unwrap();
     storage.migrate("reads", KEY).await.unwrap();
-    for i in 0..200u8 {
+    // From 1: a txid of zeros is of no transaction.
+    for i in 1..=200u8 {
         let parent = format!("{i:02x}").repeat(32);
         let (raw, txid) = spending(&parent);
         let (writer, named) = (storage.clone(), txid.clone());

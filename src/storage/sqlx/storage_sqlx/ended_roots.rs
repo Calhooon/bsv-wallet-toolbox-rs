@@ -12,7 +12,8 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use sqlx::Connection;
+use sqlx::pool::PoolConnection;
+use sqlx::{Connection, Sqlite, Transaction};
 
 use super::super::super::one_wallet::{refusal_on, Asks};
 use super::super::super::stored_rows::{get, Unreadable};
@@ -205,10 +206,24 @@ impl StorageSqlx {
     /// it ends, so a pair another process settled, or recorded, since the
     /// first reading is given nothing.
     ///
-    /// It is on the store's one writer, which waits for the lock no
-    /// longer than [`LOCK_WAIT`] here. Its connection is not used again: the
-    /// next write opens one that waits as every write does.
+    /// It is on the store's one writer ([`Self::impatient_writer`]).
     async fn record_over(&self, left: &mut Unreadable) -> Result<()> {
+        let mut writer = self.impatient_writer().await?;
+        let mut write = self.begin_at_opening(&mut writer).await?;
+        *left = Unreadable::default();
+        let now = chrono::Utc::now();
+        for (root, line) in self.owed(left).await? {
+            contested_change::record_standing_over(&mut write, &line, &[root], now).await?;
+        }
+        commit(write).await
+    }
+
+    /// The store's one writer, which waits for the lock no longer than
+    /// [`LOCK_WAIT`]. Its connection is not used again: the next write opens
+    /// one that waits as every write does.
+    pub(in crate::storage::sqlx) async fn impatient_writer(
+        &self,
+    ) -> Result<PoolConnection<Sqlite>> {
         let writer = tokio::time::timeout(LOCK_WAIT, self.writer_conn()).await;
         let mut writer = writer.map_err(|_| Error::StoreBusy {
             reason: StoreBusyReason::WriterNotAcquired,
@@ -218,16 +233,20 @@ impl StorageSqlx {
         sqlx::query(sqlx::AssertSqlSafe(wait))
             .execute(&mut *writer)
             .await?;
+        Ok(writer)
+    }
+
+    /// A write of an opening on that writer, refused where the store holds
+    /// several wallets.
+    pub(in crate::storage::sqlx) async fn begin_at_opening<'a>(
+        &self,
+        writer: &'a mut PoolConnection<Sqlite>,
+    ) -> Result<Transaction<'a, Sqlite>> {
         let mut write = writer.begin_with("BEGIN IMMEDIATE").await?;
         if !matches!(self.one_wallet.ask(&mut write, None).await?, Asks::Open) {
             return Err(refusal_on(&mut write, None).await?);
         }
-        *left = Unreadable::default();
-        let now = chrono::Utc::now();
-        for (root, line) in self.owed(left).await? {
-            contested_change::record_standing_over(&mut write, &line, &[root], now).await?;
-        }
-        commit(write).await
+        Ok(write)
     }
 
     /// What is built on the ended payment `id`, where it is over

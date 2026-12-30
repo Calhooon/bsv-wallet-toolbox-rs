@@ -5,7 +5,7 @@
 #![allow(dead_code, unused_imports)]
 
 #[path = "internalize_payment.rs"]
-mod base;
+pub mod base;
 
 use bsv_rs::primitives::{PrivateKey, PublicKey};
 use bsv_rs::script::{LockingScript, UnlockingScript};

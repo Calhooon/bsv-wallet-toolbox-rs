@@ -55,7 +55,7 @@ const LIVE_RECEIVED: &str = "t.is_outgoing = 0 AND t.status IN ('sending', 'unpr
 /// "The proof of `txid_expr` was checked, and what the store holds of it, if
 /// it holds a proof row, is that proof." A proof the proof gate defers was
 /// checked and has no row yet.
-fn proof_checked(txid_expr: &str) -> String {
+pub(super) fn proof_checked(txid_expr: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM {CHECKED_PROOF_JOIN} WHERE p.txid = {txid_expr}) \
           OR (EXISTS (SELECT 1 FROM proof_root_checks c WHERE c.txid = {txid_expr}) \

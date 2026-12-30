@@ -26,6 +26,11 @@ use crate::storage::sqlx::stored_rows::{fits, get, whole};
 /// A coin: its transaction's txid in lower case, and its output's number.
 pub(crate) type Outpoint = (String, u32);
 
+/// The txid every coinbase names in the place of a coin's: of no transaction,
+/// so what names it spends nothing, and two coinbases share no coin.
+pub(crate) const NO_TRANSACTION: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// A transaction of a [`Line`].
 #[derive(Debug, Clone)]
 pub(crate) struct Member {
@@ -55,9 +60,14 @@ impl Line {
     /// Those of the line that are in the chain: proven, or with one built on
     /// it that is.
     pub fn shown(&self) -> HashSet<i64> {
-        let makers = self.spends.iter().map(|(maker, _, by)| (*by, *maker));
         let proven = self.members.iter().filter(|(_, m)| m.proven);
-        reach(proven.map(|(id, _)| *id), makers, |_| true)
+        self.with_what_it_is_built_on(proven.map(|(id, _)| *id))
+    }
+
+    /// `from` and each transaction of the line they are built on.
+    pub fn with_what_it_is_built_on(&self, from: impl Iterator<Item = i64>) -> HashSet<i64> {
+        let makers = self.spends.iter().map(|(maker, _, by)| (*by, *maker));
+        reach(from, makers)
     }
 
     /// Whether a transaction built on `id` shows it in the chain: its own
@@ -81,16 +91,6 @@ impl Line {
         mined
     }
 
-    /// `from` and what is built on it, but nothing past one `within` refuses.
-    pub fn built_on(
-        &self,
-        from: impl Iterator<Item = i64>,
-        within: impl Fn(i64) -> bool,
-    ) -> HashSet<i64> {
-        let spenders = self.spends.iter().map(|(maker, _, by)| (*maker, *by));
-        reach(from, spenders, within)
-    }
-
     /// What is built on `roots`, each with how far, the nearest first.
     pub fn walk(&self, roots: &[i64]) -> Vec<(i64, u32)> {
         let mut seen: HashSet<i64> = roots.iter().copied().collect();
@@ -110,12 +110,8 @@ impl Line {
     }
 }
 
-/// `from` and all that `steps` lead to, through what `within` accepts.
-fn reach(
-    from: impl Iterator<Item = i64>,
-    steps: impl Iterator<Item = (i64, i64)>,
-    within: impl Fn(i64) -> bool,
-) -> HashSet<i64> {
+/// `from` and all that `steps` lead to.
+fn reach(from: impl Iterator<Item = i64>, steps: impl Iterator<Item = (i64, i64)>) -> HashSet<i64> {
     let mut to: HashMap<i64, Vec<i64>> = HashMap::new();
     for (a, b) in steps {
         to.entry(a).or_default().push(b);
@@ -124,7 +120,7 @@ fn reach(
     let mut next: Vec<i64> = reached.iter().copied().collect();
     while let Some(id) = next.pop() {
         for step in to.get(&id).into_iter().flatten() {
-            if within(*step) && reached.insert(*step) {
+            if reached.insert(*step) {
                 next.push(*step);
             }
         }
@@ -250,7 +246,7 @@ pub(crate) const TOUCHED: &str = "\
 /// one names no source.
 pub(crate) fn coins_of(tx: &bsv_rs::transaction::Transaction) -> Result<Option<String>> {
     let coins = super::competitor_proof::inputs_of(tx);
-    Ok((coins.len() == tx.inputs().len())
+    Ok(super::competitor_proof::names_every_source(tx)
         .then(|| serde_json::to_string(&coins))
         .transpose()?)
 }

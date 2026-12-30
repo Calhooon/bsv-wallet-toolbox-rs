@@ -151,12 +151,20 @@ fn outpoints_of(txid: &str, raw_tx: &[u8]) -> Vec<(String, u32)> {
         .unwrap_or_default()
 }
 
-/// The outpoints `tx` spends (source txid lowercase, vout).
+/// The outpoints `tx` spends (source txid lowercase, vout): none of a
+/// coinbase, whose input names no coin.
 pub(crate) fn inputs_of(tx: &bsv_rs::transaction::Transaction) -> Vec<(String, u32)> {
     tx.inputs()
         .iter()
         .filter_map(|i| Some((i.get_source_txid().ok()?.to_string(), i.source_output_index)))
+        .filter(|(source, _)| source != super::spends::NO_TRANSACTION)
         .collect()
+}
+
+/// Whether each input of `tx` says which output it spends, so that
+/// [`inputs_of`] is all of them.
+pub(crate) fn names_every_source(tx: &bsv_rs::transaction::Transaction) -> bool {
+    tx.inputs().iter().all(|i| i.get_source_txid().is_ok())
 }
 
 /// A checked proof of the store (txid, height, path, bytes) and which of the

@@ -528,6 +528,10 @@ async fn cleared(w: &World, road: Road) {
     w.store().set_chain_tracker(headers_of(&w.paid)).await;
     let done = reprove_anchor(w.store(), w.wallet.services(), &anchors[0]).await;
     assert!(matches!(done, ReproveOutcome::Demoted { .. }), "{done:?}");
+    // Nor does a node hold it any more: the payment's word is the one there is.
+    let sql = "DELETE FROM broadcast_seen WHERE txid <> ?";
+    let of_the_rival = sqlx::query(sql).bind(&w.paid.txid);
+    of_the_rival.execute(w.store().writer()).await.unwrap();
 }
 
 /// The wallet refuses the payment on each of these roads, as it refuses

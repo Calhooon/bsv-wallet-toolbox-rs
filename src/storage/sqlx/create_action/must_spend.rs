@@ -8,7 +8,7 @@
 use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts;
-use crate::storage::sqlx::contested_change::withheld_change_on;
+use crate::storage::sqlx::contested_change::{WithheldOnce, WITHHELD};
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::received_rule::ReceivedRule;
@@ -47,6 +47,7 @@ pub(super) async fn allocate_named_change_input(
     index: usize,
     output_id: i64,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<AllocatedChangeInput> {
     let named = NamedCoin {
         index,
@@ -55,7 +56,7 @@ pub(super) async fn allocate_named_change_input(
         basket_id,
         rule: pick.rule(),
     };
-    let input = named.read(conn, scripts).await?;
+    let input = named.read(conn, scripts, withheld).await?;
     if let ChangePick::DryRun { reserved, .. } = pick {
         // Another call of this process holds it: transient, as the pick's
         // own coins held by calls in flight.
@@ -123,6 +124,7 @@ impl NamedCoin {
         &self,
         conn: &mut SqliteConnection,
         scripts: &mut KeptScripts,
+        withheld: &mut WithheldOnce,
     ) -> Result<AllocatedChangeInput> {
         let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql(self.rule)))
             .bind(self.basket_id)
@@ -179,15 +181,9 @@ impl NamedCoin {
                 format!("is not spendable: its transaction is {status}"),
             ));
         }
-        if withheld_change_on(conn, self.user_id)
-            .await?
-            .contains(&self.output_id)
-        {
-            return Err(refusal(
-                index,
-                outpoint,
-                "is not spendable: another action of the wallet spends an input its transaction spends, or its transaction is built on one that ended",
-            ));
+        let withheld = withheld.read(conn, self.user_id).await?;
+        if withheld.contains(&self.output_id) {
+            return Err(refusal(index, outpoint, WITHHELD));
         }
         let satoshis =
             amounts::of_row(format_args!("mustSpend[{index}]: output {outpoint}"), &row)?;
