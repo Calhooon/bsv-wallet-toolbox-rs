@@ -60,6 +60,7 @@
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
 use crate::storage::entities::TransactionStatus;
+use crate::storage::sent::SentBecause;
 use crate::storage::sqlx::stored_rows::{get, one_more_attempt};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -103,11 +104,11 @@ const NON_ABORTABLE_STATUSES: &[TransactionStatus] =
 /// Transaction entity from database.
 #[derive(Debug)]
 pub(super) struct TransactionRecord {
-    transaction_id: i64,
-    status: String,
+    pub(super) transaction_id: i64,
+    pub(super) status: String,
     is_outgoing: bool,
     pub(super) txid: Option<String>,
-    reference: String,
+    pub(super) reference: String,
 }
 
 /// Which abort a transaction's status calls for.
@@ -127,8 +128,10 @@ pub(super) enum AbortKind {
 pub(super) enum AbortVerdict {
     /// The abort is open: its kind, and the line built on the action.
     Open(AbortKind, Line),
-    /// The abort is refused, with this error.
-    Refused(Error),
+    /// The abort is refused, with this error; and what keeps it closed, for a
+    /// reader who tells its person. None where that is the action's status
+    /// alone.
+    Refused(Error, Option<SentBecause>),
 }
 
 // =============================================================================
@@ -215,7 +218,7 @@ async fn decide_and_abort(
 ) -> Result<AbortActionResult> {
     let (kind, mut line) = match abort_verdict_on(storage, &mut db_tx, tx, reference).await? {
         AbortVerdict::Open(kind, line) => (kind, line),
-        AbortVerdict::Refused(refusal) => return Err(refusal),
+        AbortVerdict::Refused(refusal, _) => return Err(refusal),
     };
     match kind {
         AbortKind::Pending => abort_pending(storage, db_tx, tx, &mut line, by).await,
@@ -227,8 +230,8 @@ async fn decide_and_abort(
 
 /// THE ABORT'S DECISION, the one place it is made: whether `tx`, which its
 /// user named by `reference`, may be aborted as `conn` reads the store now,
-/// and how. The abort asks it inside its write; [`abort_verdict`] asks it
-/// without one. It reads this store and its memory alone, writes nothing and
+/// and how. The abort asks it inside its write, `sent_standing.rs` inside a
+/// read. It reads this store and its memory alone, writes nothing and
 /// asks no service. A refusal is an answer; an error is that the store could
 /// not be read, and says nothing of the action.
 pub(super) async fn abort_verdict_on(
@@ -239,11 +242,12 @@ pub(super) async fn abort_verdict_on(
 ) -> Result<AbortVerdict> {
     let kind = match validate_transaction_for_abort(tx) {
         Ok(kind) => kind,
-        Err(refusal) => return Ok(AbortVerdict::Refused(refusal)),
+        Err(refusal) => return Ok(AbortVerdict::Refused(refusal, None)),
     };
     let has_txid = tx.txid.as_deref().is_some_and(|txid| !txid.is_empty());
     if kind == AbortKind::Taken && !has_txid {
-        return Ok(AbortVerdict::Refused(taken_refusal(tx, reference)));
+        let refusal = taken_refusal(tx, reference);
+        return Ok(AbortVerdict::Refused(refusal, Some(held_by_nobody_named())));
     }
     // What is built on it, read once for the guard and for the end.
     let line = built_on_rows_of(conn, tx.transaction_id, tx.txid.as_deref()).await?;
@@ -261,28 +265,44 @@ pub(super) async fn abort_verdict_on(
             .map(|(id, _)| *id)
             .collect();
         let mut held = storage.held_on(conn, &line, &rows).await?;
-        if let Some(held) = rows.iter().find_map(|id| held.remove(id)) {
+        if let Some(one) = rows.iter().find_map(|id| held.remove(id)) {
+            let others = held.keys().any(|id| !rows.contains(id));
+            let carried = others && kind == AbortKind::Pending;
+            let closed_by = storage.closed_by_on(conn, txid, &one, carried).await?;
+            let closed_by = Some(closed_by);
             if kind == AbortKind::Taken {
-                return Ok(AbortVerdict::Refused(taken_refusal(tx, reference)));
+                let refusal = taken_refusal(tx, reference);
+                return Ok(AbortVerdict::Refused(refusal, closed_by));
             }
-            let refusal = held.refusal("abort action", txid, "aborted");
-            return Ok(AbortVerdict::Refused(refusal.abort_accepted(
+            let refusal = one.refusal("abort action", txid, "aborted");
+            let refusal = refusal.abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
                 Some(txid),
                 Some(&tx.status),
-                Some(held.word.word()),
-            )));
+                Some(one.word.word()),
+            );
+            return Ok(AbortVerdict::Refused(refusal, closed_by));
         }
     }
     let refusal = match kind {
-        AbortKind::Pending => outputs_spent(conn, tx.transaction_id).await?,
-        AbortKind::Broadcast | AbortKind::Taken => no_txid(tx),
+        AbortKind::Pending => {
+            let spent = outputs_spent(conn, tx.transaction_id).await?;
+            spent.map(|refusal| (refusal, SentBecause::OutputSpent))
+        }
+        AbortKind::Broadcast | AbortKind::Taken => {
+            no_txid(tx).map(|refusal| (refusal, held_by_nobody_named()))
+        }
     };
     Ok(match refusal {
-        Some(refusal) => AbortVerdict::Refused(refusal),
+        Some((refusal, closed_by)) => AbortVerdict::Refused(refusal, Some(closed_by)),
         None => AbortVerdict::Open(kind, line),
     })
+}
+
+/// A sent action with no txid: whoever holds it, nothing on record names them.
+fn held_by_nobody_named() -> SentBecause {
+    SentBecause::MayBeHeld { by: Vec::new() }
 }
 
 /// [`abort_verdict_on`] for a reader: what an abort of the user's action
@@ -290,10 +310,9 @@ pub(super) async fn abort_verdict_on(
 /// transaction, so every table is read as of one moment; it takes no write
 /// lock and waits for no writer. The answer is of that moment: the abort
 /// decides again in its own write.
-#[cfg_attr(
-    not(any(test, feature = "bench-support")),
-    expect(dead_code, reason = "the read that tells a person asks it (#1094)")
-)]
+/// The read that tells a person (`sent_standing.rs`) asks the decision inside
+/// a read transaction of its own; this is what a test asks beside an abort.
+#[cfg(any(test, feature = "bench-support"))]
 // Not a write: the pool's connections are `query_only`.
 #[allow(clippy::disallowed_methods)]
 pub(super) async fn abort_verdict(
@@ -745,6 +764,35 @@ async fn find_transaction_by_txid(
     }
 }
 
+/// The action the user made that `of` names: its reference, or its txid. Of
+/// several rows of one txid, one that has not ended.
+pub(super) async fn find_made(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    of: &str,
+) -> Result<Option<TransactionRecord>> {
+    let row = sqlx::query(
+        "SELECT transaction_id, status, is_outgoing, txid, reference FROM transactions \
+         WHERE (reference = ?1 OR txid = ?2) AND +user_id = ?3 AND +is_outgoing = 1 \
+         ORDER BY reference = ?1 DESC, status = 'failed', transaction_id LIMIT 1",
+    )
+    .bind(of)
+    .bind(is_potential_txid(of).then_some(of))
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|row| {
+        Ok(TransactionRecord {
+            transaction_id: get(&row, "transaction_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            txid: get(&row, "txid")?,
+            reference: get(&row, "reference")?,
+        })
+    })
+    .transpose()
+}
+
 /// Check if a string could potentially be a transaction ID.
 fn is_potential_txid(s: &str) -> bool {
     s.len() == TXID_HEX_LENGTH && s.chars().all(|c| c.is_ascii_hexdigit())
@@ -931,7 +979,7 @@ mod with_and_without;
 
 #[cfg(test)]
 #[path = "abort_verdict_tests.rs"]
-mod verdict_tests;
+pub(super) mod verdict_tests;
 
 #[cfg(any(test, feature = "bench-support"))]
 #[path = "abort_verdict_check.rs"]

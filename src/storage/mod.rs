@@ -47,9 +47,9 @@ pub(crate) mod door_wait;
 mod host_post;
 mod in_flight;
 mod received;
-// What a person may be shown of a service's word (#1094). The record of a sent
-// payment, its reader, is the SQL store's.
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
+// Where a sent payment stands, and what a person may be shown of a service's
+// word (#1094). The record of those words is the SQL store's.
+#[cfg_attr(not(any(feature = "sqlite", feature = "mysql")), allow(dead_code))]
 pub(crate) mod sent;
 mod traits;
 
@@ -89,6 +89,10 @@ pub(crate) use received::Sends;
 pub use received::{
     ReceivedAnswer, ReceivedPayment, ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake,
     ReceivedWait, ReceivedWord,
+};
+pub use sent::{
+    HeardKind, HeardWord, SentBecause, SentEnd, SentEndCause, SentMay, SentStanding, SentState,
+    ServiceSaid,
 };
 pub use traits::*;
 

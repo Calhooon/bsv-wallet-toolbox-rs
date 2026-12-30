@@ -26,9 +26,12 @@ use sqlx::SqliteConnection;
 use super::abort_action::stored_accepting_word;
 use super::amounts::IS_INDEX;
 use super::contested_change::shown_mined_txid_on;
+use super::held_receipts::REPLACED_BLOCK;
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK};
+use crate::storage::sent::{shown_name, SentBecause};
 
 /// The word for a transaction that a mined one built on it shows in the chain.
 const SHOWN_WORD: &str = "a transaction built on it is proven";
@@ -73,6 +76,11 @@ impl Held {
     /// service is asked of one that is.
     pub fn on_record(&self) -> bool {
         self.through.is_none() && matches!(self.word, HeldWord::Accepted(_))
+    }
+
+    /// Whether it is held because the chain shows it, by one built on it.
+    fn is_shown(&self) -> bool {
+        matches!(&self.word, HeldWord::Accepted(word) if word == SHOWN_WORD)
     }
 
     /// The reason, for a report and a log.
@@ -183,6 +191,76 @@ impl StorageSqlx {
         Ok(held)
     }
 
+    /// Why `held`, the answer of [`Self::held_on`] of `txid`, keeps its abort
+    /// closed, for the person who sent it: a post of it that is out, the
+    /// services that may hold it, or what is built on it. `carried` where the
+    /// wallet never sent it by itself and one built on it is held: its bytes
+    /// left with that one's.
+    pub(super) async fn closed_by_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+        held: &Held,
+        carried: bool,
+    ) -> Result<SentBecause> {
+        if carried || held.through.is_some() || held.is_shown() {
+            return Ok(SentBecause::BuiltOnItMayBeHeld);
+        }
+        let taken = matches!(held.word, HeldWord::Accepted(_));
+        if !taken && self.posts_in_flight.holds(txid) {
+            return Ok(SentBecause::PostOut);
+        }
+        let by = self.holders_on(conn, txid, taken).await?;
+        Ok(SentBecause::MayBeHeld { by })
+    }
+
+    /// The services that may hold `txid`, by the name each is shown by and in
+    /// that order: those whose word of it is short of "keeps nothing"; where
+    /// it is `taken`, those that took it; and where no post of it that was out
+    /// alone has reported, those a post is still out to, or, where the record
+    /// says of none, every one on it.
+    async fn holders_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+        taken: bool,
+    ) -> Result<Vec<String>> {
+        let record = self.post_record_on(conn, txid).await?;
+        let said = super::heard::said_on(conn, txid).await?;
+        let shown = |name: &str| shown_name(name).into_owned();
+        let answers = record.answers.iter();
+        let holding = answers.clone().filter(|answer| !answer.keeps_nothing);
+        let mut by: BTreeSet<String> = holding.map(|answer| shown(&answer.broadcaster)).collect();
+        if taken {
+            let took: Vec<String> = sqlx::query_scalar(
+                "SELECT provider FROM broadcast_seen WHERE txid = ? \
+                 AND status IN ('accepted', 'handed', 'seen', 'mined')",
+            )
+            .bind(txid)
+            .fetch_all(&mut *conn)
+            .await?;
+            // A row under one of these names is no service's own.
+            let nobody = [
+                BROADCAST_PROVIDER_NETWORK,
+                BROADCAST_PROVIDER_CHAIN,
+                REPLACED_BLOCK,
+            ];
+            let took = took.iter().filter(|name| !nobody.contains(&name.as_str()));
+            by.extend(took.map(|name| shown(name)));
+            let took = said.iter().filter(|service| service.last_take.is_some());
+            by.extend(took.map(|service| service.service.clone()));
+        }
+        if record.unreported {
+            let out = said.iter().filter(|service| service.out);
+            by.extend(out.map(|service| service.service.clone()));
+            if by.is_empty() {
+                by.extend(said.iter().map(|service| service.service.clone()));
+                by.extend(answers.map(|answer| shown(&answer.broadcaster)));
+            }
+        }
+        Ok(by.into_iter().collect())
+    }
+
     /// [`Self::held_on`] of every row of `txid`, the first of them that is
     /// held: for a road that would end a payment on a word.
     pub(super) async fn held_txid_on(
@@ -289,6 +367,22 @@ pub(crate) async fn beaten_at_depth_on(conn: &mut SqliteConnection, txid: &str) 
         next.extend(parents);
     }
     Ok(false)
+}
+
+/// Whether `txid`, a payment that ended, can never be mined as the store
+/// reads now ([`beaten_at_depth_on`]). Where the store holds its own checked
+/// proof too, or one built on it is shown in the chain, the evidence is not
+/// one, and it is not said.
+pub(super) async fn beaten_for_good_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    if !beaten_at_depth_on(conn, txid).await? {
+        return Ok(false);
+    }
+    let own = super::held_receipts::checked_proof_condition("lower(?)");
+    let own: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {own}")))
+        .bind(txid)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(!own && !shown_mined_txid_on(conn, txid).await?)
 }
 
 /// Why a coin an ended transaction spent is no coin to give back.

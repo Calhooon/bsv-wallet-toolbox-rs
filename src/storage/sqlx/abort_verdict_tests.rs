@@ -16,7 +16,7 @@ const HELD: &str = r#"{"posts": {"dirty": false,
 
 /// An action: its reference, its status, its request's status and history,
 /// whether an output of it is spent, and what its abort answers.
-type Action = (
+pub(in crate::storage::sqlx) type Action = (
     &'static str,
     &'static str,
     Option<(&'static str, &'static str)>,
@@ -24,7 +24,7 @@ type Action = (
     &'static str,
 );
 
-const ACTIONS: [Action; 9] = [
+pub(in crate::storage::sqlx) const ACTIONS: [Action; 9] = [
     ("unsigned", "unsigned", None, false, "pending"),
     ("nosend", "nosend", Some(("nosend", "{}")), false, "pending"),
     ("queued", "sending", Some(("unsent", "{}")), false, "sent"),
@@ -66,15 +66,15 @@ const ACTIONS: [Action; 9] = [
     ("no word", "gone", None, false, "unknown transaction status"),
 ];
 
-struct Scene {
+pub(in crate::storage::sqlx) struct Scene {
     _dir: tempfile::TempDir,
-    path: String,
-    store: StorageSqlx,
-    user_id: i64,
+    pub path: String,
+    pub store: StorageSqlx,
+    pub user_id: i64,
 }
 
 /// A store in a file that holds each of [`ACTIONS`].
-async fn scene() -> Scene {
+pub(in crate::storage::sqlx) async fn scene() -> Scene {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wallet.db").to_str().unwrap().to_string();
     let store = StorageSqlx::open(&path).await.unwrap();
@@ -141,7 +141,7 @@ async fn scene() -> Scene {
 }
 
 /// Every row of every table, value for value.
-async fn rows(store: &StorageSqlx) -> Vec<String> {
+pub(in crate::storage::sqlx) async fn rows(store: &StorageSqlx) -> Vec<String> {
     let tables: Vec<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
             .fetch_all(store.pool())
@@ -174,7 +174,7 @@ fn said(verdict: &AbortVerdict) -> String {
         AbortVerdict::Open(AbortKind::Pending, _) => "pending".to_string(),
         AbortVerdict::Open(AbortKind::Broadcast, _) => "sent".to_string(),
         AbortVerdict::Open(AbortKind::Taken, _) => "taken".to_string(),
-        AbortVerdict::Refused(refusal) => refusal.to_string(),
+        AbortVerdict::Refused(refusal, _) => refusal.to_string(),
     }
 }
 
@@ -202,7 +202,7 @@ async fn the_verdict_asked_without_the_abort_is_the_aborts_own_answer() {
 fn an_answer_that_is_not_the_verdict_fails_the_check() {
     let refusal = |word: &str| Error::InvalidTransactionStatus(word.to_string());
     let open = || Ok(AbortVerdict::Open(AbortKind::Pending, Line::default()));
-    let refused = |word: &str| Ok(AbortVerdict::Refused(refusal(word)));
+    let refused = |word: &str| Ok(AbortVerdict::Refused(refusal(word), None));
     let busy = || Error::DatabaseError("busy".to_string());
     let aborted = || Ok(AbortActionResult { aborted: true });
     assert!(agree(&open(), &aborted()));

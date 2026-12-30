@@ -136,20 +136,25 @@ pub fn recorded(host: &str, says: Says, txid: &str) -> LoopbackAnswer {
 
 /// The real services of `ladder`, each rung answering as `says` tells for
 /// its place (the first rung is 0), about `txid`.
-#[allow(deprecated)] // the classic mode is named by its deprecated option
 pub fn services(
     (mode, posts): (Mode, PostBeefMode),
     says: &dyn Fn(usize) -> Says,
     txid: &str,
 ) -> (Services, Arc<LoopbackTable>) {
-    // A rung's gate is the process's, one a key: each ladder has its own.
-    static KEY: AtomicUsize = AtomicUsize::new(0);
-    let key = format!("key-{}", KEY.fetch_add(1, SeqCst));
     let table = LoopbackTable::new();
     for (place, host) in mode.rungs().iter().enumerate() {
         let answer = recorded(host, says(place), txid);
         table.on("POST", host, post_path(host), answer);
     }
+    (services_over((mode, posts), &table), table)
+}
+
+/// The real services of a ladder, answered by `table`.
+#[allow(deprecated)] // the classic mode is named by its deprecated option
+pub fn services_over((mode, posts): (Mode, PostBeefMode), table: &Arc<LoopbackTable>) -> Services {
+    // A rung's gate is the process's, one a key: each ladder has its own.
+    static KEY: AtomicUsize = AtomicUsize::new(0);
+    let key = format!("key-{}", KEY.fetch_add(1, SeqCst));
     let options = ServicesOptions::mainnet()
         .with_woc_api_key(&key)
         .with_bitails_api_key(&key)
@@ -164,7 +169,7 @@ pub fn services(
         .building(|| Services::with_options(Chain::Main, options))
         .unwrap();
     services.post_beef_mode = posts;
-    (services, table)
+    services
 }
 
 /// A wallet's store with one queued payment, not posted yet.
@@ -324,10 +329,15 @@ impl Payment {
     /// the last post a day old, through a ladder that answers `says`.
     pub async fn posted(&self, ladder: (Mode, PostBeefMode), says: &dyn Fn(usize) -> Says) {
         let (services, table) = services(ladder, says, &self.txid);
+        self.posted_through(services, &table).await;
+    }
+
+    /// The same through `services`, answered by `table`.
+    pub async fn posted_through(&self, services: Services, table: &LoopbackTable) {
         self.store.set_services(Arc::new(services));
         self.last_posted_a_day_ago().await;
         self.pass().await;
-        assert!(posts(&table) > 0, "{ladder:?}: it was posted");
+        assert!(posts(table) > 0, "it was posted");
     }
 
     /// The payment is a day old, and so is its last post.

@@ -128,6 +128,7 @@ mod replaced_block_tests;
 mod request_words;
 #[cfg(test)]
 mod review_checked_tests;
+mod sent_standing;
 #[cfg(test)]
 mod sequence_number_tests;
 #[cfg(test)]
