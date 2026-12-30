@@ -17,7 +17,6 @@
 //!   one that found none takes the first that comes to carry it. It keeps
 //!   what it took.
 //! - The leaf of an entry that has a path is flagged as a txid.
-//!
 //! - What is merged of another bundle is what the library's `merge_beef` takes
 //!   of it, in its order ([`as_written`]).
 //!

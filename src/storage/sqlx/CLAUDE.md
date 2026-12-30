@@ -695,9 +695,9 @@ A BUNDLE IS ASSEMBLED IN WORK THAT GROWS WITH THE COUNT OF ITS COINS AND
 PROOFS. In a walk or a rebuild nothing is merged into a bundle that grows, no
 path is searched for a txid, and no query lists the coins once a coin.
 `tests/bundle_work.rs` holds it (four times the count is at most five times the
-work, counted in paths looked at, in what stands in a bundle at each merge into it
-and each link of it, and, on macOS, in CPU instructions; the
-statements over a whole basket and those of what is withheld are counted beside them), and
+work, counted in paths looked at, in what stands in a bundle at each merge into
+it and each link of it, and, on macOS, in CPU instructions; the statements over
+a whole basket and those of what is withheld are counted beside them), and
 `tests/bundle_bytes.rs` holds the bytes, the order and the refusals, against
 its record and against the merges one at a time, run beside it. Read a failure
 of the second as a change of what is sent.

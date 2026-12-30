@@ -375,3 +375,54 @@ async fn a_refusal_of_the_walk_stands_ahead_of_one_of_the_build() {
     assert_eq!(by_walk, walk_alone);
     assert_eq!(gap.unwrap().missing(), [gone]);
 }
+
+/// The same of what one coin lacks, over a coin whose bundle is large enough to
+/// be gathered apart: seventy proven parents and one whose bytes are none of a
+/// transaction, the last the walk comes to.
+#[tokio::test]
+async fn a_refusal_of_the_walk_stands_ahead_of_one_of_the_build_for_one_coin() {
+    let store = Store::new().await;
+    let mut parents = Vec::new();
+    for i in 0..70 {
+        let (raw, height) = (parent(i), BASE + i as u32);
+        let id = sha256d(&raw);
+        let path = lone(id, height).to_binary().unwrap();
+        seed_proven_tx(&store.storage, &text(&id), &raw, &path).await;
+        parents.push(id);
+    }
+    let unreadable = tx(&[sha256d(b"behind")], COIN);
+    let whole = tx(&parents, COIN);
+    parents.push(sha256d(&unreadable));
+    let lacking = tx(&parents, COIN);
+    store.receive(&[(unreadable, Vec::new())]).await;
+    store.garble().await;
+    let coins = [(whole, Vec::new()), (lacking, Vec::new())];
+    let coins = store.receive(&coins).await;
+    let (whole, lacking) = (&coins[0].txid, &coins[1].txid);
+
+    let mut conn = store.storage.pool().acquire().await.unwrap();
+    let mut answers = Vec::new();
+    for refused in [false, true] {
+        one_at_a_time::BUILD_REFUSED.set(refused);
+        let of_whole = change_coin_gap(&mut conn, None, None, whole).await;
+        let gap = change_coin_gap(&mut conn, None, None, lacking).await;
+        let coin = &coins[1..];
+        let call = assembled(&store.storage, &[], coin, None, false, false).await;
+        one_at_a_time::BUILD_REFUSED.set(false);
+        if refused {
+            let built = of_whole.err().expect("the build of one coin is refused");
+            assert!(built.to_string().contains("the build is refused"));
+        } else {
+            assert!(of_whole.unwrap().is_none(), "the coin lacks nothing");
+        }
+        let gap = gap.unwrap().expect("the coin lacks an ancestor");
+        assert!(!gap.is_fault());
+        answers.push((gap.missing().to_vec(), call.unwrap_err().to_string()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1].0, std::slice::from_ref(lacking));
+    assert!(
+        answers[1].1.contains("are not a transaction"),
+        "{answers:?}"
+    );
+}
