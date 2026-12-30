@@ -362,13 +362,15 @@ fn a_thousand_posts_of_every_kind_stay_under_the_ceiling() {
     ];
     let mut history = Map::new();
     let mut sizes = Vec::new();
+    // The clock's longest form.
+    let minute = |n| minute(n) + Duration::nanoseconds(123_456_789);
     for n in 0..1_000 {
         let (answer, word) = &answers[usize::try_from(n).unwrap() % answers.len()];
         let words = FOUR.map(|name| said(name, &txid, *answer, word.clone()));
         start(&mut history, &names(&FOUR), minute(n));
         // The record is largest with the next post out.
         sizes.push(history["heard"].to_string().len());
-        let then = minute(n) + Duration::milliseconds(1_234);
+        let then = minute(n) + Duration::nanoseconds(1_234_567_891);
         report(&mut history, &txid, &words, Some(minute(n)), then);
         sizes.push(history["heard"].to_string().len());
     }
@@ -383,14 +385,11 @@ fn a_thousand_posts_of_every_kind_stay_under_the_ceiling() {
     assert_eq!(kept.len(), 4);
     for name in SHOWN {
         let first = kept[name].first_refusal.as_ref().unwrap();
-        assert_eq!(first.at, minute(0) + Duration::milliseconds(1_234));
-        assert_eq!(
-            first.rivals.len(),
-            if name == "Bitails" || name == "WhatsOnChain" {
-                0
-            } else {
-                4
-            }
-        );
+        // An explorer's first answer here is in no form of its node's.
+        let explorer = is_explorer(name);
+        let post = minute(i64::from(explorer));
+        assert_eq!(first.at, post + Duration::nanoseconds(1_234_567_891));
+        assert_eq!(first.rivals.len(), 4, "{name}");
+        assert!(first.text.as_ref().unwrap().len() > 200, "{name}");
     }
 }

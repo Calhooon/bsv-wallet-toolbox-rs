@@ -260,14 +260,19 @@ impl HeardWord {
     }
 }
 
-/// `text` cut to [`TEXT_MAX_BYTES`] at a character's end.
-fn cut(mut text: String) -> String {
-    let mut end = text.len().min(TEXT_MAX_BYTES);
-    while !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    text.truncate(end);
-    text
+/// `text` on one line, cut at a character's end to the [`TEXT_MAX_BYTES`] it
+/// takes where it is kept: a quote and a backslash are two there.
+fn cut(text: String) -> String {
+    let mut room = TEXT_MAX_BYTES;
+    let in_line = |c: char| if c.is_control() { ' ' } else { c };
+    text.chars()
+        .map(in_line)
+        .map_while(|c| {
+            let escaped = usize::from(matches!(c, '"' | '\\'));
+            room = room.checked_sub(c.len_utf8().saturating_add(escaped))?;
+            Some(c)
+        })
+        .collect()
 }
 
 /// The kind of what a service of `family` said. `refused`: its answer was the
