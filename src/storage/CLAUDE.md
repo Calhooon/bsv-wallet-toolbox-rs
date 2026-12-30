@@ -12,7 +12,7 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
 | `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
 | `door_wait.rs` | The receive door's wait for a broadcaster (`apart`) holds none of a manager's queues: they are left for the wait and taken again after it; a switch of the active waits for the doors |
-| `received.rs` | What a received payment is taken on (`ReceivedTake`) and the typed read of one (`ReceivedStanding`: `ReceivedState`, `ReceivedWord`, and for a plain action and one that names the rule a `ReceivedSpend`: from which word its coin is spent, and the `ReceivedWait` that says why it waits) |
+| `received.rs` | What a received payment is taken on (`ReceivedTake`) and the typed read of one (`ReceivedStanding`: `ReceivedState`, `ReceivedWord`, and for a plain action and one that names the rule a `ReceivedSpend`: from which word its coin is spent, and the `ReceivedWait` that says why it waits); and what `internalize_action` answered of one (`ReceivedAnswer`: taken, held, failed, one kind for each word of a send result), read by `StorageInternalizeActionResult::answer`, the one reader of the send results' status strings |
 | `sent.rs` | What a person may be shown of a word a service said of a payment they sent (#1094): `HeardWord`, its `HeardKind` (one closed list), the service's text where the kind allows one, and the one table of the names services are shown by. `Unclear` wherever a refusal cannot be told from a timeout, with no text. Crate-private until the record that keeps it is written |
 | `fees.rs` | The size of a transaction and the fee this build charges for it, under every feature set: the store's change, the wallet's draft check and a host's read (#1014) |
 | `in_flight.rs`, `host_post.rs` | The guard of a post in flight (`PostInFlight`), and the handle of a host's own post (`HostPost`) |
@@ -75,7 +75,7 @@ Write operations (extends `WalletStorageReader`):
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |
 | `process_action()` | Process action after signing |
-| `internalize_action()` | Import an external transaction |
+| `internalize_action()` | Import an external transaction. Whether the payment was taken, is held or failed is the result's `answer()`, never `accepted`, which is `true` for each |
 | `insert_certificate()` | Add a certificate |
 | `insert_certificate_field()` | Add a certificate field value |
 | `relinquish_certificate()` | Verify one match by user, type, certifier and serial, then soft-delete it in one write transaction; zero or multiple matches refuse with `BadRequest` and `Result must exist and be unique.` (#430) |
@@ -201,7 +201,7 @@ Provides metadata about a configured storage provider instance.
 | `StorageCreateTransactionInput` | Input details for transaction creation |
 | `StorageCreateTransactionOutput` | Output details for transaction creation |
 | `StorageProcessActionResults` | Results after processing signed action |
-| `StorageInternalizeActionResult` | Result of importing external transaction |
+| `StorageInternalizeActionResult` | Result of importing external transaction; `answer()` reads it as a `ReceivedAnswer`, held for anything it cannot read, failed wherever a send result of the payment reads `failed`, and the one reader of it, the wallet's own call included. A local store answers a received payment as taken only where it then holds it as taken. The answer beside what the store holds, road by road: `tests/received_door_answer_tests.rs` |
 | `SendWithResult` | Status of a sent transaction |
 | `ReviewActionResult` | Result of non-delayed broadcast |
 | `ReviewStatusResult` | Log output from `review_status()` |

@@ -41,7 +41,8 @@ use crate::services::{Chain, WalletServices};
 use crate::storage::broadcast::BroadcastOutcome;
 use crate::storage::entities::{TableCertificate, TableCertificateField, TransactionStatus};
 use crate::storage::{
-    AuthId, FindOutputsArgs, ReceivedTake, StorageProcessActionArgs, WalletStorageProvider,
+    AuthId, FindOutputsArgs, ReceivedAnswer, ReceivedTake, Sends, StorageProcessActionArgs,
+    WalletStorageProvider,
 };
 
 use super::draft;
@@ -84,6 +85,10 @@ mod remote_refusal_tests;
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "remote_send_results_tests.rs"]
 mod remote_send_results_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "internalize_reader_tests.rs"]
+mod internalize_reader_tests;
 
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "remote_draft_tests.rs"]
@@ -815,6 +820,69 @@ where
     /// Creates an AuthId for the current user.
     fn auth(&self) -> AuthId {
         AuthId::with_user_id(&self.identity_key, self.user_id)
+    }
+
+    /// The wallet's answer to what its storage's `internalize_action`
+    /// answered of a received payment: `Ok` where that is a take, else the
+    /// review-actions refusal.
+    async fn refuse_unless_taken(
+        &self,
+        result: &crate::storage::StorageInternalizeActionResult,
+    ) -> bsv_rs::Result<()> {
+        let auth = self.auth();
+        // The storage door posts a held presentation once to each named
+        // instance (DECISIONS 29.1). Taken by nobody, the transaction stays
+        // held (`sending`) and the result does not read as a take
+        // (`StorageInternalizeActionResult::answer`): the call answers the
+        // review-actions refusal with the results and the txid, as the
+        // reference's
+        // `throwIfUnsuccessfulInternalizeAction` (ts-stack@11faa7d1
+        // `Wallet.ts:1604-1612`), its message the reference's sentence and
+        // each instance's words from this user's door notes on the
+        // request's history (`door_words_for`).
+        let answer = result.answer();
+        if answer != ReceivedAnswer::Taken {
+            // The notes name the user by the number the store that wrote
+            // them gives it, asked of the storage now: a storage manager may
+            // have changed its active store since this wallet was built.
+            let user = self.storage.find_or_insert_user(&self.identity_key).await;
+            let reqs = self
+                .storage
+                .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
+                    txids: Some(vec![result.txid.clone()]),
+                    ..Default::default()
+                })
+                .await;
+            let words = match (user, reqs) {
+                (Ok((user, _)), Ok(reqs)) => reqs
+                    .first()
+                    .map(|req| {
+                        super::internalize_answer::door_words_for(&req.history, user.user_id)
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            // Said where the store said it of this payment, not of an answer
+            // that is held because it cannot be read.
+            let told = if result.own_send() == Some(Sends::Sending) {
+                // Both words are the store's, which every handle on it shares.
+                // A store that has no such read (a remote one) leaves the
+                // word out of the sentence, and takes a payment on the
+                // default alone.
+                let standing = self.storage.received_standing(&auth, &result.txid).await;
+                let standing = standing.ok().flatten();
+                let word = standing.map(|standing| standing.word);
+                let least = standing.map_or_else(Default::default, |s| s.taken_on);
+                Some(super::internalize_answer::held_sentence(word, least))
+            } else {
+                None
+            };
+            let refusal = super::internalize_answer::refusal_of(result, &answer, told, &words);
+            if let Some(refusal) = refusal {
+                return Err(Error::ReviewActions(Box::new(refusal)).into());
+            }
+        }
+        Ok(())
     }
 
     // =========================================================================
@@ -2984,53 +3052,7 @@ where
 
         let result = self.storage.internalize_action(&auth, args).await?;
 
-        // The storage door posts a held presentation once to each named
-        // instance (DECISIONS 29.1). Taken by nobody, the transaction stays
-        // held (`sending`) and the result carries a send result that is not
-        // `unproven`: the call answers the review-actions refusal with the
-        // results and the txid, as the reference's
-        // `throwIfUnsuccessfulInternalizeAction` (ts-stack@11faa7d1
-        // `Wallet.ts:1604-1612`), its message the reference's sentence and
-        // each instance's words from this user's door notes on the
-        // request's history (`door_words_for`).
-        if super::internalize_answer::needs_review(&result) {
-            // The notes name the user by the number the store that wrote
-            // them gives it, asked of the storage now: a storage manager may
-            // have changed its active store since this wallet was built.
-            let user = self.storage.find_or_insert_user(&self.identity_key).await;
-            let reqs = self
-                .storage
-                .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
-                    txids: Some(vec![result.txid.clone()]),
-                    ..Default::default()
-                })
-                .await;
-            let words = match (user, reqs) {
-                (Ok((user, _)), Ok(reqs)) => reqs
-                    .first()
-                    .map(|req| {
-                        super::internalize_answer::door_words_for(&req.history, user.user_id)
-                    })
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let held = if super::internalize_answer::is_held(&result) {
-                // Both words are the store's, which every handle on it shares.
-                // A store that has no such read (a remote one) leaves the
-                // word out of the sentence, and takes a payment on the
-                // default alone.
-                let standing = self.storage.received_standing(&auth, &result.txid).await;
-                let standing = standing.ok().flatten();
-                let word = standing.map(|standing| standing.word);
-                let least = standing.map_or_else(Default::default, |s| s.taken_on);
-                Some(super::internalize_answer::held_sentence(word, least))
-            } else {
-                None
-            };
-            if let Some(refusal) = super::internalize_answer::held_refusal(&result, held, &words) {
-                return Err(Error::ReviewActions(Box::new(refusal)).into());
-            }
-        }
+        self.refuse_unless_taken(&result).await?;
         if !result.is_merge {
             tracing::debug!(
                 txid = %result.txid,

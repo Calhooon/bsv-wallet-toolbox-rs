@@ -1,0 +1,243 @@
+[
+  [
+    "an invalid transaction",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "invalidTx"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: InvalidTx, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "a double spend by one",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "doubleSpend",
+        "competingTxs": [
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        ]
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: DoubleSpend, competing_txs: Some([Txid(cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc)]), competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "a double spend by two",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "doubleSpend",
+        "competingTxs": [
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        ]
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: DoubleSpend, competing_txs: Some([Txid(cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc), Txid(dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd)]), competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "a double spend naming nobody",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "doubleSpend"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: DoubleSpend, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "a double spend, its list empty",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "doubleSpend",
+        "competingTxs": []
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: DoubleSpend, competing_txs: Some([]), competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "a service's fault",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "serviceError"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: ServiceError, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "called a success",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "success"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: Success, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "no review",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    null,
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "reviews empty",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "the review of another transaction",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "status": "invalidTx"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid(dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd)), status: InvalidTx, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "two reviews",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "doubleSpend",
+        "competingTxs": [
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        ]
+      },
+      {
+        "txid": "{txid}",
+        "status": "invalidTx"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: DoubleSpend, competing_txs: Some([Txid(cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc)]), competing_beef: None }, ReviewActionResult { txid: Some(Txid({txid})), status: InvalidTx, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "beside a send result of another",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      },
+      {
+        "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "status": "unproven"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "invalidTx"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: InvalidTx, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }, SendWithResult { txid: Txid(dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd), status: Unproven }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "beside one held",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      },
+      {
+        "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "status": "sending"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "invalidTx"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: InvalidTx, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }, SendWithResult { txid: Txid(dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd), status: Sending }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ],
+  [
+    "beside a word not known",
+    [
+      {
+        "txid": "{txid}",
+        "status": "failed"
+      },
+      {
+        "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "status": "mined"
+      }
+    ],
+    [
+      {
+        "txid": "{txid}",
+        "status": "invalidTx"
+      }
+    ],
+    "Err(WalletReviewActions(ReviewActionsRefusal { message: \"Undelayed createAction or signAction results require review.\", review_action_results: [ReviewActionResult { txid: Some(Txid({txid})), status: InvalidTx, competing_txs: None, competing_beef: None }], send_with_results: [SendWithResult { txid: Txid({txid}), status: Failed }, SendWithResult { txid: Txid(dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd), status: Failed }], txid: Some(Txid({txid})), tx: None, no_send_change: None }))"
+  ]
+]

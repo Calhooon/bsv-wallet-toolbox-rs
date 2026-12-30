@@ -1,0 +1,72 @@
+[
+  [
+    "taken",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":null,\"notDelayedResults\":null}",
+    "taken"
+  ],
+  [
+    "taken, merged",
+    "{\"accepted\":true,\"isMerge\":true,\"txid\":\"{txid}\",\"satoshis\":0,\"sendWithResults\":null,\"notDelayedResults\":null}",
+    "taken"
+  ],
+  [
+    "held",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"sending\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"serviceError\",\"competingTxs\":null,\"competingBeef\":null}]}",
+    "held serviceError []"
+  ],
+  [
+    "held, presented again",
+    "{\"accepted\":true,\"isMerge\":true,\"txid\":\"{txid}\",\"satoshis\":0,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"sending\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"serviceError\",\"competingTxs\":null,\"competingBeef\":null}]}",
+    "held serviceError []"
+  ],
+  [
+    "held beside a competitor",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"sending\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"doubleSpend\",\"competingTxs\":[\"{rival}\"],\"competingBeef\":null}]}",
+    "held doubleSpend [{rival}]"
+  ],
+  [
+    "refuted",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":0,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"failed\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"doubleSpend\",\"competingTxs\":[\"{rival}\"],\"competingBeef\":null}]}",
+    "failed doubleSpend [{rival}]"
+  ],
+  [
+    "not this store's: taken, the fields absent",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500}",
+    "taken"
+  ],
+  [
+    "not this store's: taken, both fields saying so",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"unproven\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"success\"}]}",
+    "taken"
+  ],
+  [
+    "not this store's: failed, called invalid",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"failed\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"invalidTx\"}]}",
+    "failed invalidTx []"
+  ],
+  [
+    "not this store's: failed, a double spend by two",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"failed\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"doubleSpend\",\"competingTxs\":[\"{rival}\",\"{other}\"]}]}",
+    "failed doubleSpend [{rival}, {other}]"
+  ],
+  [
+    "not this store's: failed, a double spend naming nobody",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"failed\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"doubleSpend\"}]}",
+    "failed doubleSpend []"
+  ],
+  [
+    "not this store's: failed, a service's fault",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"failed\"}],\"notDelayedResults\":[{\"txid\":\"{txid}\",\"status\":\"serviceError\"}]}",
+    "failed serviceError []"
+  ],
+  [
+    "not this store's: failed, no review",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"failed\"}]}",
+    "failed serviceError []"
+  ],
+  [
+    "not this store's: a word not known",
+    "{\"accepted\":true,\"isMerge\":false,\"txid\":\"{txid}\",\"satoshis\":4500,\"sendWithResults\":[{\"txid\":\"{txid}\",\"status\":\"queued\"}]}",
+    "held serviceError []"
+  ]
+]

@@ -1243,7 +1243,7 @@ async fn review_status_leaves_the_descendants_of_a_failed_root_with_chain_eviden
 }
 
 /// A payment to the wallet, not mined, and its txid.
-fn a_received_payment(
+pub(super) fn a_received_payment(
     wallet: &Wallet<StorageSqlx, MockWalletServices>,
 ) -> (InternalizeActionArgs, String) {
     let mut parent = Transaction::new();
@@ -1337,14 +1337,16 @@ async fn a_word_heard_beside_a_busy_store_takes_the_payment_at_the_next_repeat()
 }
 
 /// Review 3 F3 of bsv-wallet-cli #44: internalizeAction's post-broadcast
-/// site. The payment is committed and posted; the req's advance to
-/// `unmined` after the post answers busy. The call answers its success, the
-/// marker `post_broadcast_status_write_failed` is logged with the txid, the
-/// req stays `unsent`, and the monitor's send-waiting pass re-posts it and
-/// writes `unmined`.
+/// site. The payment is committed and posted, a node takes it, and the write
+/// of that take answers busy. A received payment is counted from its take and
+/// not from its first write, so the store holds this one (`sending`, its
+/// request `unsent`) and the call answers the refusal of a held payment: a
+/// success would have a host hand over goods for what its store does not count.
+/// The marker `post_broadcast_status_write_failed` is logged with the txid, the
+/// monitor's send-waiting pass posts it again and takes it, and the payment
+/// presented again is accepted.
 #[tokio::test]
-async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_send_waiting_heals_it(
-) {
+async fn a_busy_status_write_after_an_internalize_broadcast_is_held_and_send_waiting_takes_it() {
     let (_dir, wallet) = wallet().await;
     wallet
         .storage()
@@ -1354,11 +1356,18 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
     let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let _capture = tracing::subscriber::set_default(LogCapture(logs.clone()));
     wallet.storage().busy_next_status_write();
-    let result = wallet
-        .internalize_action(args, Some(ORIGINATOR))
-        .await
-        .expect("the payment is committed and posted: the call succeeds");
-    assert!(result.accepted);
+    let answer = wallet
+        .internalize_action(args.clone(), Some(ORIGINATOR))
+        .await;
+    let Err(bsv_rs::Error::WalletReviewActions(refusal)) = answer else {
+        panic!("held: {answer:?}");
+    };
+    use bsv_rs::wallet::{ReviewActionResultStatus, SendWithResultStatus};
+    let sends: Vec<_> = refusal.send_with_results.iter().map(|r| r.status).collect();
+    assert_eq!(sends, [SendWithResultStatus::Sending]);
+    let reviews = refusal.review_action_results.iter().map(|r| r.status);
+    let reviews: Vec<_> = reviews.collect();
+    assert_eq!(reviews, [ReviewActionResultStatus::ServiceError]);
     assert!(
         !wallet.storage().take_busy_next_status_write(),
         "the post-broadcast write was reached"
@@ -1376,18 +1385,8 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
         "{}",
         marked[0]
     );
-    let req = || {
-        let pool = wallet.storage().pool().clone();
-        let txid = txid.clone();
-        async move {
-            sqlx::query_scalar::<_, String>("SELECT status FROM proven_tx_reqs WHERE txid = ?")
-                .bind(&txid)
-                .fetch_one(&pool)
-                .await
-                .unwrap()
-        }
-    };
-    assert_eq!(req().await, "unsent", "the req's advance did not land");
+    let words = tx_and_req(&wallet, &txid).await;
+    assert_eq!(words, ("sending".to_string(), "unsent".to_string()));
 
     let earlier = Utc::now() - chrono::Duration::minutes(10);
     sqlx::query("UPDATE proven_tx_reqs SET created_at = ?, updated_at = ? WHERE txid = ?")
@@ -1403,11 +1402,10 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
     )
     .await
     .unwrap();
-    assert_eq!(
-        req().await,
-        "unmined",
-        "the monitor's send-waiting pass healed the req"
-    );
+    let words = tx_and_req(&wallet, &txid).await;
+    assert_eq!(words, ("unproven".to_string(), "unmined".to_string()));
+    let again = wallet.internalize_action(args, Some(ORIGINATOR)).await;
+    assert!(again.unwrap().accepted);
 }
 
 /// One store per file per process (bsv-wallet-cli #44, the CLI review of
