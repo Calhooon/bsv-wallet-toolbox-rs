@@ -2,7 +2,7 @@
 //! commit, whoever made it.
 
 use super::super::StorageSqlx;
-use crate::storage::sqlx::contested_change::withheld_change_on;
+use crate::storage::sqlx::contested_change::WithheldOnce;
 use crate::storage::WalletStorageWriter;
 
 /// A failed payment, one built on its change, and the change of that one:
@@ -89,7 +89,8 @@ async fn follows_every_commit(s: &StorageSqlx, other: &StorageSqlx) {
             .unwrap();
         let fresh = {
             let mut c = s.pool().acquire().await.unwrap();
-            withheld_change_on(&mut c, user).await.unwrap()
+            let mut once = WithheldOnce::default();
+            once.read(&mut c, user).await.unwrap().to_vec()
         };
         assert_eq!(fresh.is_empty(), status == "completed");
         let kept = s.withheld_change_of(user).await.unwrap();
