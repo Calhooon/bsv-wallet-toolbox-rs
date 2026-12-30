@@ -52,28 +52,35 @@ const NOT_READ: &str = "Storage error: the row of txid C cannot be read: error o
 
 /// The words of the refusal of a coin whose change is withheld.
 const WITHHELD: &str = "InvalidParameter: Validation error: mustSpend[0]: output C.2 is not \
-     spendable: another action of the wallet spends an input its transaction \
-     spends, or its transaction is built on one that ended";
+     spendable: its transaction, or one it is built on, spends an input that \
+     another transaction of the wallet spends, or is built on one that ended";
 
-/// The named coin of C's refused, whether or not C is recorded: nothing is
-/// made, so nothing is signed, queued or posted after it.
+/// The same of the kept coin, named in `inputs`: the record answers first.
+fn withheld_by_name() -> String {
+    let named = WITHHELD.replace("mustSpend[0]", "inputs[0]");
+    named.replace("C.2", "C.1")
+}
+
+/// The named coin of C's refused, by C's record where there is one, else by the
+/// failed payment: nothing is made, so nothing is signed, queued or posted
+/// after it.
 const NAMED_REFUSED: &str = "
-    kept noSend: {ended} | no action | no call
+    kept noSend: {refused} | no action | no call
     - sendWith: nothing to send | no action | no call
     - send pass: nothing due | no action | no call
     - send pass: nothing due | no action | no call
     - review: {review} | no action | no call
     - age-out: aged out | no action | no call
     - abort: nothing to abort | no action | no call
-    kept unsigned noSend: {ended} | no action | no call
+    kept unsigned noSend: {refused} | no action | no call
     - sign: nothing to sign | no action | no call
     - abort: nothing to abort | no action | no call
-    kept: {ended} | no action | no call
+    kept: {refused} | no action | no call
     - abort: nothing to abort | no action | no call
-    kept unsigned: {ended} | no action | no call
+    kept unsigned: {refused} | no action | no call
     - sign: nothing to sign | no action | no call
     - abort: nothing to abort | no action | no call
-    kept delayed: {ended} | no action | no call
+    kept delayed: {refused} | no action | no call
     - send pass: nothing due | no action | no call
     - send pass: nothing due | no action | no call
     - review: {review} | no action | no call
@@ -350,7 +357,8 @@ async fn picked(sql: &str, satoshis: u64, records: usize, review: &str, expected
 }
 
 /// The same of the roads that name C's kept coin.
-async fn named(sql: &str, review: &str, expected: &str) {
+async fn named(sql: &str, review: &str, refused: &str, expected: &str) {
+    let expected = &expected.replace("{refused}", refused);
     let mut rows = Vec::new();
     for road in KEPT_ROADS {
         let (_file, run) = scene(&format!("{KEEP}{sql}")).await;
@@ -376,7 +384,7 @@ async fn not_over(sql: &str, review: &str) {
 async fn paid_from_g(sql: &str, review: &str) {
     picked(sql, SMALL, 0, review, FROM_G).await;
     picked(sql, LARGE, 0, review, SHORT).await;
-    named(sql, review, NAMED_REFUSED).await;
+    named(sql, review, ENDED, NAMED_REFUSED).await;
 }
 
 #[tokio::test]
@@ -420,23 +428,24 @@ async fn a_row_that_did_not_read_is_recorded_by_the_next_opening_that_reads_it()
     close(run.store).await;
 }
 
-/// Of P's two coins with no whole number each, one is recorded, by the row
-/// that names C: it withholds C's change as two do.
+/// Of P's two coins with no whole number each, one is recorded by the row that
+/// names C, and both by their places, as C's bytes name them: they withhold C's
+/// change as two records do.
 #[tokio::test]
 async fn a_coin_whose_index_is_no_whole_number_is_recorded_by_its_spender() {
     let sql = "UPDATE outputs SET vout = 'x' || vout WHERE output_id IN (3, 4);";
-    picked(sql, SMALL, 1, "reviewed", FROM_G).await;
-    picked(sql, LARGE, 1, "reviewed", SHORT).await;
-    named(sql, "reviewed", NAMED_REFUSED).await;
+    picked(sql, SMALL, 3, "reviewed", FROM_G).await;
+    picked(sql, LARGE, 3, "reviewed", SHORT).await;
+    named(sql, "reviewed", &withheld_by_name(), NAMED_REFUSED).await;
 }
 
-/// The records withhold C's change; its output that is no change, which no
-/// record withholds, is refused to the action that names it.
+/// The records withhold C's change and its output that is no change: each is
+/// refused by its name.
 #[tokio::test]
 async fn what_is_recorded_withholds_the_change_and_an_output_named_is_refused() {
     picked("", SMALL, 2, "reviewed", FROM_G).await;
     picked("", LARGE, 2, "reviewed", SHORT).await;
-    named("", "reviewed", NAMED_REFUSED).await;
+    named("", "reviewed", &withheld_by_name(), NAMED_REFUSED).await;
 }
 
 #[tokio::test]
@@ -466,7 +475,7 @@ async fn where_the_request_alone_has_ended_what_is_built_on_it_is_posted() {
         for satoshis in [SMALL, LARGE] {
             picked(&sql, satoshis, 0, "reviewed", NOT_FAILED).await;
         }
-        named(&sql, "reviewed", NOT_FAILED_KEPT).await;
+        named(&sql, "reviewed", "", NOT_FAILED_KEPT).await;
     }
 }
 
@@ -617,6 +626,11 @@ async fn nothing_stands_on_an_ended_payment_two_links_below_it() {
             rows.extend(run.kept_road(road).await);
             close(run.store).await;
         }
-        same(&rows, review, NAMED_REFUSED);
+        let refused = if records == 0 {
+            ENDED.to_string()
+        } else {
+            withheld_by_name().replace("C.1", "D.1")
+        };
+        same(&rows, review, &NAMED_REFUSED.replace("{refused}", &refused));
     }
 }

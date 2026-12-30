@@ -26,8 +26,11 @@
 //!
 //! It reads the word `failed` alone. A proof outranks it: what is proven needs
 //! none of its ancestors, so a bundle written before the proof came is cut at
-//! it ([`cut_at_proofs`]) before anything is refused. No other word does,
+//! it ([`cut_at_proofs`]) before anything is refused, and a checked proof that
+//! waits for its depth counts with no cut ([`failed_below`]). No other word does,
 //! and none stands for it: neither a broadcaster's nor a request's.
+
+use std::collections::HashSet;
 
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
 use chrono::Utc;
@@ -55,6 +58,13 @@ const FAILED_SQL: &str = "\
       CROSS JOIN transactions t ON t.txid IN (c.value, upper(c.value)) \
     GROUP BY c.key HAVING MIN(t.status = 'failed') = 1 ORDER BY c.key";
 
+/// Those of the txids `?1` whose proof was checked and that the store holds no
+/// proof row of: the proof waits for the depth the store asks (`beaten.rs`).
+const KEPT_FOR_LATER_SQL: &str = "\
+    SELECT value FROM json_each(+?1) \
+    WHERE EXISTS (SELECT 1 FROM proof_root_checks c WHERE c.txid = value) \
+      AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = value)";
+
 /// The payment `failed` in this wallet that `roots` stand on, the first in the
 /// order of `beef`, the bundle that carries what they need and no more
 /// ([`prune_beef_to_roots`]). An entry by its txid alone is one a path of the
@@ -78,7 +88,7 @@ pub(super) async fn failed_in(
         return Ok(None);
     }
     cut_at_proofs(conn, proofs, beef, roots).await?;
-    Ok(failed_among(conn, beef).await?.into_iter().next())
+    Ok(failed_below(conn, beef, roots).await?.into_iter().next())
 }
 
 /// How a proof the store holds is read: against `tracker`, and with `writer`
@@ -121,6 +131,44 @@ async fn failed_among(conn: &mut SqliteConnection, beef: &Beef) -> Result<Vec<St
         .await?)
 }
 
+/// Those of [`failed_among`] that `roots` stand on, once `beef` is cut. A payment
+/// whose checked proof waits for its depth is proven, though the store holds no
+/// path to cut the bundle at: it is no failed one, and nothing below it is
+/// needed.
+async fn failed_below(
+    conn: &mut SqliteConnection,
+    beef: &Beef,
+    roots: &[String],
+) -> Result<Vec<String>> {
+    let mut failed = failed_among(conn, beef).await?;
+    if failed.is_empty() {
+        return Ok(failed);
+    }
+    let kept: Vec<String> = sqlx::query_scalar(KEPT_FOR_LATER_SQL)
+        .bind(serde_json::to_string(&beef.unproven_txids())?)
+        .fetch_all(&mut *conn)
+        .await?;
+    if kept.is_empty() {
+        return Ok(failed);
+    }
+    let mut reached: HashSet<String> = HashSet::new();
+    let mut next: Vec<String> = roots.iter().map(|root| root.to_ascii_lowercase()).collect();
+    while let Some(txid) = next.pop() {
+        let Some(entry) = beef.find_txid_text(&txid) else {
+            continue;
+        };
+        let can_prove = entry
+            .raw_tx()
+            .is_some_and(crate::proof_leaf::path_can_prove);
+        let proven = entry.bump_index().is_some() || (can_prove && kept.contains(&txid));
+        if !proven && reached.insert(txid) {
+            next.extend(entry.input_txids().iter().map(ToString::to_string));
+        }
+    }
+    failed.retain(|txid| reached.contains(txid));
+    Ok(failed)
+}
+
 async fn any_failed(conn: &mut SqliteConnection) -> Result<bool> {
     let any = sqlx::query_scalar(ANY_FAILED_SQL);
     Ok(any.fetch_one(&mut *conn).await?)
@@ -156,10 +204,14 @@ async fn failed_under(
     if !roots.iter().any(carries) || failed_among(conn, &beef).await?.is_empty() {
         return Ok(Under::default());
     }
+    let whole = beef.txs().len();
     cut_at_proofs(conn, Proofs::default(), &mut beef, roots).await?;
-    let failed = failed_among(conn, &beef).await?;
-    let cut = failed.is_empty().then_some(beef);
-    Ok(Under { failed, cut })
+    let failed = failed_below(conn, &beef, roots).await?;
+    let is_cut = failed.is_empty() && beef.txs().len() < whole;
+    Ok(Under {
+        failed,
+        cut: is_cut.then_some(beef),
+    })
 }
 
 /// Refuses the action whose signed bytes are `raw_tx` and whose stored bundle
