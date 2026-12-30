@@ -81,13 +81,10 @@ pub mod status_codes {
     /// GorillaPool's "couldn't verify Merkle Roots ... BEEF verification
     /// timed out" after 7 s, 2026-09-01) is a provider-side timeout, not a
     /// verdict on the transaction: transient, the loop moves on and the tx
-    /// is never marked invalid. Every other 469 body is definitive.
+    /// is never marked invalid. Every other 469 body is definitive, one that
+    /// tells of a lock time out of its range among them.
     pub fn is_transient_beef_validation_timeout(code: u16, body: &str) -> bool {
-        if code != 469 {
-            return false;
-        }
-        let lower = body.to_ascii_lowercase();
-        lower.contains("timed out") || lower.contains("timeout") || lower.contains("time out")
+        code == 469 && tells_of_a_timeout(body)
     }
 
     /// Does the body of a refusal, whichever field says it, tell of a check
@@ -666,6 +663,10 @@ impl Arc {
             } else {
                 "error".to_string()
             };
+            // What ARC keeps is left open beside a 469 that speaks of a time
+            // out of its range, as beside one that tells of a timeout.
+            let lower = body.to_ascii_lowercase();
+            let open = code == 469 && (lower.contains("timeout") || lower.contains("time out"));
             return PostTxResultForTxid {
                 txid,
                 status,
@@ -675,7 +676,11 @@ impl Arc {
                 data: Some(error_msg),
                 service_error: !refused,
                 taken_by: TakenBy::Broadcaster,
-                holding: Holding::DoesNotHold,
+                holding: if open {
+                    Holding::NotKnown
+                } else {
+                    Holding::DoesNotHold
+                },
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note(&self.name, "postRawTxRejected")],
@@ -1678,7 +1683,7 @@ impl ArcResponse {
 /// What a non-2xx answer to a post of one transaction says of it: a refusal
 /// by one of its codes for one ([`status_codes::is_rejection`]; its 400 is a
 /// request it could not read), but where the body tells of a timeout and
-/// gives no refusing word. A 469 that tells of one never is. Every other
+/// gives no refusing word. A 469 that tells of one never is a refusal. Every other
 /// code does not say.
 fn refused_by_http(code: u16, body: &str) -> Posted {
     let said = Said::of_refusal(code, body);
@@ -1993,6 +1998,16 @@ mod tests {
             "BEEF validation failed: merkle root mismatch at height 800000"
         ));
         assert!(!is_transient_beef_validation_timeout(469, ""));
+        // A time out of its range is a rule, under 469 as under every code.
+        assert!(!is_transient_beef_validation_timeout(
+            469,
+            r#"{"title":"lock time out of range","status":469}"#
+        ));
+        // In whichever field a timeout is told of.
+        assert!(is_transient_beef_validation_timeout(
+            469,
+            r#"{"detail":"lock time out of range","title":"Timeout","status":469}"#
+        ));
         // Other codes never qualify, whatever the body says.
         assert!(!is_transient_beef_validation_timeout(465, "timed out"));
         assert!(!is_transient_beef_validation_timeout(468, "timeout"));

@@ -1,7 +1,8 @@
 ### Changed
 
 - A broadcaster's refusal that may be somebody's fault is no longer a definitive
-  rejection of the transaction. The answers below move, and no other does: each
+  rejection of the transaction. The answers below move, and one more after the
+  table; no other does. Each of these
   was definitive (`status` the HTTP code, or `rejected`) and is now
   `status: "error"` with `service_error: true`. In the first four rows the body
   gives no refusing word. `holding` is as it was, but in the last two rows, where
@@ -10,14 +11,20 @@
   | Answer | HTTP status | Body | Why it is a fault |
   |---|---|---|---|
   | Arcade, `POST /tx` | 400 (but with 476), 422, 460 to 469, 471 to 473 | tells of a timeout, in any field, under any code | the service's own check did not end |
-  | ARC, `POST /v1/tx`, an item of `/v1/txs`, or that batch refused whole naming the transaction | 422, 460 to 468, 471 to 473 (469 was a fault) | the same | the same |
+  | ARC, `POST /v1/tx`, an item of `/v1/txs`, or that batch refused whole naming the transaction | 422, 460 to 468, 471 to 473 | the same | the same |
+  | ARC, an item of `/v1/txs` | 469 | tells of a timeout in another field than the one that was read (`detail`, else `title`, else `extraInfo`); every other 469 that tells of one was a fault and is one | the same |
   | Arcade, `POST /tx` | 400 | no ARC code from 460 to 475 (476 was a fault) | a gateway's page reads the same |
   | Arcade, `POST /tx` | 422, 460 to 469, 471 to 473 | any | Arcade refuses with 400: it is the road's |
   | ARC, `POST /v1/txs` refused whole | 422, 460 to 469, 471 to 473 | any that does not name the transaction by its `txid` | several were sent, and it does not say which it is for |
   | ARC, `POST /v1/tx` | 2xx | `REJECTED`, `INVALID` or `MALFORMED`, naming a transaction the post did not name | it says nothing of those it named; the status of each is read, as before |
   | Arcade, `POST /tx` | 2xx | `REJECTED` or `DOUBLE_SPEND_ATTEMPTED`, naming a transaction the post did not name | it says nothing of those it named |
 
-  A lock time that is out of range is no timeout. A refusal that states its rule
+  A lock time that is out of range is no timeout, under any code. So one answer
+  moves the other way: ARC's 469 that tells of such a range and of no timeout
+  (`lock time out of range`), of `/v1/tx`, of a batch refused whole naming the
+  transaction, or of an item in the field that was read, was a fault and is the
+  definitive rejection it states (`status: "469"`); its `holding` stays
+  `NotKnown`. A refusal that states its rule
   is as definitive as before: a refusing word (Arcade's `REJECTED`; ARC's, and
   its `INVALID` and `MALFORMED`) whatever code or text stands beside it, Arcade's
   400 with a code from 460 to 475, and ARC's 422, 460 to 469 and 471 to 473 as the

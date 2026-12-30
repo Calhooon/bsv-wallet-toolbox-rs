@@ -57,6 +57,9 @@ const REFUSALS: [Surface; 5] = [
     ArcBatchNamed,
 ];
 
+/// The reason fields of a body, and what each says.
+type Why = &'static [(&'static str, &'static str)];
+
 /// One answer: `http` its status (of an item with an error, the item's), and
 /// what its body says.
 #[derive(Debug, Clone, Copy)]
@@ -65,28 +68,39 @@ struct Answer {
     http: u16,
     word: Option<&'static str>,
     code: Option<u16>,
-    /// The field that says why, and what it says.
-    why: Option<(&'static str, &'static str)>,
+    /// The fields that say why, and what each says.
+    why: Why,
 }
 
 const LATE: &str = "BEEF verification timed out";
 const RANGE: &str = "lock time out of range";
 
-/// What a body may say beside its word and its code.
-const WHY: [Option<(&str, &str)>; 5] = [
-    None,
-    Some(("extraInfo", "why")),
-    Some(("extraInfo", LATE)),
-    Some(("title", "Timeout")),
-    Some(("extraInfo", RANGE)),
+/// What a body may say beside its word and its code: the first five beside
+/// every answer, the rest beside a refusal, in each field a reason stands in
+/// and in two of them at once.
+const WHY: [Why; 13] = [
+    &[],
+    &[("extraInfo", "why")],
+    &[("extraInfo", LATE)],
+    &[("title", "Timeout")],
+    &[("extraInfo", RANGE)],
+    &[("detail", "why")],
+    &[("detail", LATE)],
+    &[("detail", RANGE)],
+    &[("title", RANGE)],
+    &[("detail", "why"), ("title", RANGE)],
+    &[("detail", "why"), ("extraInfo", RANGE)],
+    &[("detail", RANGE), ("title", "Timeout")],
+    &[("detail", "why"), ("extraInfo", LATE)],
 ];
+const BESIDE_A_WORD: usize = 5;
 
 fn every_answer() -> Vec<Answer> {
     let mut all = Vec::new();
     let codes = [None, Some(0), Some(200), Some(400), Some(422), Some(500)];
     let codes = codes.into_iter().chain((459..=477).map(Some));
     for code in codes {
-        for why in WHY {
+        for &why in &WHY[..BESIDE_A_WORD] {
             for on in WORDS {
                 for word in [
                     "REJECTED",
@@ -207,7 +221,7 @@ impl Sent {
                 body[field] = value;
             }
         }
-        if let Some((field, why)) = answer.why {
+        for (field, why) in answer.why {
             body[field] = json!(why);
         }
         let says = LoopbackAnswer::json(answer.http, &body);
@@ -284,9 +298,11 @@ impl Answer {
         })
     }
 
+    /// Does a field of it, whichever, tell of a timeout?
     fn late(&self) -> bool {
         self.why
-            .is_some_and(|(_, why)| [LATE, "Timeout"].contains(&why))
+            .iter()
+            .any(|(_, why)| [LATE, "Timeout"].contains(why))
     }
 
     /// Was it a definitive rejection before the faults below were told from
@@ -301,14 +317,30 @@ impl Answer {
         if self.arcade() {
             return code || (self.http == 400 && self.code != Some(476));
         }
-        // An item was read for a timeout in its `detail`, else its `title`,
-        // else its `extraInfo`.
-        code && !(self.http == 469 && self.why_reads_late())
+        code && !(self.http == 469 && self.read_as_late())
     }
 
-    /// Did the version before read its text as a timeout under 469?
-    fn why_reads_late(&self) -> bool {
-        self.late() || self.why.is_some_and(|(_, why)| why == RANGE)
+    /// Did the version before read its text as a timeout under 469? It read
+    /// the whole body, but of an item its `detail` alone, else its `title`,
+    /// else its `extraInfo`; and a range in it as a timeout.
+    fn read_as_late(&self) -> bool {
+        let says = |field: &str| self.why.iter().find(|(name, _)| *name == field);
+        let read = ["detail", "title", "extraInfo"].into_iter().find_map(says);
+        let read = if self.on == ArcItemError {
+            read.map(std::slice::from_ref).unwrap_or_default()
+        } else {
+            self.why
+        };
+        read.iter().any(|(_, why)| *why != "why")
+    }
+
+    /// Was it a fault for a range that was read as a timeout, and is it the
+    /// refusal it states now?
+    fn is_a_verdict_now(&self) -> bool {
+        matches!(self.on, ArcRefusal | ArcItemError | ArcBatchNamed)
+            && self.http == 469
+            && !self.late()
+            && !self.was_definitive()
     }
 
     /// Which of the faults it is now; the whole list.
@@ -367,7 +399,7 @@ async fn over_every_answer(
     }
     let first = wrong.iter().take(12).cloned().collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));
-    assert_eq!((count.len(), count.values().sum::<i32>()), (10, 24_400));
+    assert_eq!((count.len(), count.values().sum::<i32>()), (10, 53_440));
 }
 
 /// NO ANSWER THAT ENDS A PAYMENT IS SHOWN AS UNCLEAR, on any surface, and a
@@ -389,7 +421,8 @@ async fn no_answer_that_ends_a_payment_is_unclear() {
 
 /// THE CONVERSE: NO ANSWER THAT STATES A VERDICT IS READ AS A FAULT. What is
 /// one and was a rejection before is the closed list K1 to K4
-/// ([`Answer::moved`]); nothing else moved.
+/// ([`Answer::moved`]), and what was one and is a rejection now is ARC's 469
+/// that tells of a range and of no timeout; nothing else moved.
 #[tokio::test]
 async fn no_answer_that_states_a_verdict_is_a_fault() {
     let mut moved = BTreeMap::new();
@@ -397,6 +430,22 @@ async fn no_answer_that_states_a_verdict_is_a_fault() {
         let ends = is_definitive_rejection(entry);
         if answer.states_a_verdict() && (!ends || entry.service_error) {
             return Some("a verdict, read as a fault");
+        }
+        // What ARC keeps of it reads as before.
+        let arc = matches!(
+            answer.on,
+            ArcRefusal | ArcItemError | ArcBatch | ArcBatchNamed
+        );
+        let open = answer.http == 469 && answer.read_as_late();
+        if arc && matches!(answer.http, 422 | 460..=469 | 471..=473) {
+            let kept = [Holding::DoesNotHold, Holding::NotKnown][usize::from(open)];
+            if entry.holding != kept {
+                return Some("what ARC keeps of it moved");
+            }
+        }
+        if answer.is_a_verdict_now() {
+            *moved.entry("469").or_insert(0) += 1;
+            return (!ends).then_some("a 469 that tells of no timeout");
         }
         let Some(why) = answer.moved() else {
             return (ends != answer.was_definitive()).then_some("moved, and not on the list");
@@ -406,7 +455,13 @@ async fn no_answer_that_states_a_verdict_is_a_fault() {
         (!fault || entry.holding != Holding::DoesNotHold).then_some(why)
     })
     .await;
-    let of = [("K1", 2_236), ("K2", 45), ("K3", 1_134), ("K4", 1_944)];
+    let of = [
+        ("469", 366),
+        ("K1", 5_592),
+        ("K2", 120),
+        ("K3", 3_024),
+        ("K4", 5_022),
+    ];
     assert_eq!(moved, BTreeMap::from(of));
 }
 
