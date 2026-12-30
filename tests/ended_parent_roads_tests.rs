@@ -579,7 +579,44 @@ async fn what_is_built_on_a_proven_payment_needs_nothing_of_the_failed_one() {
             assert_eq!(stands, "T1 unsigned/none holds C.1 C.2 G.0");
             let signed = run.sign(&made, Some(true), None, None).await;
             assert_eq!(signed, "SIGNED BYTES, a BEEF of C+G+T1");
+            assert_eq!(run.abort_last().await, "granted");
+            // Of the coins that are free now only one of C's covers this one.
+            let next = run.create(args(LARGE, true, true, false)).await.answer;
+            assert_eq!(next, "SIGNED BYTES of T2, a BEEF of C+G+T2");
+            let stands = run.stands().await;
+            assert!(
+                stands.contains("T2 nosend/nosend holds C.1 C.2 G.0"),
+                "{stands}"
+            );
         }
         close(run.store).await;
+    }
+}
+
+/// A CHAIN OF THREE: D stands on C, C on the ended P. Every road answers of D's
+/// coins what it answers of C's one link below P, recorded or not.
+#[tokio::test]
+async fn nothing_stands_on_an_ended_payment_two_links_below_it() {
+    for (sql, records, review, refused) in [
+        (FAULT, 0, PLANTED, ENDED.to_string()),
+        ("", 2, "reviewed", WITHHELD.replace("C.2", "D.2")),
+    ] {
+        for (satoshis, expected) in [(SMALL, FROM_G), (LARGE, SHORT)] {
+            let mut rows = Vec::new();
+            for road in ROADS {
+                let (_file, run) = scene_of_three(sql).await;
+                assert_eq!(self::records(&run.store).await.len(), records);
+                rows.extend(run.road(road, satoshis).await);
+                close(run.store).await;
+            }
+            same(&rows, review, &expected.replace("{refused}", &refused));
+        }
+        let mut rows = Vec::new();
+        for road in KEPT_ROADS {
+            let (_file, run) = scene_of_three(&format!("{KEEP}{sql}")).await;
+            rows.extend(run.kept_road(road).await);
+            close(run.store).await;
+        }
+        same(&rows, review, NAMED_REFUSED);
     }
 }
