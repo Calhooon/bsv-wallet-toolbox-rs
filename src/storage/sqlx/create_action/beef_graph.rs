@@ -1,9 +1,10 @@
 use super::beef_storage::parse_input_txids;
+use super::gathered::{carried_by, flag_leaves, look_at, Gathered, FEW};
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Validate a stored BEEF's merkle proofs against ChainTracker.
 ///
@@ -118,14 +119,48 @@ pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
         .filter(|tx| tx.raw_tx().is_none_or(crate::proof_leaf::path_can_prove))
         .map(|tx| tx.txid())
         .collect();
-    let mut linked = false;
-    for txid in unlinked {
-        if let Some(bump_idx) = beef.bumps().iter().rposition(|b| b.contains(txid)) {
-            let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(txid));
-            if beef.set_bump_index(txid, Some(bump_idx)).is_ok() {
-                linked = true;
+    if unlinked.is_empty() {
+        return;
+    }
+    let paths = beef.bumps().len();
+    let looks = unlinked.len().saturating_mul(paths);
+    // A few looks cost less than the maps below.
+    if looks <= FEW {
+        look_at(looks);
+        let mut linked = false;
+        for txid in unlinked {
+            if let Some(i) = beef.bumps().iter().rposition(|b| b.contains(txid)) {
+                let _ = beef.edit_bump(i, |b| b.contains_and_mark(txid));
+                linked |= beef.set_bump_index(txid, Some(i)).is_ok();
             }
         }
+        if linked {
+            beef.sort_txs();
+        }
+        return;
+    }
+    // One look at each path, whatever the count of the entries: the last that
+    // carries each of them.
+    look_at(paths);
+    let unlinked: HashSet<Txid> = unlinked.into_iter().collect();
+    let mut last: HashMap<Txid, usize> = HashMap::new();
+    for (i, bump) in beef.bumps().iter().enumerate() {
+        last.extend(
+            carried_by(bump)
+                .filter(|t| unlinked.contains(t))
+                .map(|t| (t, i)),
+        );
+    }
+    let mut of_path: HashMap<usize, HashSet<Txid>> = HashMap::new();
+    for (txid, i) in last {
+        of_path.entry(i).or_default().insert(txid);
+    }
+    let mut linked = false;
+    for (i, txids) in of_path {
+        for txid in &txids {
+            linked |= beef.set_bump_index(*txid, Some(i)).is_ok();
+        }
+        let _ = beef.edit_bump(i, |bump| flag_leaves(bump, txids));
     }
     if linked {
         // A transaction that became proven moves ahead of its children.
@@ -259,10 +294,6 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
         return Ok(());
     }
 
-    // Rebuild: bumps first so each merged transaction rediscovers its index.
-    let mut pruned = Beef::with_version(beef.version);
-    pruned.atomic_txid = beef.atomic_txid;
-
     let mut kept: Vec<usize> = needed.into_iter().collect();
     kept.sort_unstable();
 
@@ -272,25 +303,18 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
         .collect();
     bump_indices.sort_unstable();
     bump_indices.dedup();
+    // Rebuild: the paths first, so each entry finds its own among them.
+    let count = bump_indices.len().saturating_add(kept.len());
+    let mut pruned = Gathered::for_count(beef.version, beef.atomic_txid, count);
     for bi in bump_indices {
         if let Some(bump) = beef.bumps().get(bi) {
-            pruned.merge_bump(bump.clone());
+            pruned.add_path(bump.clone())?;
         }
     }
-
     for i in kept {
-        let tx = &beef.txs()[i];
-        if tx.is_txid_only() {
-            pruned.merge_txid_only(tx.txid());
-        } else if let Some(raw) = tx.raw_tx() {
-            pruned.merge_raw_tx(raw.to_vec(), None)?;
-        } else if let Some(t) = tx.tx() {
-            // The entry alone: since bsv-rs 0.9.0-beta.7 (#764)
-            // `merge_transaction` walks the sources an in-memory transaction
-            // links, which would put back what the prune drops.
-            pruned.merge_raw_tx(t.to_binary(), None)?;
-        }
+        pruned.add_entry(&beef.txs()[i])?;
     }
+    let mut pruned = pruned.build()?;
     // The rebuild links strictly; keep every link the original carried.
     link_txids_carried_by_bumps(&mut pruned);
 
