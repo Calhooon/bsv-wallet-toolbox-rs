@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.13.11] - 2026-12-30
+
+This release makes `internalizeAction` refuse a bundle in which two transactions spend one coin. A host that receives ordinary payments sees no answer change. The bsv-rs requirement is unchanged at "0.8.13".
+
+### Security
+
+- `internalizeAction` refuses a bundle in which an unproven transaction spends a coin another transaction of the bundle spends, proven or not, or in which one transaction names a coin in two inputs, in every order of the bundle, and nothing is written. The refusal names the input that spends the coin second: `Validation error: spend refused at offset <n>, input <i> of <txid>: the parent has no unspent output at vout <v>`. A proven transaction has the coin; of two unproven ones, the first in the bundle. A transaction is proven by a path of the bundle that holds its txid. A coin named twice by one transaction is answered `Invalid BEEF at byte <n>: DuplicateInput`, as before. The check stands at the wallet's door and at a local store's, ahead of the scripts (`tests/internalize_one_coin_once_tests.rs`, `src/storage/received_beef/coin_spends_tests.rs`).
+
+### Hosts
+
+- **Take this release.** A host on any 0.13 version is advised to move to 0.13.11. This release rewrites no row a store holds and changes no setting; the key library a host builds with is its lock's choice, as before.
+
 ## [0.13.10] - 2026-11-28
 
 This release applies one rule at this crate's own comparisons and refuses a `sendWith` alone by name. A transaction that serializes to exactly 64 bytes is never taken as proven by a merkle path, at every place this crate judges a path itself (BRC-237's condition), and two calls are refused by name for it: `internalizeAction` of such a subject, and `createAction` or `signAction` of an action whose signed transaction is that long. `createAction` with txids in `sendWith`, no inputs and no outputs, from a caller that does not accept a delayed post, is refused by name before anything is built or written; `signAction` refuses the same build at its door; and `signAction`'s failure no longer says the coins were released when its own abort did not answer. A wallet over one local store meets the two refusals of a 64-byte transaction, the bundle `createAction` builds for a coin of one and the read check of a stored proof in that bundle's walk, `listOutputs`' BEEF for an output of one (it carries that transaction with no path and with its parent), the `sendWith` refusals and `signAction`'s text; the proof task's asks (its own and a competitor's), the status review, the send-waiting task's bundle and the unfail task are seen only where a monitor runs or a host calls those tasks itself, the services' spender and `get_beef` answers wherever they are called, and the sync door's handling of a peer's proof row and the rows that name it only by a host that syncs stores. A host that neither makes nor receives a transaction of exactly 64 bytes sees no change from the rule. Before it upgrades, a host reads the Hosts bullets below by name: **The key library a host builds with**, **Rows a store already holds**, **A transaction of exactly 64 bytes** and **A `sendWith` alone**. The bsv-rs requirement is unchanged at "0.8.13".
