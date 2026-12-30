@@ -795,6 +795,31 @@ async fn record_inputs_of(
     Ok(())
 }
 
+/// The records of `spending`, every transaction of `user_id` that stands and
+/// spends a coin another one spends too, each with the coin: of a coin with a
+/// row by its row, else by its place.
+pub(crate) async fn record_shared_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    mut spending: Vec<(i64, Outpoint)>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let coins: BTreeSet<Outpoint> = spending.iter().map(|(_, coin)| coin.clone()).collect();
+    let coins: Vec<Outpoint> = coins.into_iter().collect();
+    let rows = rows_at(conn, user_id, &coins).await?;
+    let rows: HashMap<Outpoint, i64> = rows
+        .into_iter()
+        .map(|(_, input)| (input.outpoint, input.output_id))
+        .collect();
+    for (id, coin) in &spending {
+        if let Some(output_id) = rows.get(coin) {
+            record_on(conn, *id, *output_id, now).await?;
+        }
+    }
+    spending.retain(|(_, coin)| !rows.contains_key(coin));
+    record_outside_on(conn, user_id, spending, now).await
+}
+
 /// The records of each of `spending`, a transaction that stands and a coin it
 /// spends THAT THE STORE HOLDS NO ROW OF, and those of each other that stands
 /// and spends that coin, by the index of inputs. What two of them share is

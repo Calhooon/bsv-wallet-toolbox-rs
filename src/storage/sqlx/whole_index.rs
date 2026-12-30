@@ -125,7 +125,7 @@ fn next_sql(table: &str, id: &str) -> String {
     )
 }
 
-async fn set_on(conn: &mut SqliteConnection, key: &str, value: i64) -> Result<()> {
+pub(super) async fn set_on(conn: &mut SqliteConnection, key: &str, value: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO monitor_state (key, value) VALUES (?, ?) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
@@ -362,6 +362,7 @@ impl StorageSqlx {
         {
             let mut write = self.write_tx().await?;
             began_on(&mut write, Utc::now()).await?;
+            super::storage_sqlx::look_for_shared_coins_again_on(&mut write).await?;
             super::storage_sqlx::commit(write).await?;
         }
         for (table, id) in HOLDERS {
