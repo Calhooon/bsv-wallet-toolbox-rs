@@ -195,8 +195,9 @@ pub enum Error {
         txid: String,
         /// The word it stands on: below a node's, or a node's where its proof
         /// is waited for: it arrived over a transaction with no proof and the
-        /// action names no rule, or the store holds the checked proof of another transaction that spends a
-        /// coin it spends.
+        /// action names no rule, the store holds the checked proof of another
+        /// transaction that spends a coin it spends, or it is a confiscation
+        /// transaction whose proof was taken back.
         word: crate::storage::ReceivedWord,
     },
 

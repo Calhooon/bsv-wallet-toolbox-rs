@@ -30,7 +30,7 @@ use bsv_wallet_toolbox_rs::{
     WalletStorageWriter,
 };
 
-use common::{other_lock, paying_derived, payment, wallet_on_manager};
+use common::{other_lock, paying_derived_apart, payment, wallet_on_manager};
 
 const PREFIX: &str = "dW5mYWlsLXByZWZpeA==";
 const SUFFIX: &str = "dW5mYWlsLXN1ZmZpeA==";
@@ -105,7 +105,7 @@ where
     V: bsv_wallet_toolbox_rs::WalletServices + Send + Sync + 'static,
 {
     let sender = PrivateKey::random().public_key();
-    let (tx, _) = paying_derived(root, &sender, prefix, suffix);
+    let (tx, _) = paying_derived_apart(root, &sender, prefix, suffix);
     wallet
         .internalize_action(
             bsv_rs::wallet::InternalizeActionArgs {
@@ -645,7 +645,7 @@ async fn late_row(recorded: bool) {
     .unwrap();
     let sender = PrivateKey::random().public_key();
     let (prefix, suffix) = ("cHJlZml4Wg==", "c3VmZml4Wg==");
-    let (t_beef, t_txid) = paying_derived(&root, &sender, prefix, suffix);
+    let (t_beef, t_txid) = paying_derived_apart(&root, &sender, prefix, suffix);
     let mut a = pay(12_000, &[RULE]);
     a.input_beef = Some(t_beef.clone());
     a.inputs = Some(vec![CreateActionInput {
