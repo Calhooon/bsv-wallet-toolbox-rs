@@ -350,18 +350,22 @@ impl StorageSqlx {
 
         // 3. Clean up old monitor events, but for the outputs the unfail
         // task has still to try again and the inputs two actions spend
-        let result =
-            sqlx::query("DELETE FROM monitor_events WHERE created_at < ? AND event NOT IN (?, ?)")
-                .bind(cutoff)
-                .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
-                .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
-                .write_on(&store)
-                .await?;
+        let result = sqlx::query(
+            "DELETE FROM monitor_events WHERE created_at < ? AND event NOT IN (?, ?, ?)",
+        )
+        .bind(cutoff)
+        .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
+        .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
+        .bind(super::shared_coins::LOOKED_FOR)
+        .write_on(&store)
+        .await?;
         let rows = counted(result.rows_affected());
         if rows > 0 {
             log.push_str(&format!("Deleted {} old monitor events.\n", rows));
             count = count.saturating_add(rows);
         }
+
+        store.drop_stray_first_words().await?;
 
         if log.is_empty() {
             log.push_str("Nothing to purge.\n");
@@ -556,7 +560,18 @@ impl StorageSqlx {
             }
         }
 
+        self.drop_stray_first_words().await?;
         Ok(PurgeResults { count, log })
+    }
+
+    /// The times an older build kept of the first word of a payment that no
+    /// longer waits for a proof (`held_receipts`).
+    async fn drop_stray_first_words(&self) -> Result<()> {
+        let stray = super::super::held_receipts::stray_first_node_words();
+        sqlx::query(sqlx::AssertSqlSafe(stray))
+            .write_on(self)
+            .await?;
+        Ok(())
     }
 }
 

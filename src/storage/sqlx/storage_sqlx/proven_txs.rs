@@ -162,7 +162,10 @@ async fn record_deferred_check_on(
         p.checked_root,
     )
     .await?;
-    crate::storage::sqlx::beaten::proven_on(conn, p.txid, Some(&copy.raw_tx)).await
+    crate::storage::sqlx::beaten::proven_on(&mut *conn, p.txid, Some(&copy.raw_tx)).await?;
+    // One that ended has its coins again, ahead of what else spends them.
+    crate::storage::sqlx::contested_change::record_standing_on(conn, p.txid, chrono::Utc::now())
+        .await
 }
 
 /// THE proof-store funnel, on an open connection (inside the caller's

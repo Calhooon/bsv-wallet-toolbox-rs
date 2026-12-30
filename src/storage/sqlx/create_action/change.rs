@@ -107,6 +107,7 @@ pub(super) async fn plan_change(
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<(GenerateChangeResult, String)> {
     let fee_rate = DEFAULT_FEE_RATE_SAT_PER_KB;
     let minimum = change_basket.minimum_desired_utxo_value;
@@ -225,6 +226,7 @@ pub(super) async fn plan_change(
                     pick,
                     rng,
                     scripts,
+                    withheld,
                 )
                 .await?
             }
@@ -240,6 +242,7 @@ pub(super) async fn plan_change(
             pick,
             rng,
             scripts,
+            withheld,
         )
         .await?
     };
@@ -349,10 +352,10 @@ async fn generate_change(
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<GenerateChangeResult> {
     let mut allocated_inputs: Vec<AllocatedChangeInput> = Vec::new();
     let mut change_outputs: Vec<ChangeOutput> = Vec::new();
-    let mut withheld = WithheldOnce::default();
 
     // Calculate initial funding requirement
     let fixed_inputs = params.fixed_inputs.iter().map(|i| i.satoshis);
@@ -476,7 +479,7 @@ async fn generate_change(
                         index,
                         *output_id,
                         scripts,
-                        &mut withheld,
+                        withheld,
                     )
                     .await?,
                 )
@@ -507,7 +510,7 @@ async fn generate_change(
                     covered,
                     pick,
                     scripts,
-                    &mut withheld,
+                    withheld,
                 )
                 .await?
             } else {

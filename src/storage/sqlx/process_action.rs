@@ -573,8 +573,9 @@ impl ActionInputs {
     /// coins and before its scripts are judged, on every path that takes one:
     /// `TransactionRefused`, which ends the action, where `tx` leaves out a
     /// coin the action holds, spends one twice, or spends one that is not the
-    /// action's.
-    fn check(&self, tx: &Transaction) -> Result<()> {
+    /// action's. Answers whether it spends one the action's own bundle brings
+    /// beside those it holds.
+    fn check(&self, tx: &Transaction) -> Result<bool> {
         let mut left = self.held.clone();
         let mut others = Vec::new();
         let mut spent = HashSet::new();
@@ -599,7 +600,7 @@ impl ActionInputs {
             )));
         }
         if others.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let carried: HashSet<String> = match self.input_beef.as_deref().map(Beef::from_binary) {
             Some(Ok(beef)) => beef.txs().iter().map(BeefTx::id).collect(),
@@ -607,14 +608,14 @@ impl ActionInputs {
         };
         match others.iter().find(|(txid, _)| !carried.contains(txid)) {
             Some((txid, vout)) => Err(not_its_actions(txid, *vout)),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 
     /// [`Self::check`] of signed bytes ahead of the judge of their scripts.
     /// Bytes that do not parse are left to processAction's own refusal.
     pub(super) fn check_bytes(&self, raw_tx: &[u8]) -> Result<()> {
-        Transaction::from_binary(raw_tx).map_or(Ok(()), |tx| self.check(&tx))
+        Transaction::from_binary(raw_tx).map_or(Ok(()), |tx| self.check(&tx).map(|_| ()))
     }
 }
 
@@ -1246,7 +1247,7 @@ pub(super) async fn process_action_writes(
         // name (#968): the transaction is right, so the action stays.
         let signed = Transaction::from_binary(raw_tx)?;
         let made_before = inputs.made_before;
-        inputs.check(&signed)?;
+        let brings_others = inputs.check(&signed)?;
         if made_before {
             let id = found_tx.transaction_id;
             super::contested_change::take_inputs_on(&mut *tx, user_id, id, signed).await?;
@@ -1310,6 +1311,10 @@ pub(super) async fn process_action_writes(
         )
         .await?;
         super::recovery_records::record_inputs_on(&mut *tx, txid, raw_tx).await?;
+        if brings_others {
+            // Of the coins it named, the write that made it recorded each.
+            super::contested_change::record_standing_on(&mut *tx, txid, Utc::now()).await?;
+        }
 
         if args.returned_unsent().is_some() {
             txids_to_broadcast = Vec::new();

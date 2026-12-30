@@ -61,6 +61,8 @@ mod checked_word_ask_tests;
 mod checked_word_route_tests;
 mod competitor_proof;
 mod contested_change;
+#[cfg(test)]
+mod contested_change_over_time_tests;
 mod create_action;
 mod end_record;
 #[cfg(test)]

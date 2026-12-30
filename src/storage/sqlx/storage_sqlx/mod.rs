@@ -64,6 +64,7 @@ mod users;
 #[cfg(test)]
 mod validation_tests;
 mod withheld;
+pub(in crate::storage::sqlx) use withheld::Withheld;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
