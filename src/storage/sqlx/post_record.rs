@@ -370,6 +370,28 @@ pub(super) async fn write_history_on(
     Ok(())
 }
 
+/// A service's word heard outside a post, on the request of `txid`: `hear`
+/// answers the history with it, or `None` where nothing changes. The row's
+/// stamp does not move. The offers count a wait from it, the purge and the
+/// unfail pass an age, and a sync takes the newer row by it: a word of a
+/// service is no act of this store's.
+pub(super) async fn hear_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    hear: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    for (id, history) in histories_on(conn, txid).await? {
+        if let Some(history) = hear(&history) {
+            sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
+                .bind(history)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// The mark of a start on the request of each of `txids` (lower case), in
 /// the caller's write, which commits before the post.
 async fn started_on(conn: &mut SqliteConnection, txids: &[String], out: &[String]) -> Result<()> {
