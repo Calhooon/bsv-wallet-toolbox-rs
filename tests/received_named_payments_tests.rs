@@ -1,0 +1,412 @@
+//! THE WORD FOR ONE PAYMENT: an action labelled `underReceivedRule:<txid>`,
+//! beside one that names no rule and one that names it whole. Two received
+//! payments a node holds, each below its proof, the wallet's own change built
+//! on each and on both, and a proven coin: what the action is offered, what it
+//! picks, what the must-spend list takes and what a coin named in `inputs` is
+//! answered, at every setting, over proven parents and over one with no proof.
+//! Real SQLite, a mock broadcaster; nothing is sent.
+
+#![cfg(feature = "sqlite")]
+
+#[path = "common/received_word.rs"]
+mod common;
+#[path = "common/received_roads.rs"]
+mod roads;
+
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
+use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::wallet::{AbortActionArgs, InternalizeActionArgs, WalletInterface};
+use bsv_wallet_toolbox_rs::services::TakenBy;
+use bsv_wallet_toolbox_rs::{BroadcastOutcome, MonitorStorage, ReceivedTake, WalletStorageWriter};
+use common::{
+    args, derived_key, p2pkh_bytes, paying_out, payment, spend_beef_apart, Post, World, ORIGIN,
+    RULE,
+};
+use roads::{insertion, naming, Did};
+
+const NODE: Post = Post::Takes(TakenBy::Node);
+const SETTINGS: [ReceivedTake; 3] = [
+    ReceivedTake::Node,
+    ReceivedTake::NodeCounted,
+    ReceivedTake::CheckedProof,
+];
+/// What an action of a cell pays: each coin covers it alone.
+const PAYS: u64 = 500;
+/// What each managed coin of a payment is worth.
+const COIN: u64 = 1_100;
+
+/// The `nth` payment to `root`, of three managed coins and one for a basket, over a
+/// parent of its own, proven or not.
+fn paying(root: &PrivateKey, nth: u32, over_unproven: bool) -> (InternalizeActionArgs, String) {
+    let sender = PrivateKey::random().public_key();
+    let anyone = hex::encode(&sender.to_compressed()[1..21]);
+    let anyone = LockingScript::from_hex(&format!("14{anyone}757551")).unwrap();
+    let (mut beef, parent) = spend_beef_apart(5, anyone);
+    if !over_unproven {
+        let id = bsv_rs::Txid::from_hex(&parent).unwrap();
+        let of = Beef::from_binary(&beef).unwrap();
+        let raw = of.find_txid(id).unwrap().raw_tx().unwrap().to_vec();
+        // Each parent in a block of its own.
+        let block = ProtocolEra::MAINNET_GENESIS_HEIGHT + 1 + nth;
+        let mut proven = Beef::new();
+        let bump = proven.merge_bump(MerklePath::from_coinbase_txid(id, block));
+        proven.merge_raw_tx(raw, Some(bump)).unwrap();
+        beef = proven.to_binary().unwrap();
+    }
+    let mut tx = Transaction::new();
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent).unwrap(), 0);
+    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+    tx.inputs_mut().push(input);
+    let mut outputs = Vec::new();
+    for (index, suffix) in ["YQ==", "Yg==", "Yw==", "ZA=="].into_iter().enumerate() {
+        let key = derived_key(root, &sender, "cHJlZml4", suffix);
+        tx.outputs_mut().push(TransactionOutput {
+            satoshis: Some(COIN),
+            locking_script: LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap(),
+            change: false,
+        });
+        let mut output = if index == 3 {
+            insertion()
+        } else {
+            payment(&sender, "cHJlZml4", suffix)
+        };
+        output.output_index = u32::try_from(index).unwrap();
+        outputs.push(output);
+    }
+    let txid = tx.id();
+    let mut beef = Beef::from_binary(&beef).unwrap();
+    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+    let id = bsv_rs::Txid::from_hex(&txid).unwrap();
+    let mut paid = args(
+        beef.to_binary_atomic(id).unwrap(),
+        payment(&sender, "cHJlZml4", "YQ=="),
+    );
+    paid.outputs = outputs;
+    (paid, txid)
+}
+
+/// A coin of the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coin {
+    /// Managed, of the payment A or B itself.
+    Of(char),
+    /// The wallet's own change, two actions above the payment's coin.
+    ChangeOn(char),
+    /// The change of an action that spent a coin of A and one of B.
+    ChangeOnBoth,
+    Proven,
+}
+
+const COINS: [Coin; 6] = [
+    Coin::Of('A'),
+    Coin::Of('B'),
+    Coin::ChangeOn('A'),
+    Coin::ChangeOn('B'),
+    Coin::ChangeOnBoth,
+    Coin::Proven,
+];
+
+struct Scene {
+    w: World,
+    a: String,
+    b: String,
+    /// Each coin's row, beside [`COINS`].
+    ids: Vec<i64>,
+}
+
+impl World {
+    async fn ids_of(&self, txid: &str) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT output_id FROM outputs WHERE txid = ? AND change = 1 ORDER BY vout",
+        )
+        .bind(txid)
+        .fetch_all(self.store().pool())
+        .await
+        .unwrap()
+    }
+
+    /// An action, sent and taken, that spends exactly `coins`; its change.
+    async fn builds_on(&self, coins: &[i64]) -> i64 {
+        let mut args = paying_out(100, &[RULE]);
+        args.options.as_mut().unwrap().no_send = Some(false);
+        let made = self
+            .wallet
+            .create_action_offering(args, Some(ORIGIN), coins, coins);
+        let made = made.await.unwrap().txid.unwrap().to_string();
+        let taken = BroadcastOutcome::Success;
+        self.store()
+            .update_transaction_status_after_broadcast(&made, &taken)
+            .await
+            .unwrap();
+        let change = self.ids_of(&made).await;
+        assert_eq!(change.len(), 1, "one change coin");
+        change[0]
+    }
+
+    /// The last action's rows let go of.
+    async fn lets_go(&self) {
+        let reference: String = sqlx::query_scalar(
+            "SELECT reference FROM transactions ORDER BY transaction_id DESC LIMIT 1",
+        )
+        .fetch_one(self.store().pool())
+        .await
+        .unwrap();
+        let args = AbortActionArgs { reference };
+        let over = self.wallet.abort_action(args, Some(ORIGIN)).await;
+        assert!(over.unwrap().aborted);
+    }
+}
+
+impl Scene {
+    async fn at(least: ReceivedTake, over_unproven: bool) -> Self {
+        let w = World::asking(&[NODE], &["unknown"], least).await;
+        let mut paid = Vec::new();
+        for nth in 0..3 {
+            let (args, txid) = paying(&w.root, nth, over_unproven);
+            let _ = w.wallet.internalize_action(args, Some(ORIGIN)).await;
+            let seen = w.store().mark_transaction_seen_on_network_by(&txid, "arc");
+            seen.await.unwrap();
+            paid.push(txid);
+        }
+        let (a, b, proven) = (paid[0].clone(), paid[1].clone(), paid[2].clone());
+        sqlx::query("UPDATE transactions SET status = 'completed' WHERE txid = ?")
+            .bind(&proven)
+            .execute(w.store().writer())
+            .await
+            .unwrap();
+        // The one proven coin of the scene is one of three.
+        let of_proven = w.ids_of(&proven).await;
+        for id in &of_proven[1..] {
+            sqlx::query("UPDATE outputs SET spendable = 0 WHERE output_id = ?")
+                .bind(id)
+                .execute(w.store().writer())
+                .await
+                .unwrap();
+        }
+        let (of_a, of_b) = (w.ids_of(&a).await, w.ids_of(&b).await);
+        let mut on = Vec::new();
+        for coin in [of_a[1], of_b[1]] {
+            let change = w.builds_on(&[coin]).await;
+            on.push(w.builds_on(&[change]).await);
+        }
+        let both = w.builds_on(&[of_a[2], of_b[2]]).await;
+        Self {
+            ids: vec![of_a[0], of_b[0], on[0], on[1], both, of_proven[0]],
+            w,
+            a,
+            b,
+        }
+    }
+
+    /// The labels of `word`, each payment by its txid.
+    fn labels(&self, word: Word) -> Vec<String> {
+        let one = |txid: &str| format!("{RULE}:{txid}");
+        match word {
+            Word::None => vec![],
+            Word::Whole => vec![RULE.to_string()],
+            Word::A => vec![one(&self.a)],
+            Word::AAndB => vec![one(&self.b), one(&self.a.to_uppercase())],
+            Word::WholeAndA => vec![one(&self.a), RULE.to_string()],
+            Word::Stranger => vec![one(&"5a".repeat(32))],
+        }
+    }
+
+    /// An action made and let go of: the coins it spent, or its refusal.
+    async fn did(
+        &self,
+        made: bsv_rs::Result<bsv_rs::wallet::CreateActionResult>,
+    ) -> Result<Vec<i64>, Did> {
+        match made.map_err(|e| e.to_string()) {
+            Ok(_) => {
+                let spent = sqlx::query_scalar(
+                    "SELECT output_id FROM outputs WHERE spent_by = \
+                     (SELECT MAX(transaction_id) FROM transactions) ORDER BY output_id",
+                )
+                .fetch_all(self.w.store().pool())
+                .await
+                .unwrap();
+                self.w.lets_go().await;
+                Ok(spent)
+            }
+            Err(e) if e.starts_with("Insufficient funds") => Err(Did::NotOffered),
+            Err(e) if e.starts_with("Payment held") => Err(Did::PaymentHeld),
+            Err(e) if e.ends_with("the action does not name underReceivedRule") => {
+                Err(Did::NotNamed)
+            }
+            Err(e) if e.ends_with("the action names underReceivedRule for other payments") => {
+                Err(Did::NotNamed)
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The action of `satoshis` offered `offer`, that must spend `must`.
+    async fn offered(
+        &self,
+        satoshis: u64,
+        word: Word,
+        offer: &[i64],
+        must: &[i64],
+    ) -> Result<Vec<i64>, Did> {
+        let labels = self.labels(word);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let args = paying_out(satoshis, &labels);
+        let made = self
+            .w
+            .wallet
+            .create_action_offering(args, Some(ORIGIN), offer, must);
+        self.did(made.await).await
+    }
+
+    async fn worth(&self, ids: &[i64]) -> u64 {
+        let mut total = 0;
+        for id in ids {
+            let one: i64 = sqlx::query_scalar("SELECT satoshis FROM outputs WHERE output_id = ?")
+                .bind(id)
+                .fetch_one(self.w.store().pool())
+                .await
+                .unwrap();
+            total += u64::try_from(one).unwrap();
+        }
+        total
+    }
+}
+
+/// What the labels of an action say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Word {
+    None,
+    Whole,
+    A,
+    /// One label a payment, one of the two in upper case.
+    AAndB,
+    /// Both forms on one action.
+    WholeAndA,
+    /// A txid the store holds no payment of.
+    Stranger,
+}
+
+const WORDS: [Word; 6] = [
+    Word::None,
+    Word::Whole,
+    Word::A,
+    Word::AAndB,
+    Word::WholeAndA,
+    Word::Stranger,
+];
+
+impl Word {
+    fn covers(self, payment: char) -> bool {
+        match self {
+            Self::None | Self::Stranger => false,
+            Self::Whole | Self::AAndB | Self::WholeAndA => true,
+            Self::A => payment == 'A',
+        }
+    }
+}
+
+/// May the action spend the coin, where it reaches it by name?
+fn wanted(least: ReceivedTake, over_unproven: bool, word: Word, coin: Coin) -> bool {
+    let plain = least == ReceivedTake::Node;
+    match coin {
+        Coin::Of(payment) => (plain && !over_unproven) || word.covers(payment),
+        Coin::ChangeOn(payment) => plain || word.covers(payment),
+        Coin::ChangeOnBoth => plain || (word.covers('A') && word.covers('B')),
+        Coin::Proven => true,
+    }
+}
+
+#[tokio::test]
+async fn an_action_that_names_payments_is_given_what_stands_on_them_and_no_other() {
+    let mut wrong = Vec::new();
+    let mut cells = 0;
+    for least in SETTINGS {
+        for over_unproven in [false, true] {
+            let s = Scene::at(least, over_unproven).await;
+            let refused = |coin| match coin {
+                Coin::Of(_) if over_unproven => Did::PaymentHeld,
+                _ => Did::NotNamed,
+            };
+            for word in WORDS {
+                let name = format!("{least:?} over_unproven={over_unproven} {word:?}");
+                let mut check = |what: String, is: String, should: String| {
+                    println!("CELL {name} {what}: {is}");
+                    if is != should {
+                        wrong.push(format!("{name} {what}: {is}, not {should}"));
+                    }
+                    cells += 1;
+                };
+                let mut offered = Vec::new();
+                for (coin, &id) in COINS.into_iter().zip(&s.ids) {
+                    let may = wanted(least, over_unproven, word, coin);
+                    let should: Result<Vec<i64>, Did> = if may {
+                        Ok(vec![id])
+                    } else {
+                        Err(refused(coin))
+                    };
+                    let is = s.offered(PAYS, word, &[id], &[id]).await;
+                    check(
+                        format!("{coin:?} must-spend"),
+                        format!("{is:?}"),
+                        format!("{should:?}"),
+                    );
+                    // The pick takes only what is counted.
+                    let counted =
+                        !(least == ReceivedTake::CheckedProof && matches!(coin, Coin::Of(_)));
+                    let should = if may && counted {
+                        offered.push(id);
+                        Ok(vec![id])
+                    } else {
+                        Err(Did::NotOffered)
+                    };
+                    let is = s.offered(PAYS, word, &[id], &[]).await;
+                    check(
+                        format!("{coin:?} offered"),
+                        format!("{is:?}"),
+                        format!("{should:?}"),
+                    );
+                }
+                // The wallet's own pick: every coin it is offered covers this,
+                // and no fewer; one coin more it does not have.
+                offered.sort_unstable();
+                let worth = s.worth(&offered).await;
+                let labels = s.labels(word);
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                for (satoshis, should) in [
+                    (worth - 200, Ok(offered.clone())),
+                    (worth + 1, Err(Did::NotOffered)),
+                ] {
+                    let made = paying_out(satoshis, &labels);
+                    let made = s.w.wallet.create_action(made, Some(ORIGIN)).await;
+                    let is = s.did(made).await;
+                    check(
+                        format!("picks for {}", if should.is_ok() { "all" } else { "more" }),
+                        format!("{is:?}"),
+                        format!("{should:?}"),
+                    );
+                }
+                // Each payment's coin kept in a basket, named in `inputs`.
+                for (payment, txid) in [('A', &s.a), ('B', &s.b)] {
+                    let made = naming(txid, 3, PAYS, &labels);
+                    let made = s.w.wallet.create_action(made, Some(ORIGIN)).await;
+                    let is = s.did(made).await.map(|_| "spent");
+                    let coin = Coin::Of(payment);
+                    let should = if wanted(least, over_unproven, word, coin) {
+                        Ok("spent")
+                    } else {
+                        Err(refused(coin))
+                    };
+                    check(
+                        format!("{coin:?} in inputs"),
+                        format!("{is:?}"),
+                        format!("{should:?}"),
+                    );
+                }
+            }
+        }
+    }
+    println!("CELLS {cells}, {} wrong", wrong.len());
+    assert_eq!(cells, 576);
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
