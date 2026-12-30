@@ -256,10 +256,12 @@ pub(super) async fn abort_verdict_on(
         // post carried it whole. The refusal is typed for the host
         // (bsv-rs #439).
         let rows = line.members.iter();
-        let rows: Vec<i64> = rows
+        let mut rows: Vec<i64> = rows
             .filter(|(_, m)| m.txid.as_deref() == Some(txid))
             .map(|(id, _)| *id)
             .collect();
+        // In one order, so each who asks is told of the same holder.
+        rows.sort_unstable();
         let mut held = storage.held_on(conn, &line, &rows).await?;
         if let Some(held) = rows.iter().find_map(|id| held.remove(id)) {
             if kind == AbortKind::Taken {

@@ -295,6 +295,42 @@ async fn the_verdict_asked_without_the_abort_is_the_aborts_own_answer() {
     assert!(matches!(nothing, Error::NotFound { .. }), "{nothing:?}");
 }
 
+/// A store holds two rows of one payment, with another built on each: the
+/// refusal names the same one of the two each time it is asked.
+#[tokio::test]
+async fn a_payment_of_two_rows_is_refused_in_the_same_words_each_time() {
+    let Scene { store, user_id, .. } = &scene().await;
+    let id = "(SELECT transaction_id FROM transactions WHERE reference = ";
+    for sql in [
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, \
+         lock_time, description, txid, created_at, updated_at) \
+         SELECT user_id, status, 'its other row', 1, 1000, 1, 0, description, txid, created_at, \
+         updated_at FROM transactions WHERE reference = 'nosend'"
+            .to_string(),
+        format!("UPDATE outputs SET spent_by = {id}'held') WHERE transaction_id = {id}'nosend')"),
+        format!(
+            "UPDATE outputs SET transaction_id = {id}'its other row'), spent_by = {id}'refused') \
+             WHERE transaction_id = {id}'spent')"
+        ),
+        format!(
+            "UPDATE proven_tx_reqs SET history = '{HELD}' WHERE txid = '{}'",
+            "03".repeat(32)
+        ),
+    ] {
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(store.writer());
+        assert_eq!(done.await.unwrap().rows_affected(), 1);
+    }
+    let mut told = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        told.insert(said(
+            &abort_verdict(store, *user_id, "nosend").await.unwrap(),
+        ));
+    }
+    assert_eq!(told.len(), 1, "{told:#?}");
+    let through = format!("transaction {}, built on it", "04".repeat(32));
+    assert!(told.first().unwrap().contains(&through), "{told:?}");
+}
+
 /// The check at each abort tells two answers apart.
 #[test]
 fn an_answer_that_is_not_the_verdict_fails_the_check() {
@@ -306,6 +342,7 @@ fn an_answer_that_is_not_the_verdict_fails_the_check() {
     assert!(agree(&open(), &aborted()));
     assert!(agree(&refused("held"), &Err(refusal("held"))));
     assert!(agree(&open(), &Err(busy())));
+    assert!(agree(&refused("held"), &Err(busy())));
     assert!(!agree(&open(), &Err(refusal("held"))));
     assert!(!agree(&refused("held"), &Err(refusal("taken"))));
     assert!(!agree(&refused("held"), &aborted()));
