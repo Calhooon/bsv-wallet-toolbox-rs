@@ -1,15 +1,20 @@
 //! A bundle is assembled in work that grows with the count of its coins and
 //! proofs: four times the count is at most five times the work.
 //!
-//! WORK, NOT TIME. The meters are the count of paths the assembly looks at
-//! (`gathered::look_at`) and, on macOS, the count of CPU instructions the
+//! WORK, NOT TIME. Three meters. The count of paths the assembly looks at
+//! (`gathered::look_at`). The count of what stands in a bundle at each merge
+//! into it and each link of it (`gathered::go_over`): a bundle of one block has
+//! one path however many its coins, so the count of paths alone would not see a
+//! merge or a link for each. And, on macOS, the count of CPU instructions the
 //! process has retired, as the kernel keeps it: a busy machine takes longer
-//! over them and runs no more of them. Elsewhere that count is not to be had
-//! by every process. Neither path is looked at by a pick of coins, so the
-//! statements that go over a whole basket, and those that read what is withheld,
-//! are counted beside them (`change_coins::note_statement`). Each reading is taken in a process of
-//! its own that runs one case and nothing else, so no other test is counted;
-//! a meter that reads nothing fails the test.
+//! over them and runs no more of them. Elsewhere that count is not to be had by
+//! every process; the two others are counted on each.
+//!
+//! Neither of the counts sees a pick of coins, so the statements that go over
+//! a whole basket, and those that read what is withheld, are counted beside
+//! them (`change_coins::note_statement`). Each reading is taken in a process of
+//! its own that runs one case and nothing else, so no other test is counted; a
+//! meter that reads nothing fails the test.
 
 use super::super::*;
 use super::bundle_shapes::*;
@@ -39,6 +44,8 @@ struct Work {
     instructions: Option<u64>,
     /// Paths looked at on this thread.
     paths: u64,
+    /// What stood in the bundles at the merges and the links on this thread.
+    gone_over: u64,
     /// Statements on this thread over a whole basket, or of what is withheld.
     statements: u64,
 }
@@ -51,13 +58,15 @@ impl Work {
             #[cfg(not(target_os = "macos"))]
             instructions: None,
             paths: one_at_a_time::LOOKED_AT.get(),
+            gone_over: one_at_a_time::GONE_OVER.get(),
             statements: STATEMENTS.get(),
         }
     }
 
     fn meters(self) -> impl Iterator<Item = (&'static str, u64)> {
         let instructions = self.instructions.map(|count| ("instructions", count));
-        instructions.into_iter().chain([("paths", self.paths)])
+        let counted = [("paths", self.paths), ("rows gone over", self.gone_over)];
+        instructions.into_iter().chain(counted)
     }
 }
 
@@ -86,6 +95,7 @@ fn read(name: &str, case: &str, n: usize) -> Work {
     Work {
         instructions: next(),
         paths: next().unwrap(),
+        gone_over: next().unwrap(),
         statements: next().unwrap(),
     }
 }
@@ -101,9 +111,10 @@ fn say(from: Work) {
     let now = Work::now();
     let instructions = now.instructions.zip(from.instructions);
     println!(
-        "WORK={} {} {};",
+        "WORK={} {} {} {};",
         instructions.map_or("none".into(), |(now, from)| (now - from).to_string()),
         now.paths - from.paths,
+        now.gone_over - from.gone_over,
         now.statements - from.statements
     );
 }
@@ -200,7 +211,9 @@ async fn an_action_over_received_coins_is_linear_in_them() {
     }
     let name = "an_action_over_received_coins_is_linear_in_them";
     for case in ["own", "one", "own-withheld"] {
-        let n = 250;
+        // More paths than are merged one by one at both counts
+        // (`gathered::MERGED_PATHS`), so that the two are one way's.
+        let n = 300;
         let statements = at_most_five(name, case, n).map(|work| work.statements);
         println!("{case}: {statements:?} statements over the basket or of what is withheld");
         for (count, n) in statements.into_iter().zip([n, 4 * n]) {
@@ -245,6 +258,7 @@ fn a_prune_of_a_thousand_proofs_of_one_block() {
     for (meter, count) in work.meters() {
         let most = match (meter, cfg!(debug_assertions)) {
             ("paths", _) => 3_000,
+            ("rows gone over", _) => 3_000,
             // Unoptimized, the same work is some eighteen times as many.
             (_, true) => 3_000_000_000,
             (_, false) => 150_000_000,
@@ -255,19 +269,29 @@ fn a_prune_of_a_thousand_proofs_of_one_block() {
     }
 }
 
-/// The count of paths tells the two ways apart: merged one at a time, four
-/// times the proofs look at sixteen times the paths.
+/// The counts tell the two ways apart on every system: merged one at a time,
+/// four times the proofs are sixteen times the count. That of paths does where
+/// each proof has its own; in one block, that of what stands.
 #[test]
-fn the_count_of_paths_sees_a_search_for_each_proof() {
-    let looked_at = |n: usize, merged: bool| {
-        let (paths, entries, subject) = fan_in(n, Shape::OwnHeights, vec![stray()]);
+fn the_counts_see_a_merge_for_each_proof() {
+    let counts = |n: usize, shape: Shape, merged: bool| {
+        let (paths, entries, subject) = fan_in(n, shape, vec![stray()]);
         let mut beef = held(paths, entries);
-        let from = one_at_a_time::LOOKED_AT.get();
+        let from = Work::now();
         let few = if merged { usize::MAX } else { FEW };
         with_few(few, || prune_beef_to_roots(&mut beef, &[text(&subject)])).unwrap();
-        one_at_a_time::LOOKED_AT.get() - from
+        let now = Work::now();
+        [now.paths - from.paths, now.gone_over - from.gone_over]
     };
-    let times = |merged: bool| looked_at(200, merged) as f64 / looked_at(50, merged) as f64;
-    let (once, merged) = (times(false), times(true));
-    assert!(once <= 5.0 && merged > 12.0, "{once:.2}, {merged:.2}");
+    let times = |shape: Shape, merged: bool| {
+        let (one, four) = (counts(260, shape, merged), counts(1_040, shape, merged));
+        [0, 1].map(|meter| four[meter] as f64 / one[meter] as f64)
+    };
+    for shape in [Shape::OwnHeights, Shape::OneApart] {
+        let ([paths, gone_over], merged) = (times(shape, false), times(shape, true));
+        println!("{shape:?}: {paths:.2}, {gone_over:.2}; merged: {merged:.2?}");
+        assert!(paths <= 5.0 && gone_over <= 5.0, "{shape:?}");
+        assert!(merged[1] > 12.0, "{shape:?}: {merged:.2?}");
+        assert_eq!(merged[0] > 12.0, shape == Shape::OwnHeights, "{merged:.2?}");
+    }
 }

@@ -47,6 +47,27 @@ pub(super) fn look_at(paths: usize) {
     one_at_a_time::LOOKED_AT.with(|sum| sum.set(sum.get() + paths as u64));
 }
 
+/// Notes a merge into a bundle that holds `held` paths and entries, or a link
+/// of them: either may go over all of them, so one for each coin is work that
+/// grows with the square of the coins, whatever the count of the paths.
+#[cfg(not(test))]
+pub(super) fn go_over(_held: usize) {}
+#[cfg(test)]
+pub(super) fn go_over(held: usize) {
+    one_at_a_time::GONE_OVER.with(|sum| sum.set(sum.get() + held as u64));
+}
+
+/// Notes a merge into `beef`, which looks at each of its paths.
+fn merge_into(beef: &Beef) {
+    look_at(beef.bumps().len());
+    go_over(size(beef));
+}
+
+/// The count of the paths and the entries `beef` holds.
+pub(super) fn size(beef: &Beef) -> usize {
+    beef.bumps().len().saturating_add(beef.txs().len())
+}
+
 /// The txid a leaf's hash is.
 fn txid_in(leaf: &MerklePathLeaf) -> Option<Txid> {
     leaf.hash()
@@ -306,6 +327,7 @@ impl Parts {
     /// The paths first, then each entry by the path it took, so that the
     /// library looks for none.
     fn build(self) -> Result<Beef> {
+        go_over(self.blocks.len().saturating_add(self.entries.len()));
         #[cfg(test)]
         if one_at_a_time::BUILD_REFUSED.get() {
             return Err(crate::Error::Internal("the build is refused".into()));
@@ -383,6 +405,7 @@ fn merged(paths: Vec<MerklePath>, entries: &[Entry]) -> Result<Beef> {
         }
     }
     for path in paths {
+        merge_into(&beef);
         beef.merge_bump(path);
     }
     Ok(beef)
@@ -537,7 +560,7 @@ impl Gathered {
         }
         match &mut self.0 {
             Held::Merged { beef, .. } => {
-                look_at(beef.bumps().len());
+                merge_into(beef);
                 Ok(beef.merge_bump(path))
             }
             Held::Apart(_) => unreachable!("merged above"),
@@ -565,7 +588,7 @@ impl Gathered {
                 parts.add_known(txid, entry.raw_tx().map(<[u8]>::to_vec), named);
             }
             Held::Merged { beef, .. } => {
-                look_at(beef.bumps().len());
+                merge_into(beef);
                 beef.merge_raw_tx(raw, named)?;
             }
         }
@@ -589,7 +612,7 @@ impl Gathered {
                 }
             }
             Held::Merged { beef, .. } => {
-                look_at(beef.bumps().len());
+                merge_into(beef);
                 if let Some(raw) = raw {
                     beef.merge_raw_tx(raw, None)?;
                 } else {
@@ -604,10 +627,9 @@ impl Gathered {
     /// merged is `other` as its bytes read ([`as_written`]), and an entry held
     /// whole here is kept.
     pub(super) fn merge(&mut self, other: &Beef) -> Result<()> {
-        self.before(other.bumps().len().saturating_add(other.txs().len()));
+        self.before(size(other));
         if let Held::Merged { beef, .. } = &mut self.0 {
-            let added = other.bumps().len().saturating_add(other.txs().len());
-            look_at(beef.bumps().len().saturating_mul(added));
+            look_at(beef.bumps().len().saturating_mul(size(other)));
             return merge_beef_linked(beef, other);
         }
         let other = Beef::from_binary(&as_written(other)?)?;
@@ -639,6 +661,8 @@ pub(super) mod one_at_a_time {
     thread_local! {
         /// See [`super::look_at`].
         pub(in super::super) static LOOKED_AT: Cell<u64> = const { Cell::new(0) };
+        /// See [`super::go_over`].
+        pub(in super::super) static GONE_OVER: Cell<u64> = const { Cell::new(0) };
         /// [`super::FEW`]: `usize::MAX` asks for the merges one at a time.
         pub(in super::super) static FEW: Cell<usize> = const { Cell::new(super::FEW) };
         /// [`super::MERGED_PATHS`].

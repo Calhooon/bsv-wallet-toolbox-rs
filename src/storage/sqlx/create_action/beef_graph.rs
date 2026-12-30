@@ -1,5 +1,5 @@
 use super::beef_storage::parse_input_txids;
-use super::gathered::{carried_by, few, flag_leaves, look_at, Gathered};
+use super::gathered::{carried_by, few, flag_leaves, go_over, look_at, size, Gathered};
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
@@ -111,6 +111,7 @@ pub(in crate::storage::sqlx) fn merge_proof_for(
 /// A transaction of exactly 64 bytes is never linked, and a link the merges
 /// gave it is taken off (BRC-237, `crate::proof_leaf::unlink_unprovable`).
 pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
+    go_over(size(beef));
     crate::proof_leaf::unlink_unprovable(beef);
     let unlinked: Vec<Txid> = beef
         .txs()
@@ -170,6 +171,7 @@ pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
 
 /// `merge_beef`, then the reference's link of carried txids.
 pub(super) fn merge_beef_linked(beef: &mut Beef, other: &Beef) -> Result<()> {
+    go_over(size(beef));
     beef.merge_beef(other)?;
     link_txids_carried_by_bumps(beef);
     Ok(())
