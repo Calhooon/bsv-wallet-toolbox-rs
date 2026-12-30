@@ -1,7 +1,7 @@
 use super::beef::{
     assemble_input_beef, change_coin_gap, judge_caller_beef, AssemblyTrackers, CoinGap,
 };
-use super::beef_verification::Coin;
+use super::beef_verification::{Coin, Named};
 use super::change::plan_change;
 use super::inputs::validate_and_extend_inputs;
 use super::outputs::validate_and_extend_outputs;
@@ -577,15 +577,22 @@ pub(super) async fn coin_script(
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
-impl Door<'_> {
-    /// The coins the call names in its `inputs`.
-    fn named_in_inputs(&self) -> HashSet<Coin> {
-        let inputs = self.args.inputs.iter().flatten();
-        inputs
-            .map(|input| (*input.outpoint.txid.as_wire_bytes(), input.outpoint.vout))
-            .collect()
-    }
 
+/// The coins the call names in its `inputs`.
+fn named_in(inputs: &[super::inputs::ExtendedInput]) -> Result<Named> {
+    let mut named = Named::default();
+    for input in inputs {
+        let maker: bsv_rs::Txid = input.txid.parse()?;
+        let coin: Coin = (*maker.as_wire_bytes(), input.vout);
+        named.all.insert(coin);
+        if input.output.as_ref().is_none_or(|row| row.spendable) {
+            named.open.insert(coin);
+        }
+    }
+    Ok(named)
+}
+
+impl Door<'_> {
     /// The pre-check's pick: a dry run within the host's offer, never `skip`,
     /// the named coins ahead of it (#353).
     fn dry_run<'b>(
@@ -748,7 +755,7 @@ impl Door<'_> {
                     // The judged set does not depend on the returned format:
                     // every option assembles the inputs (#454, #463).
                     let caller_beef = self.args.input_beef.as_deref();
-                    let (assembled, named) = (assembled.as_deref(), self.named_in_inputs());
+                    let (assembled, named) = (assembled.as_deref(), named_in(&extended_inputs)?);
                     judge_caller_beef(&mut conn, assembled, caller_beef, &named, &self.word)
                         .await?;
                     return Ok(reserved.mine().to_vec());

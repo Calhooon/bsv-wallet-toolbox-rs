@@ -23,7 +23,7 @@ async fn judge_on(
     word: &CallerWord<'_>,
 ) -> String {
     let _path = Path::choose(read_once);
-    match judge_caller_beef(conn, Some(assembled), Some(caller), &HashSet::new(), word).await {
+    match judge_caller_beef(conn, Some(assembled), Some(caller), &Named::default(), word).await {
         Ok(()) => "Ok".into(),
         Err(e) => format!("Err({e:?} | {e})"),
     }
@@ -205,13 +205,13 @@ async fn a_callers_bundle_is_asked_where_nothing_was_assembled() {
         for read_once in [false, true] {
             let _path = Path::choose(read_once);
             let answer =
-                judge_caller_beef(&mut conn, None, Some(&caller), &HashSet::new(), &word).await;
+                judge_caller_beef(&mut conn, None, Some(&caller), &Named::default(), &word).await;
             let text = "the parent has no unspent output at vout 0";
             let refused = matches!(&answer, Err(e) if e.to_string().contains(text));
             assert_eq!(refused, one_coin, "{answer:?}");
             assert_eq!(answer.is_err(), one_coin, "{answer:?}");
         }
     }
-    let answer = judge_caller_beef(&mut conn, None, None, &HashSet::new(), &word).await;
+    let answer = judge_caller_beef(&mut conn, None, None, &Named::default(), &word).await;
     answer.expect("nothing to ask");
 }
