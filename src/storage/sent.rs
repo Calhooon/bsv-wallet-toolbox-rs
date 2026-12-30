@@ -28,14 +28,16 @@ const RIVALS_MAX: usize = 4;
 
 /// Every service this crate posts to or asks: the name a person is shown, its
 /// kind, and each name it goes by. A result carries the first of them; the
-/// broadcast memory and the call history may use another.
-const SERVICES: [(&str, PostInstanceKind, &[&str]); 7] = [
+/// broadcast memory and the call history may use another. Two services may be
+/// shown by one name: TAAL's test network is not its main one.
+const SERVICES: [(&str, PostInstanceKind, &[&str]); 8] = [
     ("Arcade", PostInstanceKind::Arcade, &["ArcadeV2"]),
     (
         "TAAL",
         PostInstanceKind::ClassicArc,
-        &["arcTaal", "arcTaalTest", "TaalArcBeef"],
+        &["arcTaal", "TaalArcBeef"],
     ),
+    ("TAAL", PostInstanceKind::ClassicArc, &["arcTaalTest"]),
     (
         "GorillaPool",
         PostInstanceKind::ClassicArc,
@@ -73,6 +75,18 @@ pub(crate) fn shown_name(name: &str) -> Cow<'_, str> {
         (own, PostInstanceKind::Host) => clean_words(own, MAX_INSTANCE_NAME_BYTES).into(),
         (shown, _) => shown.into(),
     }
+}
+
+/// The name the results of the service `name` carry, whichever of its names
+/// that is: the one its word is kept under in the record of a post. One this
+/// crate does not know is a service of its own, by that name as it is.
+pub(crate) fn result_name(name: &str) -> &str {
+    let names = SERVICES.iter().map(|(_, _, names)| *names);
+    let mut of_it = names.filter(|names| names.contains(&name));
+    of_it
+        .next()
+        .and_then(|names| names.first())
+        .unwrap_or(&name)
 }
 
 /// Is `name` an explorer's? It is sent the transactions a post names, each

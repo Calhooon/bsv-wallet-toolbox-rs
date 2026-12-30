@@ -77,14 +77,24 @@
 //! this process's, one store a file a process; after a kill only DIRTY is
 //! left, which the next solo post settles.
 //!
-//! A BROADCASTER IS A NAME, as its words give it. An untagged build from
-//! before `2420f3db` kept a post of a service that erred under one name
-//! (`WhatsOnChain`) and its answer under another (`WoC`). There a holding word
-//! under either name holds, whatever stands under the other, so two names are
-//! never freer than one. They can be less free: under one name a later solo
-//! post that was refused lets the word go. The record does not say that such a
-//! post came: a refusal reported with no guard can leave the same words, times
-//! and DIRTY (`post_record_names_tests.rs`).
+//! A BROADCASTER IS A SERVICE, under the one name its results carry
+//! (`storage::sent::result_name`; one the crate does not know, by its own).
+//! An untagged build from before `2420f3db` kept a post of a service that
+//! erred under one name (`WhatsOnChain`) and its answer under another (`WoC`),
+//! and does not say which came last. EVERY WRITE HERE, a start or a report,
+//! first makes one word of what is kept of one service: one that is holding,
+//! where there is one. The report then meets it as that service's earlier
+//! word, so the next solo post that tells of the service settles it. The
+//! abort's read folds nothing: a holding word under either name holds, and
+//! two names are never freer than one (`post_record_names_tests.rs`).
+//! WHAT STAYS CLOSED is such a payment that no solo post tells of the service
+//! again. One `sending` is posted again by the send-waiting pass, while what
+//! it is built on stands. One `unproven` is refused by its status, whatever
+//! its posts reported. One in another word that a host posted itself
+//! (`nosend`) is posted by no pass: naming it in a `sendWith`, or the host's
+//! next post, tells of it. For each the other roads are a proof: its own
+//! completes it, and a checked one of another transaction that spends a coin
+//! of it, at the proof gate's depth, opens the abort (`held.rs`).
 //!
 //! FOR A READER ALONE, two times are kept beside them: when the last start
 //! was written, and when each word was. By DIRTY (`PostRecord::unreported`)
@@ -148,6 +158,7 @@ use sqlx::sqlite::SqliteConnection;
 use super::storage_sqlx::history_object;
 use crate::error::Result;
 use crate::services::{Holding, PostBeefResult, PostTxResultForTxid};
+use crate::storage::sent::result_name;
 use crate::storage::{HostPost, Own, PostAnswer, PostRecord};
 
 /// The reference's note that a request was handed to a broadcaster.
@@ -216,7 +227,8 @@ struct Posts {
     dirty: bool,
     /// When the last start was written; for a reader, no rule here asks it.
     started: Option<DateTime<Utc>>,
-    /// Each broadcaster's word, by its name.
+    /// Each broadcaster's word, by its name; after any write here, one a
+    /// service, by the name its results carry ([`result_name`]).
     words: std::collections::BTreeMap<String, Word>,
 }
 
@@ -273,20 +285,43 @@ impl Posts {
         history.insert(POSTS.to_string(), kept);
     }
 
+    /// What is kept of one service under several names becomes its one word,
+    /// ahead of any write: one that is holding, where there is one, since the
+    /// record does not say which came last.
+    fn one_word_a_service(&mut self) {
+        for (name, word) in std::mem::take(&mut self.words) {
+            hold(&mut self.words, result_name(&name), word);
+        }
+    }
+
+    /// The start of a post, written `now`.
+    fn start(&mut self, now: DateTime<Utc>) {
+        self.one_word_a_service();
+        self.dirty = true;
+        self.started = Some(now);
+    }
+
     /// The report of a post, `words`, about `txid`; `solo`: of a solo post
     /// of it. The two rules (the module's head).
     fn hear(&mut self, txid: &str, words: &[PostBeefResult], solo: bool) {
+        self.one_word_a_service();
+        // The name each service of this report was first given by.
+        let mut told = std::collections::BTreeMap::new();
         for word in words.iter().filter(|word| !word.sent_nothing()) {
             let heard = Word {
                 answer: answer_of(word, txid),
                 keeps_nothing: keeps_nothing(word, txid),
                 at: Some(Utc::now()),
             };
-            if solo {
-                self.dirty = false;
-                self.words.insert(word.name.clone(), heard);
+            let broadcaster = result_name(&word.name);
+            // Two names of one service in one report are two answers to one
+            // post: neither is the earlier word of the other.
+            let beside = *told.entry(broadcaster).or_insert(&word.name) != &word.name;
+            self.dirty &= !solo;
+            if solo && !beside {
+                self.words.insert(broadcaster.to_string(), heard);
             } else {
-                hold(&mut self.words, word.name.clone(), heard);
+                hold(&mut self.words, broadcaster, heard);
             }
         }
     }
@@ -294,10 +329,10 @@ impl Posts {
 
 /// `word` of `broadcaster` beside what `words` keeps of it: one that keeps
 /// nothing replaces no word that is holding.
-fn hold(words: &mut std::collections::BTreeMap<String, Word>, broadcaster: String, word: Word) {
-    let holding = words.get(&broadcaster).is_some_and(|w| !w.keeps_nothing);
+fn hold(words: &mut std::collections::BTreeMap<String, Word>, broadcaster: &str, word: Word) {
+    let holding = words.get(broadcaster).is_some_and(|w| !w.keeps_nothing);
     if !(holding && word.keeps_nothing) {
-        words.insert(broadcaster, word);
+        words.insert(broadcaster.to_string(), word);
     }
 }
 
@@ -306,8 +341,7 @@ fn hold(words: &mut std::collections::BTreeMap<String, Word>, broadcaster: Strin
 fn marked(mut history: serde_json::Map<String, serde_json::Value>, txid: &str) -> String {
     let mut posts = Posts::read(&history).unwrap_or_default();
     let now = Utc::now();
-    posts.dirty = true;
-    posts.started = Some(now);
+    posts.start(now);
     posts.write(&mut history);
     let mut notes = match history.remove("notes") {
         Some(serde_json::Value::Array(notes)) => notes,
@@ -534,7 +568,7 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
             record.unreported |= posts.dirty;
             record.last_started_at = record.last_started_at.max(posts.started);
             for (broadcaster, word) in posts.words {
-                hold(&mut words, broadcaster, word);
+                hold(&mut words, &broadcaster, word);
             }
         }
     }

@@ -6,8 +6,11 @@
 
 use super::verdict_check::agree;
 use super::*;
-use crate::storage::sqlx::post_record::names_tests::{history_after, Answer, Event, NAMES};
-use crate::storage::WalletStorageWriter;
+use crate::storage::sqlx::post_record::names_tests::{
+    answers, history_of_an_older_build, names_in, Answer, Event, NAMES,
+};
+use crate::storage::sqlx::post_record::PostStart;
+use crate::storage::{Own, WalletStorageWriter};
 use sqlx::{Column, Row, ValueRef};
 
 const POSTED: &str = r#"{"notes": [{"what": "submissionStarted"}], "posts": {"dirty": false,
@@ -181,38 +184,95 @@ async fn told_with(scene: &Scene, history: &str) -> String {
     said(&asked.unwrap())
 }
 
-/// A fault under a service's older name stands beside its later refusal, by
-/// the last post, out alone: one name opens the abort, two refuse it. Another
-/// history, whose refusal came with no guard, leaves the same record and is
-/// refused under one name.
+/// Posts the action `held` again by the store's own start and report, the
+/// post out alone or with no guard; the verdict after each of the two writes,
+/// and the names the record then holds.
+async fn posted_again(
+    scene: &Scene,
+    told: &[(&str, Answer)],
+    alone: bool,
+) -> ([String; 2], Vec<String>) {
+    let (store, txid) = (&scene.store, "04".repeat(32));
+    let of = std::slice::from_ref(&txid);
+    let guard = store.in_flight(of);
+    let own = if alone { guard.own() } else { Own::NONE };
+    let start = store.start_post(own, of, of).await.unwrap();
+    assert!(matches!(start, PostStart::Started(_)));
+    let verdict = || async {
+        let asked = abort_verdict(store, scene.user_id, "held").await;
+        said(&asked.unwrap())
+    };
+    let started = verdict().await;
+    let words = answers(&txid, told);
+    store.record_post_answers(own, &txid, &words).await;
+    drop(guard);
+    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    ([started, verdict().await], names_in(&history))
+}
+
+/// A fault kept under a service's older name stands beside its later refusal:
+/// the record does not say which came last, since another history, whose
+/// refusal came with no guard, left the same one. The abort is refused until
+/// the next post of the payment reports, and that post, out alone and refused
+/// by the service, opens it; one that is silent, is not about the service or
+/// was not out alone does not. The record then holds one name of the service.
 #[tokio::test]
-async fn a_fault_under_a_services_older_name_stays_beside_its_later_refusal() {
+async fn a_fault_under_a_services_older_name_ends_with_its_next_lone_refusal() {
     use Answer::{Refused, Silent};
     let scene = scene().await;
+    let refused = |told: &str| told.contains("with no answer on record");
+    let mut wrong = Vec::new();
     for (older, name) in NAMES {
-        let let_go = |older| {
-            history_after(&[
-                (0, Event::Start),
-                (1, Event::Solo(&[(older, Silent)])),
-                (10, Event::Start),
-                (11, Event::Solo(&[(name, Refused)])),
-            ])
-        };
+        let came = history_of_an_older_build(&[
+            (0, Event::Start),
+            (1, Event::Solo(&[(older, Silent)])),
+            (10, Event::Start),
+            (11, Event::Solo(&[(name, Refused)])),
+        ]);
         // The clock goes back a while after the start at 10, and on again.
-        let never_let_go = |older| {
-            history_after(&[
-                (10, Event::Start),
-                (1, Event::Solo(&[(older, Silent)])),
-                (11, Event::Beside(&[(name, Refused)])),
-            ])
-        };
-        assert_eq!(let_go(older), never_let_go(older));
-        assert_eq!(told_with(&scene, &let_go(name)).await, "sent");
-        for history in [let_go(older), never_let_go(name)] {
-            let told = told_with(&scene, &history).await;
-            assert!(told.contains("with no answer on record"), "{name}: {told}");
+        let never_let_go = history_of_an_older_build(&[
+            (10, Event::Start),
+            (1, Event::Solo(&[(older, Silent)])),
+            (11, Event::Beside(&[(name, Refused)])),
+        ]);
+        assert_eq!(came, never_let_go);
+        for (case, told, alone, opens) in [
+            ("refused, out alone", &[(name, Refused)][..], true, true),
+            ("silent, out alone", &[(name, Silent)], true, false),
+            ("of another service", &[("ArcadeV2", Refused)], true, false),
+            ("refused, not alone", &[(name, Refused)], false, false),
+        ] {
+            let before = told_with(&scene, &came).await;
+            assert!(refused(&before), "{name}: {before}");
+            let ([started, after], names) = posted_again(&scene, told, alone).await;
+            assert!(refused(&started), "{name}: {started}");
+            let right = if opens {
+                after == "sent"
+            } else {
+                refused(&after)
+            };
+            if !right || names.iter().any(|name| name == older) {
+                wrong.push(format!("{older}, {name}, {case}: {after} {names:?}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // What the verdict opens, the abort does.
+    assert_eq!(
+        posted_again(&scene, &[("arcGorillaPool", Refused)], true)
+            .await
+            .0[1],
+        "sent"
+    );
+    let args = AbortActionArgs {
+        reference: "held".to_string(),
+    };
+    let done = abort_action_internal(&scene.store, scene.user_id, args).await;
+    assert!(done.unwrap().aborted);
 }
 
 /// A HISTORY KEPT UNDER TWO NAMES OF ONE SERVICE OPENS NO ABORT THAT THE SAME
@@ -256,7 +316,7 @@ async fn an_abort_one_name_refuses_is_refused_under_two() {
                 ),
             ];
             for (case, events) in histories {
-                let told = told_with(&scene, &history_after(events)).await;
+                let told = told_with(&scene, &history_of_an_older_build(events)).await;
                 if !told.contains("with no answer on record") {
                     wrong.push(format!("{older}, {name}, {case}: {told}"));
                 }

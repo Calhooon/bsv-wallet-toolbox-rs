@@ -591,7 +591,7 @@ pub struct PostRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostAnswer {
-    /// The broadcaster's name, as its answer gave it.
+    /// The broadcaster's one name: the one its results carry.
     pub broadcaster: String,
     /// What it said of the transaction: its status for it (`success`, a
     /// rejection code, `rejected`), `doubleSpend`, `orphanMempool` or
