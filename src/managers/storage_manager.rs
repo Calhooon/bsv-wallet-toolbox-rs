@@ -1849,6 +1849,18 @@ impl WalletStorageReader for WalletStorageManager {
         .await
     }
 
+    async fn sent_standing(
+        &self,
+        auth: &AuthId,
+        of: &str,
+    ) -> Result<Option<crate::storage::SentStanding>> {
+        self.run_as_reader(|active| async move {
+            let on_active = self.auth_on(&active, auth).await?;
+            active.sent_standing(&on_active, of).await
+        })
+        .await
+    }
+
     async fn received_payments(
         &self,
         auth: &AuthId,

@@ -30,7 +30,7 @@ use crate::services::{
 use crate::storage::traits::{MonitorStorage, WalletStorageProvider};
 
 /// A tracker no frame may ask.
-struct PanickingTracker;
+pub(crate) struct PanickingTracker;
 
 #[async_trait::async_trait]
 impl ChainTracker for PanickingTracker {

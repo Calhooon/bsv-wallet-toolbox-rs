@@ -740,6 +740,27 @@ pub trait WalletStorageReader: Send + Sync {
         ))
     }
 
+    /// Where the payment `of`, an action's reference or its txid, stands
+    /// (#1094): its state, what its person may do and why no more, and what
+    /// each service said of it. `None` where the wallet made no such payment,
+    /// a received one among them. ONLY [`crate::storage::SentMay::PayAgain`]
+    /// says that a second payment is safe. It reads only, asks no service and
+    /// decides nothing: where it answers that the abort is open, `abortAction`
+    /// asks again in its own write. A storage that keeps no such record
+    /// answers `InvalidOperation`, and so does a remote store
+    /// (`StorageClient`): the storage wire has no method for it, and none is
+    /// sent.
+    async fn sent_standing(
+        &self,
+        auth: &AuthId,
+        of: &str,
+    ) -> Result<Option<crate::storage::SentStanding>> {
+        let _ = (auth, of);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not answer where a sent payment stands".to_string(),
+        ))
+    }
+
     /// Every received payment of the wallet that stands (#1102), the oldest
     /// first: held or taken, not ended, the mined ones among them. Of each,
     /// its txid, the amount of its coins the wallet holds, and what

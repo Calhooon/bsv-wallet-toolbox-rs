@@ -565,6 +565,16 @@ async fn post_record_on(
     Ok(history_record(&history))
 }
 
+/// Whether the store's own records show that the bytes of the row
+/// `transaction_id` never left ([`post_record_on`]).
+pub(super) async fn never_posted_on(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    txid: Option<&str>,
+) -> Result<bool> {
+    Ok(post_record_on(conn, transaction_id, txid).await? == PostRecord::NeverPosted)
+}
+
 /// A COIN WHOSE SPENDER WAS GIVEN UP (the keeper's reading 24): in the
 /// write that recovers `transaction_id`, each of its outputs spent by a
 /// `failed` descendant the store's records show was never posted
