@@ -1,6 +1,7 @@
 //! What each service said of a payment this wallet posted, kept for a reader
 //! (#1094): the key `heard` in the history of the payment's request, beside
-//! the key `posts` the abort reads. No rule reads it.
+//! the key `posts` the abort reads. No rule reads it: [`said_on`] is the read,
+//! for the person who sent the payment.
 //!
 //! OF EACH SERVICE, under its one name (`storage::sent::shown_name`), at most
 //! three words: its first refusal, its last answer and its last take; whether
@@ -32,13 +33,18 @@
 //! walks. A sync carries the request's history whole: the newer copy stands,
 //! and two stores' records are not merged.
 
+use std::collections::btree_map::{BTreeMap, Entry};
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sqlx::SqliteConnection;
 
+use super::storage_sqlx::history_object;
+use crate::error::Result;
 use crate::services::post_answer::{PostAnswer, TxAnswer};
 use crate::services::PostBeefResult;
-use crate::storage::sent::{is_explorer, shown_name, HeardKind, HeardWord};
+use crate::storage::sent::{is_explorer, shown_name, HeardKind, HeardWord, ServiceSaid};
 
 /// The key of a request's history this module keeps.
 const HEARD: &str = "heard";
@@ -273,6 +279,59 @@ fn left_out(result: &PostBeefResult, txid: &str) -> bool {
     result.answer_to(txid) == PostAnswer::NeverLeft
         && !result.txid_results.iter().any(|r| r.txid == txid)
         && (is_explorer(&result.name) || result.answers.txs.iter().any(sent))
+}
+
+/// What each service said of `txid`, by name; empty where nothing is on
+/// record. It reads the request's history and no more.
+pub(super) async fn said_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<ServiceSaid>> {
+    let histories: Vec<String> =
+        sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid IN (?1, upper(?1))")
+            .bind(txid)
+            .fetch_all(conn)
+            .await?;
+    let mut services: BTreeMap<String, ServiceSaid> = BTreeMap::new();
+    for history in histories {
+        for (name, service) in stored(&mut history_object(&history)) {
+            let said = said_by(shown_name(&name).into_owned(), &service, txid);
+            match services.entry(said.service.clone()) {
+                Entry::Vacant(place) => {
+                    place.insert(said);
+                }
+                Entry::Occupied(mut kept) => also_said(kept.get_mut(), said),
+            }
+        }
+    }
+    Ok(services.into_values().collect())
+}
+
+/// What one stored `service`, shown as `name`, said of `txid`. A later version
+/// may have written more: a field that does not read is none, and one not
+/// known is left.
+fn said_by(name: String, service: &Value, txid: &str) -> ServiceSaid {
+    let word = |key| HeardWord::of_record(service.get(key)?, txid);
+    ServiceSaid {
+        service: name,
+        posted_at: time(service, "postedAt"),
+        // One that does not read is a post that has not reported.
+        out: service.get("out").is_some_and(|out| !out.is_null()),
+        last: word("last"),
+        first_refusal: word("firstRefusal"),
+        last_take: word("lastTake"),
+    }
+}
+
+/// `more`, kept of the same service under another of its names, beside
+/// `said`: the later answer and post, the earlier first refusal, and the take
+/// that says the most, the later of two that say the same.
+fn also_said(said: &mut ServiceSaid, more: ServiceSaid) {
+    let at = |word: &HeardWord| word.at;
+    said.out |= more.out;
+    said.posted_at = said.posted_at.max(more.posted_at);
+    said.last = said.last.take().into_iter().chain(more.last).max_by_key(at);
+    let refusals = said.first_refusal.take().into_iter();
+    said.first_refusal = refusals.chain(more.first_refusal).min_by_key(at);
+    let takes = said.last_take.take().into_iter().chain(more.last_take);
+    said.last_take = takes.max_by_key(|word| (word.kind.takes(), word.at));
 }
 
 #[cfg(test)]

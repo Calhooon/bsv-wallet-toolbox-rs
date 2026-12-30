@@ -799,6 +799,17 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
     }
 
     /// Refused as [`Self::received_standing`] is, and nothing is sent.
+    async fn sent_standing(
+        &self,
+        _auth: &AuthId,
+        _of: &str,
+    ) -> Result<Option<crate::storage::SentStanding>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not answer where a sent payment stands".to_string(),
+        ))
+    }
+
+    /// Refused as [`Self::received_standing`] is, and nothing is sent.
     async fn received_payments(
         &self,
         _auth: &AuthId,

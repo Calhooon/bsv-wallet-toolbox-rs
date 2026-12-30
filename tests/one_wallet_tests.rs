@@ -213,6 +213,28 @@ async fn of_a_provider(at: &At<'_>, tx: &[u8], txids: &[String]) -> Vec<String> 
     answered
 }
 
+/// [`answered`]'s calls of `WalletStorageReader`, in a frame of their own.
+async fn of_a_reader(at: &At<'_>, auth: &AuthId, txid: &str) -> Vec<String> {
+    let mut answered = Vec::new();
+    ask!(
+        answered,
+        s = at,
+        s.find_certificates(auth, Default::default()),
+        s.find_output_baskets(auth, Default::default()),
+        s.find_outputs(auth, Default::default()),
+        s.find_proven_tx_reqs(Default::default()),
+        s.post_record(auth, txid),
+        s.received_standing(auth, txid),
+        s.received_payments(auth),
+        s.sent_standing(auth, txid),
+        s.find_transactions(Default::default()),
+        s.list_actions(auth, json(r#"{"labels":[]}"#)),
+        s.list_certificates(auth, json(r#"{"certifiers":[],"types":[]}"#)),
+        s.list_outputs(auth, json(r#"{"basket":"default"}"#)),
+    );
+    answered
+}
+
 /// Every read and write of a store, each on the store `at` gives: the names of
 /// those that answered anything but the refusal.
 async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
@@ -274,29 +296,13 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
     };
     let word: &[PostBeefResult] = &[];
     let services = unspent();
-    let list_outputs = r#"{"basket":"default"}"#;
     let relinquish = format!(r#"{{"basket":"default","output":"{txid}.0"}}"#);
     let certificate_named = r#"{"type":"dHlwZQ==","serialNumber":"s","certifier":"c"}"#;
     let reference = || AbortActionArgs {
         reference: f.waits.clone(),
     };
 
-    // WalletStorageReader.
-    ask!(
-        answered,
-        s = at,
-        s.find_certificates(auth, Default::default()),
-        s.find_output_baskets(auth, Default::default()),
-        s.find_outputs(auth, Default::default()),
-        s.find_proven_tx_reqs(Default::default()),
-        s.post_record(auth, txid),
-        s.received_standing(auth, txid),
-        s.received_payments(auth),
-        s.find_transactions(Default::default()),
-        s.list_actions(auth, json(r#"{"labels":[]}"#)),
-        s.list_certificates(auth, json(r#"{"certifiers":[],"types":[]}"#)),
-        s.list_outputs(auth, json(list_outputs)),
-    );
+    answered.extend(of_a_reader(at, auth, txid).await);
     // WalletStorageWriter.
     ask!(
         answered,
@@ -543,6 +549,7 @@ const ANSWERED_BEFORE: &[&str] = &[
     "post_record",
     "received_standing",
     "received_payments",
+    "sent_standing",
     "find_transactions",
     "list_actions",
     "list_certificates",
