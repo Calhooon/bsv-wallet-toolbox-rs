@@ -329,6 +329,53 @@ fn a_field_that_does_not_read_takes_no_other_with_it() {
     }
 }
 
+/// What is on record as the last take is a take: no other word becomes it, and
+/// one that is none, whatever stands there, goes with the next answer.
+#[test]
+fn only_a_take_is_the_last_take() {
+    let at = "2026-12-29T09:00:00Z";
+    let refused = || said("ArcadeV2", RIVAL, PostAnswer::Refused, None);
+    let silent = || said("ArcadeV2", RIVAL, PostAnswer::NotKnown, None);
+    let took = said(
+        "ArcadeV2",
+        RIVAL,
+        PostAnswer::Took,
+        Some(StatusWord::Received),
+    );
+    for stored in [
+        json!({"kind": "refused", "at": at}),
+        json!({"kind": "unclear", "at": at}),
+        json!({"kind": "noAnswer", "at": at}),
+        json!({"kind": "taken"}),
+        json!(7),
+        Value::Null,
+    ] {
+        for (word, kind) in [
+            (refused(), None),
+            (silent(), None),
+            (took.clone(), Some(Taken)),
+        ] {
+            let kept = json!({"heard": {"Arcade": {"lastTake": stored}}});
+            let mut history = kept.as_object().unwrap().clone();
+            report(&mut history, RIVAL, &[word], Some(minute(0)), minute(1));
+            let service = &history["heard"]["Arcade"];
+            assert_eq!(
+                service.get("lastTake").is_some(),
+                kind.is_some(),
+                "{stored}"
+            );
+            assert_eq!(kinds(&read(&history)["Arcade"])[2], kind, "{stored}");
+        }
+    }
+    // A take stands under a word that is none.
+    let mut history = Map::new();
+    for (n, word) in [(0, took), (1, refused()), (2, silent())] {
+        report(&mut history, RIVAL, &[word], Some(minute(n)), minute(n));
+        let take = read(&history)["Arcade"].last_take.clone().unwrap();
+        assert_eq!((take.kind, take.at), (Taken, minute(0)));
+    }
+}
+
 /// Row 13, its second half. The note append of the published 0.13.10, copied
 /// from its `storage_sqlx.rs` (`v0.13.10`, line 3952), leaves the record.
 #[tokio::test]

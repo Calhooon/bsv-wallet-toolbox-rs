@@ -65,12 +65,12 @@ fn posted_to(service: &mut Value, started: Option<DateTime<Utc>>) {
     if let Some(at) = went.max(time(service, "postedAt")) {
         service["postedAt"] = json!(at);
     }
-    out_no_more(service);
+    remove(service, "out");
 }
 
-fn out_no_more(service: &mut Value) {
+fn remove(service: &mut Value, key: &str) {
     if let Some(fields) = service.as_object_mut() {
-        fields.remove("out");
+        fields.remove(key);
     }
 }
 
@@ -124,9 +124,13 @@ pub(super) fn report(
         posted_to(service, started);
         let word = HeardWord::of_post(result, txid, now);
         let kept = json!(word);
+        // What stands there and is no take, whatever it is, is not kept as one.
         let taken = service.get("lastTake").and_then(kind_of_word);
-        if word.kind.takes() >= taken.map_or(1, HeardKind::takes) {
+        let taken = taken.map_or(0, HeardKind::takes);
+        if word.kind.takes() >= taken.max(1) {
             service["lastTake"] = kept.clone();
+        } else if taken == 0 {
+            remove(service, "lastTake");
         }
         if word.is_refusal() && service.get("firstRefusal").and_then(kind_of_word).is_none() {
             service["firstRefusal"] = kept.clone();
@@ -146,7 +150,7 @@ fn kind_of_word(word: &Value) -> Option<HeardKind> {
 fn not_posted_to(services: &mut Map<String, Value>, name: &str) {
     let name = shown_name(name);
     if let Some(service) = services.get_mut(name.as_ref()) {
-        out_no_more(service);
+        remove(service, "out");
         if service.as_object().is_none_or(Map::is_empty) {
             services.remove(name.as_ref());
         }
