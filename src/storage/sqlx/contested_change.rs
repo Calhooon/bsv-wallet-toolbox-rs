@@ -59,7 +59,7 @@ pub(crate) const WITHHELD: &str = "is not spendable: its transaction, or one it 
 
 /// The records of the user `?1`: the transaction, the coin's own row (its
 /// id, its place in the chain, who it names) and its maker; of a coin with no
-/// row its place alone. The records are read first, and the rows they name by
+/// row its place, and its maker where that ended. The records are read first, and the rows they name by
 /// key.
 const RECORDED_SQL: &str = "\
     WITH record(details) AS (SELECT CASE WHEN json_valid(details) THEN details END \
@@ -72,8 +72,10 @@ const RECORDED_SQL: &str = "\
     FROM pair CROSS JOIN outputs o ON o.output_id = pair.coin \
       CROSS JOIN transactions maker ON maker.transaction_id = o.transaction_id \
     WHERE +o.user_id = ?1 AND pair.tx IS NOT NULL \
-    UNION ALL SELECT pair.tx, NULL, NULL, pair.vout, NULL, pair.source \
+    UNION ALL SELECT pair.tx, NULL, NULL, pair.vout, maker.transaction_id, pair.source \
     FROM pair CROSS JOIN transactions t ON t.transaction_id = pair.tx \
+      LEFT JOIN transactions maker ON maker.txid IN (pair.source, upper(pair.source)) \
+        AND +maker.user_id = ?1 AND +maker.status = 'failed' \
     WHERE +t.user_id = ?1 AND pair.source IS NOT NULL";
 
 /// The free outputs of the user `?1` that the transactions `?2` made.
@@ -1033,7 +1035,8 @@ const INPUTS_SQL: &str = concat!(
 struct Spends {
     /// The coins the store holds a row of.
     held: Vec<Input>,
-    /// Those it holds none of that another transaction names too.
+    /// Those it holds none of that another transaction names too, or whose
+    /// maker ended.
     outside: Vec<Outpoint>,
     /// The makers of its coins that are not `completed`, whether a coin has a
     /// row or is a stranger's, by row, each with its txid and its word.
@@ -1082,7 +1085,8 @@ async fn inputs_on(
 #[derive(Default)]
 struct At {
     rows: Vec<(usize, Input)>,
-    /// Those with no row that another transaction names too.
+    /// Those with no row that another transaction names too, or whose maker
+    /// ended.
     shared: BTreeSet<usize>,
     /// The makers that are not `completed`: row, txid, word.
     makers: Vec<(usize, i64, String, String)>,
@@ -1105,6 +1109,9 @@ async fn rows_at(conn: &mut SqliteConnection, user_id: i64, coins: &[Outpoint]) 
         }
         if let Some(maker) = get::<Option<i64>>(&row, "maker")? {
             let word: String = get(&row, "maker_status")?;
+            if word == "failed" && get::<Option<i64>>(&row, "output_id")?.is_none() {
+                found.shared.insert(at);
+            }
             if word != "completed" {
                 let maker = (at, maker, get(&row, "maker_txid")?, word);
                 found.makers.push(maker);
@@ -1402,7 +1409,8 @@ pub(crate) async fn record_started_on(
 
 /// The records of each of `spending`, a transaction that stands and a coin it
 /// spends THAT THE STORE HOLDS NO ROW OF, and those of each other that stands
-/// and spends that coin, by the index of inputs. What two of them share is
+/// and spends that coin, by the index of inputs; and of one whose maker ended,
+/// whoever spends it. What two of them share is
 /// recorded by one coin: a second that the same ones spend says nothing more of
 /// them. Answers whether any is new.
 async fn record_outside_on(
@@ -1422,15 +1430,23 @@ async fn record_outside_on(
     }
     let coins: Vec<Outpoint> = wanted.keys().cloned().collect();
     let spenders = spends::who_spends(conn, user_id, &coins, alone).await?;
+    let ended: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.key FROM json_each(?1) c CROSS JOIN transactions maker \
+           ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
+         WHERE +maker.user_id = ?2 AND +maker.status = 'failed'",
+    )
+    .bind(serde_json::to_string(&coins)?)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ended: HashSet<i64> = ended.into_iter().collect();
     let mut told: HashSet<BTreeSet<i64>> = HashSet::new();
     let mut records: BTreeSet<String> = BTreeSet::new();
-    for ((coin, mut by), spenders) in wanted.into_iter().zip(spenders) {
+    let of_each = (0..).zip(wanted.into_iter().zip(spenders));
+    for (at, ((coin, mut by), spenders)) in of_each {
         by.extend(spenders.iter().map(|spender| spender.transaction_id));
-        if by.len() > 1 && !told.contains(&by) {
-            records
-                .extend(by.iter().map(|id| {
-                    serde_json::json!({ "transactionId": id, "coin": coin }).to_string()
-                }));
+        if ended.contains(&at) || (by.len() > 1 && !told.contains(&by)) {
+            records.extend(by.iter().map(|id| by_place(*id, &coin)));
             told.insert(by);
         }
     }
@@ -1449,6 +1465,12 @@ pub(crate) async fn record_on(
         serde_json::json!({ "transactionId": transaction_id, "outputId": output_id }).to_string()
     };
     write_records_on(conn, &pairs.into_iter().map(details).collect(), now).await
+}
+
+/// The record of `transaction_id`, which stands and spends `coin`, one the store
+/// holds no row of.
+fn by_place(transaction_id: i64, coin: &Outpoint) -> String {
+    serde_json::json!({ "transactionId": transaction_id, "coin": coin }).to_string()
 }
 
 /// THE ONE WRITE OF THE RECORDS, each once: those the store holds are read
@@ -1601,7 +1623,8 @@ pub(crate) async fn record_ended_with(
 }
 
 /// Each transaction that stands on an output of one of `ids`, which have
-/// ended, is recorded. `line` is what is built on them. Called in the write
+/// ended, is recorded, with the output's row or, where it was never the wallet's,
+/// its place. `line` is what is built on them. Called in the write
 /// that ends them, and at the opening of a store for those an earlier version
 /// ended with no record (`ended_roots`).
 pub(crate) async fn record_standing_over(
@@ -1612,7 +1635,10 @@ pub(crate) async fn record_standing_over(
 ) -> Result<()> {
     let mined = line.mined();
     let mut records = Vec::new();
+    let mut outside = BTreeSet::new();
     for id in ids {
+        let txid = line.members.get(id).and_then(|m| m.txid.as_deref());
+        let txid = txid.unwrap_or_default().to_ascii_lowercase();
         for (vout, child) in line.children(*id) {
             if !line.stands(child, &mined) {
                 continue;
@@ -1626,10 +1652,17 @@ pub(crate) async fn record_standing_over(
             .bind(child)
             .fetch_optional(&mut *conn)
             .await?;
-            records.extend(coin.map(|coin| (child, coin)));
+            match (coin, vout) {
+                (Some(coin), _) => records.push((child, coin)),
+                (None, Some(vout)) if !txid.is_empty() => {
+                    outside.insert(by_place(child, &(txid.clone(), vout)));
+                }
+                _ => {}
+            }
         }
     }
     record_on(conn, records, now).await?;
+    write_records_on(conn, &outside, now).await?;
     Ok(())
 }
 
@@ -1642,13 +1675,17 @@ const TO_SETTLE_SQL: &str = "\
     SELECT record.id, t.transaction_id AS tx, t.user_id, \
            t.status <> 'failed' OR EXISTS (SELECT 1 FROM proof_root_checks c WHERE c.txid = t.txid) AS stands, \
            COALESCE(length(t.raw_tx), 0) = 0 AND t.proven_tx_id IS NULL AS unsigned, \
-           o.spent_by, maker.transaction_id AS maker, COALESCE(maker.status = 'failed', 0) AS over, \
+           o.spent_by, COALESCE(maker.transaction_id, outside.transaction_id) AS maker, \
+           COALESCE(maker.status = 'failed', outside.status = 'failed', 0) AS over, \
            COALESCE(o.vout, json_extract(details, '$.coin[1]')) AS vout, record.details, \
            lower(COALESCE(NULLIF(o.txid, ''), maker.txid, json_extract(details, '$.coin[0]'))) AS source \
     FROM record CROSS JOIN transactions t \
         ON t.transaction_id = json_extract(details, '$.transactionId') \
       LEFT JOIN outputs o ON o.output_id = json_extract(details, '$.outputId') \
-      LEFT JOIN transactions maker ON maker.transaction_id = o.transaction_id";
+      LEFT JOIN transactions maker ON maker.transaction_id = o.transaction_id \
+      LEFT JOIN transactions outside ON outside.txid IN \
+          (json_extract(details, '$.coin[0]'), upper(json_extract(details, '$.coin[0]'))) \
+        AND +outside.user_id = t.user_id";
 
 /// THE RECORDS THAT SAY NOTHING ANY MORE GO, in the write that settles them:
 /// those of the coins that the records `gone`, of transactions that ended,

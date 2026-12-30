@@ -122,22 +122,10 @@ async fn an_own_action_that_comes_back_waits_beside_a_payment_spent_meanwhile() 
     assert!(!scene.counted().await.contains(&own));
 }
 
-/// (b) The same of a received payment that had the first word: it ended, the
-/// other is spent meanwhile, and the unfail task brings it back.
-#[tokio::test]
-async fn a_received_payment_that_comes_back_waits_beside_one_spent_meanwhile() {
-    let mut scene = Scene::new().await;
-    for minute in [5, 1] {
-        let at = scene.received(&[1], &[]).await;
-        scene.node_word(at, minute).await;
-    }
-    // Heard again: the time of its first word is kept beside the row.
-    scene.word_by(1, "a node", 9).await;
-    assert_eq!(scene.times_kept().await, [scene.txid(1)]);
-    scene.ends(1).await;
-    assert_eq!(scene.times_kept().await, [""; 0], "it ended");
-    let action = scene.spends_what_is_offered(1_000).await;
-    let known = TxStatusDetail::new(scene.txid(1), "known", None);
+/// The payment `at`, which ended, is one a node has after all: the unfail task
+/// brings it back.
+async fn comes_back(scene: &mut Scene, at: usize) {
+    let known = TxStatusDetail::new(scene.txid(at), "known", None);
     let known = GetStatusForTxidsResult {
         heard: Vec::new(),
         name: "status".into(),
@@ -153,11 +141,29 @@ async fn a_received_payment_that_comes_back_waits_beside_one_spent_meanwhile() {
     scene
         .sql(
             "UPDATE proven_tx_reqs SET status = 'unfail' WHERE txid = ?",
-            &scene.txid(1),
+            &scene.txid(at),
         )
         .await;
     MonitorStorage::un_fail(&scene.store).await.unwrap();
-    assert_eq!(word(&scene.store, &scene.txid(1)).await, "unproven");
+    assert_eq!(word(&scene.store, &scene.txid(at)).await, "unproven");
+}
+
+/// (b) The same of a received payment that had the first word: it ended, the
+/// other is spent meanwhile, and the unfail task brings it back.
+#[tokio::test]
+async fn a_received_payment_that_comes_back_waits_beside_one_spent_meanwhile() {
+    let mut scene = Scene::new().await;
+    for minute in [5, 1] {
+        let at = scene.received(&[1], &[]).await;
+        scene.node_word(at, minute).await;
+    }
+    // Heard again: the time of its first word is kept beside the row.
+    scene.word_by(1, "a node", 9).await;
+    assert_eq!(scene.times_kept().await, [scene.txid(1)]);
+    scene.ends(1).await;
+    assert_eq!(scene.times_kept().await, [""; 0], "it ended");
+    let action = scene.spends_what_is_offered(1_000).await;
+    comes_back(&mut scene, 1).await;
     kept(&scene, &action, "the first came back").await;
 }
 
@@ -728,6 +734,39 @@ async fn an_action_over_an_output_with_no_row_keeps_its_payments_place() {
         let counted = scene.counted().await;
         assert!(!counted.contains(&own), "it waits still");
         assert!(counted.contains(&over), "over the one offered");
+    }
+}
+
+/// What is built on an output of a payment that was never the wallet's waits
+/// where that payment ended: a payment received on it, which a node holds, and
+/// an action that named the output while the payment stood. It is offered again
+/// once the payment comes back.
+#[tokio::test]
+async fn what_is_built_on_an_output_with_no_row_waits_where_its_payment_ended() {
+    for own in [false, true] {
+        let mut scene = Scene::new().await;
+        let parent = scene.received(&[1], &[]).await;
+        let child = if own {
+            let started = scene.starts_over(parent, 1, 5_000).await.unwrap();
+            scene.ends(parent).await;
+            scene.signs_own(&started, false).await
+        } else {
+            scene.ends(parent).await;
+            let child = scene.received(&[], &[parent]).await;
+            scene.txid(child)
+        };
+        seen(&scene.store, &child).await;
+        assert_eq!(word(&scene.store, &child).await, "unproven");
+        let counted = scene.counted().await;
+        println!("own {own}: counted {}", counted.contains(&child));
+        assert!(!counted.contains(&child), "own {own}");
+        assert_eq!(
+            scene.naming(&[], 1_000).await.map(|over| over.len()).ok(),
+            None
+        );
+        comes_back(&mut scene, parent).await;
+        assert!(scene.counted().await.contains(&child), "own {own}");
+        assert_eq!(scene.records().await, 0);
     }
 }
 
