@@ -44,7 +44,9 @@ use crate::services::broadcast_memory::HeldAncestors;
 use crate::services::post_answer::{
     txids_or_none, ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, Said, StatusWord, Tally,
 };
-use crate::services::providers::arc::taken_by_word;
+use crate::services::providers::arc::{
+    status_codes::is_transient_beef_validation_timeout, taken_by_word,
+};
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use bsv_rs::transaction::MerklePath;
 use futures::StreamExt;
@@ -950,8 +952,7 @@ impl Arcade {
                 // Arcade answers every intake refusal with 400 and keeps
                 // nothing of it, a non-final one (476) included.
                 let posted = if status == reqwest::StatusCode::BAD_REQUEST {
-                    let said = Said::of_refusal(status.as_u16(), &body);
-                    Posted::new(PostAnswer::Refused, Some(said))
+                    refused_by_400(&body)
                 } else {
                     Posted::default()
                 };
@@ -1375,6 +1376,20 @@ fn body_arc_code(body: &str) -> Option<u16> {
         .get("status")?
         .as_u64()
         .and_then(|c| u16::try_from(c).ok())
+}
+
+/// What an HTTP 400 says of the one transaction the request carried: a
+/// refusal, but where the body, whichever field says it, tells of a check of
+/// the service's own that timed out, which is no answer about it.
+fn refused_by_400(body: &str) -> Posted {
+    let timed_out =
+        body_arc_code(body).is_some_and(|code| is_transient_beef_validation_timeout(code, body));
+    let answer = if timed_out {
+        PostAnswer::NotKnown
+    } else {
+        PostAnswer::Refused
+    };
+    Posted::new(answer, Some(Said::of_refusal(400, body)))
 }
 
 /// Map a non-2xx submit response to a definitive rejection or a transient

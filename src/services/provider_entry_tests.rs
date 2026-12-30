@@ -23,7 +23,7 @@ fn input(txid: &str, vout: u32) -> TransactionInput {
 }
 
 /// A transaction spending `parent`'s output 0 to one output.
-pub(super) fn spending(parent: &str, satoshis: u64) -> Transaction {
+pub(crate) fn spending(parent: &str, satoshis: u64) -> Transaction {
     let mut tx = Transaction::new();
     tx.inputs_mut().push(input(parent, 0));
     tx.outputs_mut().push(TransactionOutput {

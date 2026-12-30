@@ -741,7 +741,7 @@ each transaction the post named and each unproven one of its bundle:
 | `PostAnswer` | When |
 |---|---|
 | `NeverLeft` | the request was never built or no connection was made (`RequestError::NotSent`, set where the error is made, by a `posting_client` alone); the provider gave up ahead of its request (a bundle that does not convert or parse, a rung closed by an earlier 429); every transaction proven; the transaction left out of what was sent (an explorer is sent the named ones alone, Arcade's and ARC's reduced sends leave out what they have seen) |
-| `Refused` | the post itself refused and nothing kept: Arcade's 400 to `/tx`, ARC's 460 to 469 (but a check that timed out), an explorer's node's refusal, a conflict and missing inputs included |
+| `Refused` | the post itself refused and nothing kept: Arcade's 400 to `/tx` and ARC's 460 to 469 (neither where the body tells of a check that timed out), an explorer's node's refusal, a conflict and missing inputs included |
 | `Has` | an orphan or a double-spend word, `UNKNOWN`, `MINED_IN_STALE_BLOCK`, a refusing word inside a 2xx, a member of an accepted batch |
 | `Took` | every other word the broadcaster defines; an explorer's success, already known included |
 | `NotKnown` | everything else: a 5xx, a 429, a timeout, a refused batch, an answer that does not parse or is about another transaction |

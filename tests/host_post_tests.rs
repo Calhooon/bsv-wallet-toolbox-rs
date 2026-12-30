@@ -19,8 +19,11 @@ mod offer_clock;
 mod real_ladder;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
+#[path = "common/with_and_without.rs"]
+mod with_and_without;
 
 use std::sync::Arc;
+use with_and_without::{scenes, the_same_each_time};
 
 use async_trait::async_trait;
 use bsv_rs::transaction::ChainTracker;
@@ -608,4 +611,29 @@ async fn a_remote_store_refuses_a_hosts_post_and_sends_nothing() {
     let refused = client.host_post(&[1], &["aa".repeat(32)]).await;
     assert!(matches!(refused, Err(Error::InvalidOperation(_))));
     none.assert_async().await;
+}
+
+/// THE RECORD OF WHAT EACH SERVICE SAID IS NO GROUND OF THE ABORT (#1094):
+/// every scene here, with it, without it and with one that says all.
+#[cfg(feature = "remote")]
+#[test]
+fn the_abort_answers_the_same_with_and_without_the_record() {
+    the_same_each_time(
+        include_str!("host_post_tests.rs"),
+        scenes![
+            a_hosts_post_alone_that_every_rung_refuses_frees_the_payment,
+            a_hosts_post_that_one_rung_takes_moves_the_status,
+            a_hosts_post_that_one_rung_does_not_answer_holds,
+            a_payment_that_ended_is_not_posted_by_the_host,
+            a_bundle_that_carries_an_ended_payment_is_not_posted_by_the_host,
+            a_hosts_post_with_no_report_holds_until_the_next_one_alone,
+            a_transaction_the_store_does_not_hold_is_posted_and_marks_nothing,
+            a_hosts_post_beside_another_frees_nothing_until_one_alone,
+            a_manager_takes_a_hosts_post_to_its_active_store,
+            another_process_reads_the_mark_of_a_hosts_post_and_not_the_post,
+            two_processes_that_post_one_payment_each_take_theirs_as_alone,
+            a_read_after_a_post_that_failed_whole_is_not_the_read_before_it,
+            a_remote_store_refuses_a_hosts_post_and_sends_nothing
+        ],
+    );
 }

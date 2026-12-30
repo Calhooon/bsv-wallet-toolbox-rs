@@ -67,6 +67,7 @@ mod end_record;
 mod end_record_tests;
 mod ended_line;
 mod handed_pass;
+mod heard;
 mod held;
 #[cfg(test)]
 mod held_receipt_scope_tests;
