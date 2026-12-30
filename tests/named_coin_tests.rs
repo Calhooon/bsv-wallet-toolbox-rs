@@ -326,13 +326,9 @@ async fn a_coin_whose_maker_is_proven_here_is_given_whatever_it_was_built_on() {
         proven_with_no_row(&scene, maker).await;
         println!("a checked proof of it");
         let proven = naming(&scene, &txid, 1, Some(&beef)).await;
-        if ended {
-            all_say(&before, ENDED);
-            all_given_but_the_post(&proven);
-        } else {
-            all_say(&before, WAITS);
-            all_given(&proven);
-        }
+        all_say(&before, if ended { ENDED } else { WAITS });
+        // The bundle is cut at the proof, so its post carries nothing that ended.
+        all_given(&proven);
     }
 }
 
