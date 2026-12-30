@@ -251,3 +251,37 @@ async fn a_pre_genesis_coin_is_answered_before_a_spend_past_the_work_budget() {
     }
     assert_eq!(answers, [[DROPPED; 4], [DECLINED; 4]].concat());
 }
+
+/// One coin is spent once in a BEEF: with two proven transactions that spend
+/// the same coin it is no evidence, in either order; with a coin each it is.
+#[tokio::test]
+async fn a_beef_that_spends_one_coin_twice_is_dropped() {
+    let one = coin(1);
+    for (outside, answered) in [(1, DROPPED), (2, KEPT)] {
+        let mut other = coin(2);
+        other.inputs_mut()[0].source_output_index = outside;
+        let token = token_over(&[&one, &other]).await;
+        let bumps = [(&one, HEIGHT), (&other, HEIGHT + 1)];
+        let (a, b, t) = ((&one, Some(0)), (&other, Some(1)), (&token, None));
+        for entries in [[a, b, t], [b, a, t]] {
+            let output = wire(&token, &bumps, &entries);
+            assert_eq!(answer(output, &ChainParams::mainnet()).await, answered);
+        }
+    }
+}
+
+/// The same where one of the two is not proven: whichever stands first.
+#[tokio::test]
+async fn a_beef_that_spends_one_coin_twice_is_dropped_where_one_spender_is_unproven() {
+    let maker = coin(0);
+    let bare = spender(&[(&maker, 0)]);
+    let mut mined = bare.clone();
+    mined.set_lock_time(1);
+    let token = token_over(&[&bare, &mined]).await;
+    let bumps = [(&maker, HEIGHT), (&mined, HEIGHT + 1)];
+    let (m, b, p) = ((&maker, Some(0)), (&bare, None), (&mined, Some(1)));
+    for entries in [[m, b, p, (&token, None)], [m, p, b, (&token, None)]] {
+        let output = wire(&token, &bumps, &entries);
+        assert_eq!(answer(output, &ChainParams::mainnet()).await, DROPPED);
+    }
+}
