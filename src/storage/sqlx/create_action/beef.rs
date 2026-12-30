@@ -2,11 +2,12 @@ use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
 use super::beef_storage::get_tx_with_proof;
-use super::beef_verification::{read_once, tracker_fault, ReadOnce};
+use super::beef_verification::{one_coin_once, read_once, tracker_fault, ReadOnce};
 use super::beef_walk::{walk_noting_unread, Unread};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
+use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -445,18 +446,22 @@ fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSe
 }
 
 /// The txids of `txids` the store holds: a row in `transactions`,
-/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader.
+/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader. A
+/// confiscation transaction whose proof was taken back is not one of them: it
+/// was taken on that proof, and is judged as any unproven one is.
 async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<HashSet<String>> {
     let mut held = HashSet::new();
+    let sql = format!(
+        "SELECT (EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
+         OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
+         OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)) AND NOT {}",
+        unproven_confiscation_condition("?1")
+    );
     for txid in txids {
-        let holds: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)",
-        )
-        .bind(txid)
-        .fetch_one(&mut *conn)
-        .await?;
+        let holds: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?;
         if holds {
             held.insert(txid.clone());
         }
@@ -469,15 +474,31 @@ async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<Ha
 /// `build_input_beef` assembled for the pre-check, its structure and roots
 /// already verified and no known txid trimmed, so every judged
 /// transaction's ancestry is whole. An empty set asks no word and no tip.
+///
+/// Whoever judged them, of two transactions that spend one coin the second is
+/// refused where one of the two is the call's: `caller` carries its bytes, or
+/// it is among the `named`, whose coins are in the call's `inputs`. Two that
+/// are both the store's own rows are not looked at (`one_coin_once`).
 pub(super) async fn judge_caller_beef(
     conn: &mut SqliteConnection,
     assembled: Option<&[u8]>,
     caller: Option<&[u8]>,
+    named: &HashSet<Hash32>,
     word: &CallerWord<'_>,
 ) -> Result<()> {
-    let (Some(assembled), Some(caller)) = (assembled, caller) else {
-        return Ok(());
-    };
+    if let (Some(assembled), Some(caller)) = (assembled, caller) {
+        judge_brought(conn, assembled, caller, word).await?;
+    }
+    one_coin_once(assembled, caller, named)
+}
+
+/// The word on what `caller` brings to `assembled`.
+async fn judge_brought(
+    conn: &mut SqliteConnection,
+    assembled: &[u8],
+    caller: &[u8],
+    word: &CallerWord<'_>,
+) -> Result<()> {
     // Under `a8-beef-bytes` (#556) each BEEF is read once; bytes either
     // stream refuses take the oracle below, its texts and its verdict.
     if super::beef_verification::a8_beef_bytes() {

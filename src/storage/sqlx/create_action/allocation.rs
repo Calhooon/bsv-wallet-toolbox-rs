@@ -12,6 +12,7 @@ use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, AN
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::{self, fits, get};
+use bsv_rs::transaction::beef_stream::Hash32;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -532,6 +533,14 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 impl Door<'_> {
+    /// The transactions whose coins the call names in its `inputs`.
+    fn named_in_inputs(&self) -> HashSet<Hash32> {
+        let inputs = self.args.inputs.iter().flatten();
+        inputs
+            .map(|input| *input.outpoint.txid.as_wire_bytes())
+            .collect()
+    }
+
     /// The pre-check's pick: a dry run within the host's offer, never `skip`,
     /// the named coins ahead of it (#353).
     fn dry_run<'b>(
@@ -690,7 +699,8 @@ impl Door<'_> {
                     // The judged set does not depend on the returned format:
                     // every option assembles the inputs (#454, #463).
                     let caller_beef = self.args.input_beef.as_deref();
-                    judge_caller_beef(&mut conn, assembled.as_deref(), caller_beef, &self.word)
+                    let (assembled, named) = (assembled.as_deref(), self.named_in_inputs());
+                    judge_caller_beef(&mut conn, assembled, caller_beef, &named, &self.word)
                         .await?;
                     return Ok(reserved.mine().to_vec());
                 }
@@ -746,6 +756,7 @@ mod received_rule_tests {
             least: crate::ReceivedTake::NodeCounted,
             named,
             any_lost_or_held: false,
+            no_confiscation: false,
         }
     }
 

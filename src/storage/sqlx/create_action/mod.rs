@@ -871,3 +871,7 @@ mod seed_tests;
 #[cfg(test)]
 #[path = "tests/review.rs"]
 mod review_tests;
+
+#[cfg(test)]
+#[path = "tests/stored_spenders.rs"]
+mod stored_spenders_tests;
