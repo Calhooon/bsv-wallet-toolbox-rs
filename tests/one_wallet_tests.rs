@@ -20,7 +20,9 @@ mod standing;
 mod sync_support;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -147,7 +149,24 @@ struct At<'a> {
     ended: Option<StorageSqlx>,
 }
 
+/// What a step of [`ask`] awaits: made and held outside the frame that asks.
+type Step<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// The step `make` makes.
+fn step<'a, T, F: Future<Output = T> + 'a>(make: impl FnOnce() -> F) -> Step<'a, T> {
+    Box::pin(make())
+}
+
 impl At<'_> {
+    /// The store of the next call, and what its file holds before it.
+    fn before(&self) -> Step<'_, (Box<StorageSqlx>, String)> {
+        Box::pin(async {
+            let store = Box::new(self.next().await);
+            let given = dump(&mut self.f.file().await).await;
+            (store, given)
+        })
+    }
+
     async fn next(&self) -> StorageSqlx {
         match &self.ended {
             Some(store) => store.clone(),
@@ -156,12 +175,14 @@ impl At<'_> {
     }
 
     /// The call is over: it moved no row of the file and made nothing in it.
-    async fn over(&self, store: StorageSqlx, given: &str, call: &str) {
-        if self.ended.is_none() {
-            close(store).await;
-        }
-        let now = dump(&mut self.f.file().await).await;
-        assert!(now == given, "{call} moved a row or a table");
+    fn over<'a>(&'a self, store: Box<StorageSqlx>, given: &'a str, call: &'a str) -> Step<'a, ()> {
+        Box::pin(async move {
+            if self.ended.is_none() {
+                close(*store).await;
+            }
+            let now = dump(&mut self.f.file().await).await;
+            assert!(now == given, "{call} moved a row or a table");
+        })
     }
 }
 
@@ -178,14 +199,17 @@ async fn with_a_user_added(f: &Several) -> StorageSqlx {
 }
 
 /// Collects the names of the calls that answered anything but the refusal.
+///
+/// An unoptimised build gives every call its own room in the one frame that
+/// asks them all, so each future is made in a frame that ends before it is
+/// awaited ([`step`]'s, `before`'s and `over`'s) and a box of it is all
+/// that stays: one more call costs that frame next to nothing.
 macro_rules! ask {
     ($answered:ident, $s:ident = $at:ident, $($call:expr),+ $(,)?) => {$({
-        let store = $at.next().await;
-        let given = dump(&mut $at.f.file().await).await;
-        let $s = &store;
+        let (store, given) = $at.before().await;
+        let $s = &*store;
         let call = stringify!($call);
-        // In a frame of its own: all of them in one is past a test's stack.
-        if !Box::pin(async { refused($call.await, SHARED) }).await {
+        if !step(|| async { refused($call.await, SHARED) }).await {
             $answered.push(name_of(call));
         }
         $at.over(store, &given, call).await;
@@ -213,24 +237,73 @@ async fn of_a_provider(at: &At<'_>, tx: &[u8], txids: &[String]) -> Vec<String> 
     answered
 }
 
-/// Every read and write of a store, each on the store `at` gives: the names of
-/// those that answered anything but the refusal.
-async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
+/// [`answered`]'s calls of `WalletStorageReader`, in a frame of their own.
+async fn of_a_reader(at: &At<'_>, auth: &AuthId, txid: &str) -> Vec<String> {
     let mut answered = Vec::new();
-    let auth = &f.owners[0].auth();
-    let (user, txid) = (f.owners[0].user_id, &f.mined[..]);
-    let txids = &[f.mined.clone()][..];
-    let outcome = &BroadcastOutcome::Success;
-    let purge = || PurgeParams {
+    ask!(
+        answered,
+        s = at,
+        s.find_certificates(auth, Default::default()),
+        s.find_output_baskets(auth, Default::default()),
+        s.find_outputs(auth, Default::default()),
+        s.find_proven_tx_reqs(Default::default()),
+        s.post_record(auth, txid),
+        s.received_standing(auth, txid),
+        s.received_payments(auth),
+        s.find_transactions(Default::default()),
+        s.list_actions(auth, json(r#"{"labels":[]}"#)),
+        s.list_certificates(auth, json(r#"{"certifiers":[],"types":[]}"#)),
+        s.list_outputs(auth, json(r#"{"basket":"default"}"#)),
+    );
+    answered
+}
+
+/// A purge of all that is over.
+fn purge() -> PurgeParams {
+    PurgeParams {
         max_age_days: 0,
         purge_completed: true,
         purge_failed: true,
-    };
-    let purge_nothing = || PurgeParams {
+    }
+}
+
+/// A purge that asks for nothing.
+fn purge_nothing() -> PurgeParams {
+    PurgeParams {
         purge_completed: false,
         purge_failed: false,
         ..purge()
-    };
+    }
+}
+
+/// A payment of the second user's to the first.
+fn paid_in(f: &Several) -> bsv_rs::wallet::InternalizeActionArgs {
+    let paid = common::paying_derived(
+        &f.owners[0].root,
+        &f.owners[1].root.public_key(),
+        PREFIX,
+        SUFFIXES[1],
+    );
+    let sender = f.owners[1].identity.clone();
+    bsv_rs::wallet::InternalizeActionArgs {
+        tx: paid.0,
+        outputs: vec![common::payment(0, PREFIX, SUFFIXES[1], &sender)],
+        description: "a payment in".into(),
+        labels: None,
+        seek_permission: None,
+    }
+}
+
+/// [`answered`]'s calls of `WalletStorageWriter`, in a frame of their own.
+async fn of_a_writer(
+    at: &At<'_>,
+    f: &Several,
+    internalize: &bsv_rs::wallet::InternalizeActionArgs,
+) -> Vec<String> {
+    let mut answered = Vec::new();
+    let auth = &f.owners[0].auth();
+    let (user, txid) = (f.owners[0].user_id, &f.mined[..]);
+    let outcome = &BroadcastOutcome::Success;
     let process = |is_new_tx: bool| StorageProcessActionArgs {
         is_new_tx,
         is_send_with: !is_new_tx,
@@ -258,46 +331,13 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         must_spend: &[],
         sign_and_process: None,
     };
-    let paid = common::paying_derived(
-        &f.owners[0].root,
-        &f.owners[1].root.public_key(),
-        PREFIX,
-        SUFFIXES[1],
-    );
-    let sender = f.owners[1].identity.clone();
-    let internalize = bsv_rs::wallet::InternalizeActionArgs {
-        tx: paid.0,
-        outputs: vec![common::payment(0, PREFIX, SUFFIXES[1], &sender)],
-        description: "a payment in".into(),
-        labels: None,
-        seek_permission: None,
-    };
     let word: &[PostBeefResult] = &[];
-    let services = unspent();
-    let list_outputs = r#"{"basket":"default"}"#;
     let relinquish = format!(r#"{{"basket":"default","output":"{txid}.0"}}"#);
     let certificate_named = r#"{"type":"dHlwZQ==","serialNumber":"s","certifier":"c"}"#;
     let reference = || AbortActionArgs {
         reference: f.waits.clone(),
     };
 
-    // WalletStorageReader.
-    ask!(
-        answered,
-        s = at,
-        s.find_certificates(auth, Default::default()),
-        s.find_output_baskets(auth, Default::default()),
-        s.find_outputs(auth, Default::default()),
-        s.find_proven_tx_reqs(Default::default()),
-        s.post_record(auth, txid),
-        s.received_standing(auth, txid),
-        s.received_payments(auth),
-        s.find_transactions(Default::default()),
-        s.list_actions(auth, json(r#"{"labels":[]}"#)),
-        s.list_certificates(auth, json(r#"{"certifiers":[],"types":[]}"#)),
-        s.list_outputs(auth, json(list_outputs)),
-    );
-    // WalletStorageWriter.
     ask!(
         answered,
         s = at,
@@ -327,14 +367,25 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.update_transaction_status_after_broadcast(txid, outcome),
         s.update_transaction_status_after_post(txid, outcome, word, None),
     );
-    answered.extend(of_a_provider(at, &internalize.tx, txids).await);
+    answered
+}
+
+/// [`answered`]'s calls of `WalletStorageWriter` that tidy, in a frame of their own.
+async fn of_a_tidying_writer(at: &At<'_>, auth: &AuthId) -> Vec<String> {
+    let mut answered = Vec::new();
     ask!(
         answered,
         s = at,
         WalletStorageWriter::review_status(s, auth, Utc::now()),
         WalletStorageWriter::purge_data(s, auth, purge()),
     );
-    // WalletStorageSync.
+    answered
+}
+
+/// [`answered`]'s calls of `WalletStorageSync`, in a frame of their own.
+async fn of_a_sync(at: &At<'_>, f: &Several) -> Vec<String> {
+    let mut answered = Vec::new();
+    let auth = &f.owners[0].auth();
     let args = || sync_support::args_for(&f.owners[0].identity);
     let brought = || chunk_of(&f.owners[0].identity);
     ask!(
@@ -345,7 +396,13 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.process_sync_chunk(args(), brought()),
         s.process_sync_chunk_mapped(args(), brought(), &mut SyncMap::default()),
     );
-    // MonitorStorage.
+    answered
+}
+
+/// [`answered`]'s calls of `MonitorStorage`, in a frame of their own.
+async fn of_a_monitor(at: &At<'_>, f: &Several) -> Vec<String> {
+    let mut answered = Vec::new();
+    let txid = &f.mined[..];
     let refused = Said {
         word: Some(StatusWord::Rejected),
         ..Said::default()
@@ -381,7 +438,16 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.queue_competitor_proof_asks(&f.waits, std::slice::from_ref(&f.mined)),
         s.ingest_push_proof(&f.waits, &path_of(&f.waits), HEIGHT, "ab"),
     );
-    // The store's own.
+    answered
+}
+
+/// [`answered`]'s calls of the store's own, in a frame of their own.
+async fn of_the_store(at: &At<'_>, f: &Several) -> Vec<String> {
+    let mut answered = Vec::new();
+    let auth = &f.owners[0].auth();
+    let (user, txid) = (f.owners[0].user_id, &f.mined[..]);
+    let txids = &[f.mined.clone()][..];
+    let services = unspent();
     ask!(
         answered,
         s = at,
@@ -437,6 +503,22 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.record_broadcast_seen(txid, "a", "seen"),
         s.record_broadcast_status(txid, "a", "seen"),
     );
+    answered
+}
+
+/// Every read and write of a store, each on the store `at` gives: the names of
+/// those that answered anything but the refusal.
+async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
+    let mut answered = Vec::new();
+    let auth = &f.owners[0].auth();
+    let internalize = paid_in(f);
+    answered.extend(of_a_reader(at, auth, &f.mined).await);
+    answered.extend(of_a_writer(at, f, &internalize).await);
+    answered.extend(of_a_provider(at, &internalize.tx, std::slice::from_ref(&f.mined)).await);
+    answered.extend(of_a_tidying_writer(at, auth).await);
+    answered.extend(of_a_sync(at, f).await);
+    answered.extend(of_a_monitor(at, f).await);
+    answered.extend(of_the_store(at, f).await);
     answered
 }
 
