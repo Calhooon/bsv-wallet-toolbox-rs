@@ -7,7 +7,7 @@
 use super::internalize_args::{
     validate_array_bound, validate_description, validate_label, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
-use super::label::{is_brc177_no_send_label, normalize_label};
+use super::label::{is_brc177_no_send_label, is_txid, normalize_label, received_rule_names};
 use crate::error::{Error, Result};
 use bsv_rs::transaction::beef_stream::StreamError;
 use bsv_rs::transaction::BeefStream;
@@ -227,6 +227,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
         validate_array_bound(labels.len(), "labels", MAXIMUM_WALLET_COLLECTION_ITEMS)?;
         for label in labels {
             validate_label(label)?;
+            refuse_rule_for_no_payment(label)?;
         }
     }
 
@@ -362,6 +363,18 @@ pub(crate) fn refuse_invalid_beef_bytes(bytes: &[u8]) -> Result<()> {
             Err(other) => return Err(Error::ValidationError(format!("Invalid BEEF: {other}"))),
         }
     }
+}
+
+/// `underReceivedRule:` with anything but a txid after it: refused by name, so
+/// that a slip in it neither opens every received payment nor none in silence.
+/// This crate's own label, and its own refusal.
+fn refuse_rule_for_no_payment(label: &str) -> Result<()> {
+    if received_rule_names(&normalize_label(label)).is_none_or(is_txid) {
+        return Ok(());
+    }
+    Err(invalid_labels(&format!(
+        "underReceivedRule, or underReceivedRule:<txid> with a txid of 64 hexadecimal digits, not {label:?}"
+    )))
 }
 
 /// The reference's `WERR_INVALID_PARAMETER('labels', mustBe)`

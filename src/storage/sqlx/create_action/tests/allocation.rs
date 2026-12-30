@@ -540,7 +540,11 @@ mod sync_received {
             }
             let rule = ReceivedRule {
                 least: crate::ReceivedTake::NodeCounted,
-                named: allow_received,
+                named: if allow_received {
+                    &Named::Whole
+                } else {
+                    &Named::Nothing
+                },
                 any_lost_or_held: false,
                 no_confiscation: false,
             };
