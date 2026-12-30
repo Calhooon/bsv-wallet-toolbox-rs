@@ -343,6 +343,10 @@ pub struct StorageSqlx {
     withheld: Arc<tokio::sync::Mutex<Option<withheld::Kept>>>,
     /// The rows the writer wrote last.
     changes: Arc<std::sync::Mutex<withheld::Changes>>,
+    /// Whether an opening could not write, or could not look for, what stands
+    /// on the ended payments: the next `createAction` does it
+    /// (`ended_roots.rs`).
+    owes_records: Arc<maintenance::Owed>,
     /// Tests only: the next process step answers busy at its first write,
     /// inside its write transaction.
     #[cfg(test)]
@@ -394,6 +398,7 @@ impl Clone for StorageSqlx {
             offer_clock: Arc::clone(&self.offer_clock),
             withheld: Arc::clone(&self.withheld),
             changes: Arc::clone(&self.changes),
+            owes_records: Arc::clone(&self.owes_records),
             #[cfg(test)]
             busy_next_process_action: Arc::clone(&self.busy_next_process_action),
             #[cfg(test)]
@@ -564,6 +569,7 @@ impl StorageSqlx {
             offer_clock: Default::default(),
             withheld: Default::default(),
             changes,
+            owes_records: Default::default(),
             #[cfg(test)]
             busy_next_process_action: Default::default(),
             #[cfg(test)]

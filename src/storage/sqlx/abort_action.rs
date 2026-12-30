@@ -49,7 +49,7 @@
 //! that one (`stored_spenders::close_if_spent_here`, the same rule at every
 //! release and every opening of a transaction's own outputs).
 //! A `completed` descendant refuses the abort too, its proof checked or not
-//! (`held.rs`). The monitor still uses `chain_evidence_for`; that check is not
+//! (`held.rs`). The monitor still uses `chain_evidence_on`; that check is not
 //! the abort rule.
 //!
 //! THE DECISION IS ONE FUNCTION, [`abort_verdict_on`]: the kind of abort, or
@@ -628,20 +628,22 @@ pub(super) fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> b
 /// `accepted` / `seen` and the network pseudo-provider's `seen` are not,
 /// however often they were refreshed. A proof row of a transaction of
 /// exactly 64 bytes is none (BRC-237, `proof_leaf::path_can_prove`).
-pub(crate) async fn chain_evidence_for(
+pub(crate) async fn chain_evidence_on(
     storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<Option<String>> {
     let proven: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
             .bind(txid)
-            .fetch_optional(storage.pool())
+            .fetch_optional(&mut *conn)
             .await?;
     if proven.is_some_and(|raw| crate::proof_leaf::path_can_prove(&raw)) {
         return Ok(Some("a validated merkle proof".to_string()));
     }
     let records = storage
-        .broadcast_records(None, std::slice::from_ref(&txid.to_string()))
+        .sqlx_broadcast_memory()
+        .records_on(conn, None, std::slice::from_ref(&txid.to_string()))
         .await?;
     for record in &records {
         match record.ladder_status() {
@@ -655,6 +657,15 @@ pub(crate) async fn chain_evidence_for(
         }
     }
     Ok(None)
+}
+
+/// [`chain_evidence_on`] a reader.
+#[cfg(test)]
+pub(crate) async fn chain_evidence_for(
+    storage: &StorageSqlx,
+    txid: &str,
+) -> Result<Option<String>> {
+    chain_evidence_on(storage, &mut *storage.pool().acquire().await?, txid).await
 }
 
 // =============================================================================
