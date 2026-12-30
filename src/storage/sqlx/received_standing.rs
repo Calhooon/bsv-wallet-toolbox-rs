@@ -38,6 +38,25 @@ fn columns(withheld: &[i64]) -> String {
     )
 }
 
+/// The state a received row's status is.
+fn state_of(row: &SqliteRow) -> Result<ReceivedState> {
+    Ok(match get::<&str>(row, "status")? {
+        "failed" => ReceivedState::Ended,
+        "unproven" | "completed" => ReceivedState::Taken,
+        _ => ReceivedState::Held,
+    })
+}
+
+/// Whether the store holds the received row `transaction_id` as taken: the
+/// state [`standing_on`] reads of it, and no more.
+pub(super) async fn is_taken_on(conn: &mut SqliteConnection, transaction_id: i64) -> Result<bool> {
+    let row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = +?")
+        .bind(transaction_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(state_of(&row)? == ReceivedState::Taken)
+}
+
 fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
     let least = take_of(get(row, "least")?);
     let beaten: bool = get(row, "beaten")?;
@@ -53,11 +72,7 @@ fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
     };
     let (plain, named) = spends_of(row, least, word)?;
     Ok(ReceivedStanding {
-        state: match get::<&str>(row, "status")? {
-            "failed" => ReceivedState::Ended,
-            "unproven" | "completed" => ReceivedState::Taken,
-            _ => ReceivedState::Held,
-        },
+        state: state_of(row)?,
         word,
         taken_on: if beaten {
             ReceivedTake::CheckedProof

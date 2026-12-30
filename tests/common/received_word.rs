@@ -111,7 +111,7 @@ pub fn services(paid: &Payment, posts: &[Post], statuses: &[&str]) -> MockWallet
 }
 
 /// A store in memory of the identity `identity`, open.
-async fn in_memory(identity: &str) -> StorageSqlx {
+pub async fn in_memory(identity: &str) -> StorageSqlx {
     let store = StorageSqlx::in_memory().await.unwrap();
     store.migrate("received", identity).await.unwrap();
     store.make_available().await.unwrap();
@@ -160,11 +160,17 @@ impl World {
         let least = ReceivedTake::Node;
         let store = in_memory(&"2".repeat(64)).await;
         let to = Self::over(store, root, paid, posts, statuses, least).await;
+        to.brought_by_a_sync(from).await;
+        to
+    }
+
+    /// A sync brings this store what the store of `from` holds.
+    pub async fn brought_by_a_sync(&self, from: &Self) {
         let names = "provenTx outputBasket outputTag txLabel transaction output txLabelMap \
                      outputTagMap certificate certificateField commission provenTxReq";
         let args = RequestSyncChunkArgs {
             from_storage_identity_key: from.store().storage_identity_key().to_string(),
-            to_storage_identity_key: to.store().storage_identity_key().to_string(),
+            to_storage_identity_key: self.store().storage_identity_key().to_string(),
             identity_key: from.root.public_key().to_hex(),
             since: None,
             max_rough_size: 10_000_000,
@@ -178,8 +184,7 @@ impl World {
                 .collect(),
         };
         let chunk = from.store().get_sync_chunk(args.clone()).await.unwrap();
-        to.store().process_sync_chunk(args, chunk).await.unwrap();
-        to
+        self.store().process_sync_chunk(args, chunk).await.unwrap();
     }
 
     /// The payment `paid` to `root`'s wallet over `store`, which is open.

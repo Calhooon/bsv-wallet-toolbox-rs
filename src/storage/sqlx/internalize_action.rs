@@ -17,6 +17,7 @@ use crate::storage::sqlx::stored_rows::{
 };
 use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
+use crate::storage::ReceivedAnswer;
 use crate::wallet::create_args::{past_the_supply, total_of_outputs, MAX_SATOSHIS};
 pub(super) use crate::wallet::internalize_args::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
@@ -36,7 +37,7 @@ use std::collections::HashMap;
 use super::beef_verification::check_received_beef;
 #[cfg(test)]
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
-use super::internalize_answer::{self, DoorAnswer};
+use super::internalize_answer;
 use super::post_record::PostStart;
 use super::recovery_records;
 use super::storage_sqlx::{
@@ -188,7 +189,7 @@ pub async fn internalize_action_internal(
                 marker = "internalize_refuted_by_competitor_proof",
                 "internalize: a competitor's checked proof stands: no post, nothing written"
             );
-            let (send_with_results, not_delayed_results) = DoorAnswer::Refuted {
+            let (send_with_results, not_delayed_results) = ReceivedAnswer::Refuted {
                 competitor: Some(standing.txid),
             }
             .results(&txid);
@@ -825,13 +826,10 @@ pub async fn internalize_action_internal(
     // Every error of the broadcast step is a write after the post: never the
     // call's error, the transaction is on the network (bsv-wallet-cli #44);
     // the req stays 'unsent' and the send-waiting task heals it.
-    // The answer (reading 10 of section 30): taken by any instance, no
-    // send result and `accepted`; taken by nobody, the txid `sending` and
-    // its review status, from which the wallet raises the review-actions
-    // refusal.
-    let (send_with_results, not_delayed_results) = if door_posts {
+    // What this road heard of the payment; the answer is the store's, below.
+    let heard = if door_posts {
         let check = competitor.unwrap_or_default();
-        let (answer, written) = broadcast_new_internalized_req(
+        let (heard, written) = broadcast_new_internalized_req(
             storage,
             &txid,
             post_with,
@@ -843,24 +841,32 @@ pub async fn internalize_action_internal(
         if let Err(e) = written {
             crate::storage::broadcast::post_broadcast_status_write_failed(&txid, &e);
         }
-        answer.results(&txid)
+        heard
     } else if let (true, Some(services)) = (door_asks, &services) {
         let check = competitor.unwrap_or_default();
-        ask_of_held(storage, &**services, &txid, &check)
-            .await
-            .results(&txid)
+        ask_of_held(storage, &**services, &txid, &check).await
     } else if held_again {
         match competitor.and_then(|c| c.standing) {
-            Some(standing) => DoorAnswer::Refuted {
+            Some(standing) => ReceivedAnswer::Refuted {
                 competitor: Some(standing.txid),
             },
-            None => DoorAnswer::no_answer(),
+            None => ReceivedAnswer::no_answer(),
         }
-        .results(&txid)
     } else {
-        (None, None)
+        ReceivedAnswer::Taken
     };
     drop(in_flight);
+
+    // The answer (reading 10 of section 30): held as taken by the store, no
+    // send result; else the txid `sending` and its review status, from which
+    // the wallet raises the review-actions refusal. The wallet's own action
+    // is no received payment: a merge into it is answered as it was heard.
+    let answer = if existing_tx.is_some_and(|own| own.is_outgoing) {
+        heard
+    } else {
+        internalize_answer::as_the_store_holds(storage, transaction_id, &txid, heard).await
+    };
+    let (send_with_results, not_delayed_results) = answer.results(&txid);
 
     Ok(StorageInternalizeActionResult {
         base: InternalizeActionResult { accepted: true },
@@ -1591,8 +1597,9 @@ async fn restore_inputs_to_spendable(
 /// Synchronously broadcast a held presentation (a new row of this user
 /// with no checked proof and no recorded take) once to each named
 /// instance, and classify the answer (DECISIONS 29.1; readings 10 and 11
-/// of section 30). Returns the classification and the result of the
-/// status write after the post, which is never the call's error.
+/// of section 30). Returns the classification, which the call then holds to
+/// what the store says (`internalize_answer::as_the_store_holds`), and the
+/// result of the status write after the post, which is never the call's error.
 ///
 /// Posts the already-validated AtomicBEEF as-is (the reference's "Skip
 /// looking up txids and building an aggregate beef, just this one txid and
@@ -1601,15 +1608,16 @@ async fn restore_inputs_to_spendable(
 ///
 /// - TAKEN: an instance's answer is a node's word (an "already known" ack of
 ///   an explorer included), or the status sources hold it after a refusal. The take is written as
-///   [`record_door_take`] writes it; the answer is `DoorAnswer::Taken`.
+///   [`record_door_take`] writes it; the answer is `ReceivedAnswer::Taken`,
+///   and held where that write failed: the store does not count the payment.
 /// - RECEIVED BY A BROADCASTER, no node's word beside it: recorded, and the
-///   payment is held (`TakeApplied::Short`), the answer `DoorAnswer::Held`.
+///   payment is held (`TakeApplied::Short`), the answer `ReceivedAnswer::Held`.
 /// - TAKEN BY NOBODY (every refusal, a double-spend word named or not, an
 ///   orphan-mempool hold, a transient word, no broadcaster reached, no
 ///   services configured): a hint (bsv-stack-lean #66). Each instance's
 ///   words go on the request's history (`record_door_post_hint`), a
 ///   competitor named is queued for a proof ask, nothing is undone, the
-///   row stays `sending`, and the answer is `DoorAnswer::Held` with the
+///   row stays `sending`, and the answer is `ReceivedAnswer::Held` with the
 ///   review status of reading 10. Unlike the reference (ts-stack@11faa7d1
 ///   `internalizeActionCore.ts:958-968`) no input is restored and no
 ///   `failed` is written on a broadcaster's word.
@@ -1623,7 +1631,7 @@ async fn broadcast_new_internalized_req(
     atomic_beef: &[u8],
     check: &super::competitor_proof::CompetitorCheck,
     (user, own_request): (i64, bool),
-) -> (DoorAnswer, Result<()>) {
+) -> (ReceivedAnswer, Result<()>) {
     // The services the door decided its guard with, never read again here,
     // and that guard.
     let (services, own) = match services {
@@ -1648,7 +1656,7 @@ async fn broadcast_new_internalized_req(
                     &[],
                 )
                 .await;
-            return (DoorAnswer::no_answer(), written);
+            return (ReceivedAnswer::no_answer(), written);
         }
     };
 
@@ -1674,7 +1682,7 @@ async fn broadcast_new_internalized_req(
     };
     let ((answer, alive), back) = crate::storage::door_wait::apart(asked).await;
     if let Err(e) = back {
-        return (DoorAnswer::no_answer(), Err(e));
+        return (ReceivedAnswer::no_answer(), Err(e));
     }
     let results_vec = match answer {
         Ok(r) => r,
@@ -1698,7 +1706,7 @@ async fn broadcast_new_internalized_req(
                 error = %e,
                 "internalize: transient broadcast error — req stays 'unsent', send_waiting will retry"
             );
-            return (DoorAnswer::no_answer(), written);
+            return (ReceivedAnswer::no_answer(), written);
         }
     };
 
@@ -1736,7 +1744,7 @@ async fn broadcast_new_internalized_req(
             "internalize: broadcast drew no accepting word: a hint; the transaction stays held"
         );
         return (
-            DoorAnswer::Held {
+            ReceivedAnswer::Held {
                 status,
                 competitors,
             },
@@ -1767,14 +1775,14 @@ async fn broadcast_new_internalized_req(
                     &[],
                 )
                 .await;
-            (DoorAnswer::no_answer(), written)
+            (ReceivedAnswer::no_answer(), written)
         }
         Ok(super::competitor_proof::TakeApplied::Refused { competitor }) => {
-            (DoorAnswer::Refuted { competitor }, Ok(()))
+            (ReceivedAnswer::Refuted { competitor }, Ok(()))
         }
-        Ok(super::competitor_proof::TakeApplied::Applied) => (DoorAnswer::Taken, Ok(())),
-        Ok(super::competitor_proof::TakeApplied::Withheld) => (DoorAnswer::no_answer(), Ok(())),
-        Err(e) => (DoorAnswer::Taken, Err(e)),
+        Ok(super::competitor_proof::TakeApplied::Applied) => (ReceivedAnswer::Taken, Ok(())),
+        Ok(super::competitor_proof::TakeApplied::Withheld) => (ReceivedAnswer::no_answer(), Ok(())),
+        Err(e) => (ReceivedAnswer::no_answer(), Err(e)),
     }
 }
 
@@ -1789,12 +1797,12 @@ async fn ask_of_held(
     services: &dyn crate::services::WalletServices,
     txid: &str,
     check: &super::competitor_proof::CompetitorCheck,
-) -> DoorAnswer {
+) -> ReceivedAnswer {
     let read = super::process_action::reconcile_tx_status_via_services(services, txid);
     let asked = storage.repeat_asks().said_of(txid, read);
     let (said, back) = crate::storage::door_wait::apart(asked).await;
     if !said.is_alive() {
-        return DoorAnswer::no_answer();
+        return ReceivedAnswer::no_answer();
     }
     let source = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
     let taken = match back {
@@ -1803,9 +1811,9 @@ async fn ask_of_held(
     };
     use super::competitor_proof::TakeApplied;
     match taken {
-        Ok(TakeApplied::Applied) => DoorAnswer::Taken,
-        Ok(TakeApplied::Refused { competitor }) => DoorAnswer::Refuted { competitor },
-        Ok(TakeApplied::Short | TakeApplied::Withheld) => DoorAnswer::no_answer(),
+        Ok(TakeApplied::Applied) => ReceivedAnswer::Taken,
+        Ok(TakeApplied::Refused { competitor }) => ReceivedAnswer::Refuted { competitor },
+        Ok(TakeApplied::Short | TakeApplied::Withheld) => ReceivedAnswer::no_answer(),
         Err(e) => {
             // Not counted, and answered so: a later word takes it.
             tracing::warn!(
@@ -1814,7 +1822,7 @@ async fn ask_of_held(
                 marker = "held_payment_take_not_written",
                 "internalize: a status source holds the payment and the take was not written: it is held"
             );
-            DoorAnswer::no_answer()
+            ReceivedAnswer::no_answer()
         }
     }
 }

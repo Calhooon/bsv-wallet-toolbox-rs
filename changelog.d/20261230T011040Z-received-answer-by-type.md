@@ -1,0 +1,10 @@
+### Changed
+
+- `internalizeAction` answers `accepted` for a received payment only where the store then holds it as taken, and a host that calls the storage trait's `internalize_action` itself reads by type whether the payment was taken, is held or is refuted.
+  - The answer is read from the store once the call's last write is over. A payment the store holds, in no balance and offered to no action, is refused as every held payment is: `sending`, with `serviceError`, or with `doubleSpend` naming the transaction whose checked proof stands beside it. Where the store's state cannot be read the payment is held too.
+  - `Wallet::internalize_action` reads its storage's answer by the call below, over a local store and a remote one, so an answer it cannot read (a status it does not know, a result for another transaction, a review with no send result) is refused as held, `sending`.
+  - `StorageInternalizeActionResult::answer()` is new and returns a `ReceivedAnswer`: `Taken`; `Held { status, competitors }`, with the review status and the transactions named as spending the same coin; or `Refuted { competitor }`, where another transaction's checked proof stands against the payment. It reads `send_with_results` and `not_delayed_results` alone, so it answers the same for a result a remote store sent.
+  - It says `Taken` only for what a take is written as. A status it does not know, a result for another transaction, several results, or a review with no send result is `Held`.
+  - The form of the storage wire is as it was. Where a payment stands later is `received_standing`'s to say.
+  - Hosts: a call that answered `accepted` where the store held the payment now answers the review-actions refusal a held payment gets (`Error::ReviewActions`); present it again, or let the monitor take it.
+  - Hosts: on the storage trait read the call, not `accepted`: `accepted` is the wire's constant, `true` for a held and a refuted payment too. `satoshis` is the presentation's amount, in no balance until the payment is taken. `ReceivedAnswer` is `#[non_exhaustive]`: a `match` on it has a `_` arm, and nothing but `Taken` hands over goods.

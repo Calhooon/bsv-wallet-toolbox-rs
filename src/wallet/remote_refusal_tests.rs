@@ -70,6 +70,8 @@ pub(super) struct Server {
     drafted: Mutex<Option<ChangeDraft>>,
     /// What is changed of each answer to `processAction` that is no error.
     processed: Mutex<Option<ChangeDraft>>,
+    /// What is changed of each answer to `internalizeAction` that is no error.
+    pub(super) internalized: Mutex<Option<ChangeDraft>>,
     /// `abortAction` answers a fault and the store is not asked.
     aborts_fail: Mutex<bool>,
     calls: Mutex<Vec<String>>,
@@ -179,6 +181,15 @@ impl Server {
                 self.signed.lock().unwrap().extend(args.raw_tx.clone());
                 let mut answer = answered(store.process_action(&auth(), args).await, form);
                 let change = self.processed.lock().unwrap();
+                if let (Some(change), Some(result)) = (change.as_ref(), answer.get_mut("result")) {
+                    change(result);
+                }
+                answer
+            }
+            "internalizeAction" => {
+                let done = store.internalize_action(&auth(), read(&params[1])).await;
+                let mut answer = answered(done, form);
+                let change = self.internalized.lock().unwrap();
                 if let (Some(change), Some(result)) = (change.as_ref(), answer.get_mut("result")) {
                     change(result);
                 }
@@ -402,6 +413,7 @@ pub(super) async fn served(
         ahead: Mutex::default(),
         drafted: Mutex::default(),
         processed: Mutex::default(),
+        internalized: Mutex::default(),
         aborts_fail: Mutex::default(),
         calls: Mutex::default(),
         signed: Mutex::default(),

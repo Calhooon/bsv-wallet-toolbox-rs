@@ -423,22 +423,28 @@ pub enum ReviewActionResultStatus {
     InvalidTx,
 }
 
-/// Result from internalizeAction with storage-specific details.
+/// Result from internalizeAction with storage-specific details. Whether the
+/// payment was taken, is held or is refuted is [`Self::answer`]'s to say.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageInternalizeActionResult {
-    /// Base result from SDK.
+    /// The SDK's result. `accepted` is the wire's constant, `true` for every
+    /// presentation the store answered, a held or a refuted one too, and never
+    /// the verdict: the verdict is [`Self::answer`].
     #[serde(flatten)]
     pub base: InternalizeActionResult,
     /// True if internalizing outputs on an existing transaction.
     pub is_merge: bool,
     /// TXID of the transaction being internalized.
     pub txid: String,
-    /// Net change in balance for user.
+    /// The presentation's amount: what it adds to the user's balance once the
+    /// payment is taken, and counted in no balance until then.
     pub satoshis: i64,
-    /// SendWith results if applicable.
+    /// One result of the payment where it was not taken: `sending`, held, or
+    /// `failed`, refuted. Read by [`Self::answer`].
     pub send_with_results: Option<Vec<SendWithResult>>,
-    /// Review results if non-delayed broadcast.
+    /// The review of such a payment: why it was not taken, and the
+    /// competitors named. Read by [`Self::answer`].
     pub not_delayed_results: Option<Vec<ReviewActionResult>>,
 }
 

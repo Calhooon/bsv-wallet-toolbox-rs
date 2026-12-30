@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::traits::{ReviewActionResultStatus, SendWithResult, StorageInternalizeActionResult};
+
 /// When a received payment is counted, and when any action may spend it
 /// (`WalletOptions`' `received_take`). Until it is counted it is held:
 /// `sending`, in no balance and no list, and not offered. No value takes one
@@ -203,5 +205,293 @@ impl ReceivedWord {
             Self::Node => "a node holds it",
             Self::CheckedProof => "it is mined and its proof is checked",
         }
+    }
+}
+
+/// What a store's `internalize_action` answered of the payment presented to
+/// it ([`StorageInternalizeActionResult::answer`]). Goods are handed over on
+/// [`Self::Taken`] alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReceivedAnswer {
+    /// The payment was taken: it is counted and listed.
+    Taken,
+    /// It is not counted. As this crate's store answers it, it is valid and
+    /// kept, and a later word takes it with nothing asked of the payer. An
+    /// answer the call cannot read is held too.
+    Held {
+        /// What the broadcasters said, as the answer's review has it;
+        /// `ServiceError` where the answer carries no review of the payment.
+        status: ReviewActionResultStatus,
+        /// The transactions named as spending a coin it spends, by txid.
+        competitors: Vec<String>,
+    },
+    /// The checked proof of another transaction that spends a coin it spends
+    /// stands against it.
+    Refuted {
+        /// That transaction's txid, where the answer names one.
+        competitor: Option<String>,
+    },
+}
+
+/// The word of a send result: the one place its status string is read. Of
+/// several, the greatest is what they say together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Sends {
+    Unproven,
+    Sending,
+    Failed,
+    /// A word this crate does not know.
+    Unknown,
+}
+
+impl SendWithResult {
+    pub(crate) fn word(&self) -> Sends {
+        match self.status.as_str() {
+            "unproven" => Sends::Unproven,
+            "sending" => Sends::Sending,
+            "failed" => Sends::Failed,
+            _ => Sends::Unknown,
+        }
+    }
+}
+
+impl StorageInternalizeActionResult {
+    /// WHAT HAPPENED TO THE PAYMENT: taken, held or refuted. It reads
+    /// `send_with_results` and `not_delayed_results` alone, so a result that
+    /// crossed the storage wire answers as it did where it was made.
+    ///
+    /// It answers [`ReceivedAnswer::Taken`] only for what a take is written
+    /// as: no send result and no review, or one send result, `unproven`, and
+    /// at most one review, `success`, both of this payment. Anything it cannot
+    /// read (a word it does not know, a result for another transaction, more
+    /// than one, a review with no send result) is [`ReceivedAnswer::Held`].
+    ///
+    /// It is what the call answered, and a local store answers a received
+    /// payment as taken only where it holds it as taken once the call's last
+    /// write is over. Where the store stands since is
+    /// `WalletStorageReader::received_standing`'s to say.
+    pub fn answer(&self) -> ReceivedAnswer {
+        use ReviewActionResultStatus::{DoubleSpend, ServiceError, Success};
+        let sends = self.send_with_results.as_deref().unwrap_or_default();
+        let reviews = self.not_delayed_results.as_deref().unwrap_or_default();
+        let one = matches!(sends, [one] if one.txid == self.txid);
+        let review = reviews.iter().find(|r| r.txid == self.txid);
+        let status = review.map(|r| r.status);
+        let named = review.and_then(|r| r.competing_txs.as_deref());
+        let named = named.unwrap_or_default();
+        match (self.sends(), reviews) {
+            (Sends::Unproven, []) if one || sends.is_empty() => ReceivedAnswer::Taken,
+            (Sends::Unproven, [_]) if one && status == Some(Success) && named.is_empty() => {
+                ReceivedAnswer::Taken
+            }
+            (Sends::Failed, [_]) if one && status == Some(DoubleSpend) && named.len() <= 1 => {
+                ReceivedAnswer::Refuted {
+                    competitor: named.first().cloned(),
+                }
+            }
+            _ => ReceivedAnswer::Held {
+                status: status.unwrap_or(ServiceError),
+                competitors: named.to_vec(),
+            },
+        }
+    }
+
+    /// What the send results say together, whichever transactions they name;
+    /// `Unproven` where there is none.
+    pub(crate) fn sends(&self) -> Sends {
+        let sends = self.send_with_results.iter().flatten();
+        sends
+            .map(SendWithResult::word)
+            .max()
+            .unwrap_or(Sends::Unproven)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::ReviewActionResult;
+    use bsv_rs::wallet::InternalizeActionResult;
+    use ReviewActionResultStatus::{DoubleSpend, InvalidTx, ServiceError, Success};
+
+    fn result(
+        send_with_results: Option<Vec<SendWithResult>>,
+        not_delayed_results: Option<Vec<ReviewActionResult>>,
+    ) -> StorageInternalizeActionResult {
+        StorageInternalizeActionResult {
+            base: InternalizeActionResult { accepted: true },
+            is_merge: false,
+            txid: "aa".to_string(),
+            satoshis: 1,
+            send_with_results,
+            not_delayed_results,
+        }
+    }
+
+    fn send(txid: &str, status: &str) -> SendWithResult {
+        SendWithResult {
+            txid: txid.to_string(),
+            status: status.to_string(),
+        }
+    }
+
+    fn review(
+        txid: &str,
+        status: ReviewActionResultStatus,
+        named: Option<&[&str]>,
+    ) -> ReviewActionResult {
+        ReviewActionResult {
+            txid: txid.to_string(),
+            status,
+            competing_txs: named.map(|n| n.iter().map(|c| c.to_string()).collect()),
+            competing_beef: None,
+        }
+    }
+
+    fn held(status: ReviewActionResultStatus, competitors: &[&str]) -> ReceivedAnswer {
+        ReceivedAnswer::Held {
+            status,
+            competitors: competitors.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// The fields a take is written as, whole: an absent list and an empty one
+    /// say the same.
+    fn takes() -> Vec<String> {
+        let sent = || Some(vec![send("aa", "unproven")]);
+        let mut takes = Vec::new();
+        for reviews in [None, Some(vec![])] {
+            for sends in [None, Some(vec![]), sent()] {
+                takes.push(format!("{:?}", result(sends, reviews.clone())));
+            }
+        }
+        for named in [None, Some(&[][..])] {
+            let reviews = Some(vec![review("aa", Success, named)]);
+            takes.push(format!("{:?}", result(sent(), reviews)));
+        }
+        takes
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_held_and_says_under_which_status() {
+        let one = |status| Some(vec![send("aa", status)]);
+        let says = |status| Some(vec![review("aa", status, None)]);
+        let cases = [
+            // A word not known, or none.
+            (one("mined"), None, held(ServiceError, &[])),
+            (one(""), says(Success), held(Success, &[])),
+            (one("Unproven"), None, held(ServiceError, &[])),
+            // A result for another transaction, alone or beside.
+            (
+                Some(vec![send("bb", "unproven")]),
+                None,
+                held(ServiceError, &[]),
+            ),
+            (
+                Some(vec![send("bb", "failed")]),
+                says(DoubleSpend),
+                held(DoubleSpend, &[]),
+            ),
+            (
+                one("unproven"),
+                Some(vec![review("bb", Success, None)]),
+                held(ServiceError, &[]),
+            ),
+            // Several results.
+            (
+                Some(vec![send("aa", "unproven"), send("aa", "unproven")]),
+                None,
+                held(ServiceError, &[]),
+            ),
+            (
+                one("unproven"),
+                Some(vec![
+                    review("aa", Success, None),
+                    review("aa", Success, None),
+                ]),
+                held(Success, &[]),
+            ),
+            // A review with no send result.
+            (None, says(InvalidTx), held(InvalidTx, &[])),
+            (None, says(Success), held(Success, &[])),
+            // The two fields disagree.
+            (one("unproven"), says(DoubleSpend), held(DoubleSpend, &[])),
+            (
+                one("unproven"),
+                Some(vec![review("aa", Success, Some(&["cc"]))]),
+                held(Success, &["cc"]),
+            ),
+            // `failed` on anything but one competitor's proof.
+            (one("failed"), None, held(ServiceError, &[])),
+            (one("failed"), says(InvalidTx), held(InvalidTx, &[])),
+            (
+                one("failed"),
+                Some(vec![review("aa", DoubleSpend, Some(&["cc", "dd"]))]),
+                held(DoubleSpend, &["cc", "dd"]),
+            ),
+        ];
+        for (sends, reviews, answer) in cases {
+            let result = result(sends, reviews);
+            assert_eq!(result.answer(), answer, "{result:?}");
+        }
+    }
+
+    /// Results of made-up fields, from a fixed seed; each kind comes up.
+    #[test]
+    fn over_made_up_fields_it_says_taken_only_for_what_a_take_is_written_as() {
+        const RESULTS: u32 = 20_000;
+        let mut state = 0x1010_u64;
+        // splitmix64
+        let mut below = |n: usize| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let of = u64::try_from(n).unwrap();
+            usize::try_from((z ^ (z >> 31)) % of).unwrap()
+        };
+        let txids = ["aa", "aa", "aa", "bb", "AA", ""];
+        let words = [
+            "unproven",
+            "unproven",
+            "sending",
+            "failed",
+            "",
+            "mined",
+            "UNPROVEN",
+            " unproven",
+            "\u{0}",
+            "caf\u{e9}",
+        ];
+        let statuses = [Success, DoubleSpend, ServiceError, InvalidTx];
+        let named: [Option<&[&str]>; 5] =
+            [None, None, Some(&[]), Some(&["cc"]), Some(&["cc", "dd"])];
+        let takes = takes();
+        let mut seen = [0_u32; 3];
+        for _ in 0..RESULTS {
+            let sends = (below(4) > 0).then(|| {
+                let of = [0, 1, 1, 1, 2, 3][below(6)];
+                let each = (0..of).map(|_| send(txids[below(6)], words[below(10)]));
+                each.collect::<Vec<_>>()
+            });
+            let reviews = (below(4) > 0).then(|| {
+                let of = [0, 1, 1, 1, 2, 3][below(6)];
+                let each =
+                    (0..of).map(|_| review(txids[below(6)], statuses[below(4)], named[below(5)]));
+                each.collect::<Vec<_>>()
+            });
+            let result = result(sends, reviews);
+            let answer = result.answer();
+            let is_a_take = takes.contains(&format!("{result:?}"));
+            assert_eq!(answer == ReceivedAnswer::Taken, is_a_take, "{result:?}");
+            seen[match answer {
+                ReceivedAnswer::Taken => 0,
+                ReceivedAnswer::Held { .. } => 1,
+                ReceivedAnswer::Refuted { .. } => 2,
+            }] += 1;
+        }
+        println!("taken, held, refuted of {RESULTS}: {seen:?}");
+        assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
     }
 }

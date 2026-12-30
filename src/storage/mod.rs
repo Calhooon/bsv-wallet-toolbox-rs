@@ -85,9 +85,10 @@ pub use host_post::HostPost;
 pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use in_flight::{Own, PostsInFlight};
+pub(crate) use received::Sends;
 pub use received::{
-    ReceivedPayment, ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait,
-    ReceivedWord,
+    ReceivedAnswer, ReceivedPayment, ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake,
+    ReceivedWait, ReceivedWord,
 };
 pub use traits::*;
 
