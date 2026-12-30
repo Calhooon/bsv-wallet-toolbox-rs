@@ -15,7 +15,10 @@ mod ended_parent;
 mod roads;
 #[path = "common/standing.rs"]
 mod standing;
+#[path = "common/warnings.rs"]
+mod warnings;
 
+use bsv_wallet_toolbox_rs::MonitorStorage;
 use ended_parent::*;
 use roads::*;
 
@@ -109,4 +112,33 @@ async fn what_waits_is_its_hosts_to_abort() {
             close(run.store).await;
         }
     }
+}
+
+/// Of two actions left over C, the first does not read: it is left, named
+/// once, and the other one is ended.
+#[tokio::test]
+async fn one_that_does_not_read_stops_no_other() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    for coin in [KEPT, OF_C] {
+        let args = args(SMALL, false, true, true);
+        let made = run.offering(args, &[coin], &[]).await;
+        assert!(made.txid.is_some());
+    }
+    // With no request of P the review comes to them by their bundles alone.
+    let damage = "DELETE FROM proven_tx_reqs \
+                  WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = 2); \
+                  UPDATE transactions SET status = 'failed' WHERE transaction_id = 2; \
+                  UPDATE transactions SET raw_tx = 7 WHERE transaction_id = 5;";
+    write_in(&file, damage).await;
+    MonitorStorage::review_status(&run.store).await.unwrap();
+    let stands = "T1 sending/unsent holds C.1; T2 failed/invalid holds nothing";
+    assert_eq!(run.stands().await, stands);
+    let named = heard.with("unsent_over_failed_left_unread");
+    assert!(
+        named.len() == 1 && named[0].contains("the action 5 is left"),
+        "{named:?}"
+    );
+    close(run.store).await;
 }
