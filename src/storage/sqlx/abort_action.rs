@@ -197,7 +197,12 @@ pub(crate) async fn abort_on(
         }
     }
 
-    decide_and_abort(storage, db_tx, &tx, reference, by).await
+    #[cfg(any(test, feature = "bench-support"))]
+    let asked = abort_verdict(storage, user_id, reference).await;
+    let answer = decide_and_abort(storage, db_tx, &tx, reference, by).await;
+    #[cfg(any(test, feature = "bench-support"))]
+    verdict_check::the_answer_is(storage, user_id, reference, asked, &answer).await;
+    answer
 }
 
 /// The decision on `tx`, and the abort it opens, in the write `db_tx`.
@@ -285,7 +290,10 @@ pub(super) async fn abort_verdict_on(
 /// transaction, so every table is read as of one moment; it takes no write
 /// lock and waits for no writer. The answer is of that moment: the abort
 /// decides again in its own write.
-#[expect(dead_code, reason = "the read that tells a person asks it (#1094)")]
+#[cfg_attr(
+    not(any(test, feature = "bench-support")),
+    expect(dead_code, reason = "the read that tells a person asks it (#1094)")
+)]
 // Not a write: the pool's connections are `query_only`.
 #[allow(clippy::disallowed_methods)]
 pub(super) async fn abort_verdict(
@@ -920,6 +928,14 @@ async fn schedule_lost(storage: &StorageSqlx, lost: &[(i64, Lost)]) {
 #[cfg(test)]
 #[path = "../../../tests/common/with_and_without.rs"]
 mod with_and_without;
+
+#[cfg(test)]
+#[path = "abort_verdict_tests.rs"]
+mod verdict_tests;
+
+#[cfg(any(test, feature = "bench-support"))]
+#[path = "abort_verdict_check.rs"]
+mod verdict_check;
 
 #[cfg(test)]
 mod tests {
