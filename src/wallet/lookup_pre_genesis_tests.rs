@@ -16,11 +16,13 @@ const KEPT: Answer = Some(true);
 const DROPPED: Answer = Some(false);
 const DECLINED: Answer = None;
 
-/// A transaction locked by `OP_EQUAL`, one a `lock_time`.
+/// A transaction locked by `OP_EQUAL`, one a `lock_time`. Each spends an
+/// outside coin of its own, so two of them in a BEEF spend no coin twice.
 fn coin(lock_time: u32) -> Transaction {
     let mut tx = transaction(LockingScript::from_hex("87").unwrap());
     tx.set_lock_time(lock_time);
     tx.inputs_mut()[0].sequence = u32::MAX;
+    tx.inputs_mut()[0].source_output_index = lock_time;
     tx
 }
 
@@ -125,10 +127,10 @@ async fn a_parent_that_names_no_bump_has_the_height_of_the_bump_that_carries_it(
     assert_eq!(at_the_line(shape).await, THE_LINE);
 }
 
-/// The earliest BUMP on the wire gives the height, whichever BUMP the
-/// parent's entry names.
+/// The last BUMP on the wire gives the height, as bsv-rs's reader takes it,
+/// whichever BUMP the parent's entry names.
 #[tokio::test]
-async fn a_parent_in_two_bumps_has_the_height_of_the_earliest() {
+async fn a_parent_in_two_bumps_has_the_height_of_the_last() {
     let parent = coin(0);
     let token = token_over(&[&parent]).await;
     for named in [0, 1] {
@@ -138,7 +140,7 @@ async fn a_parent_in_two_bumps_has_the_height_of_the_earliest() {
             } else {
                 genesis - 1
             };
-            let bumps = [(&parent, height), (&parent, other)];
+            let bumps = [(&parent, other), (&parent, height)];
             let entries = [(&parent, Some(named)), (&token, None)];
             wire(&token, &bumps, &entries)
         };
@@ -225,6 +227,8 @@ async fn a_pre_genesis_coin_is_answered_before_a_spend_past_the_work_budget() {
         fits += 1;
         assert!(fits < 1024, "one input's spend never fit");
     }
+    let two = answer_under(spending(&late, 2).await, fits).await;
+    assert!(two.is_err(), "two inputs' spend fits");
     let (e, l) = ((&early, Some(0)), (&late, Some(1)));
     let (c, o, t) = ((&costly, None), (&old, None), (&token, None));
     let mut answers = Vec::new();
@@ -235,10 +239,49 @@ async fn a_pre_genesis_coin_is_answered_before_a_spend_past_the_work_budget() {
             [e, c, o, l, t], // the costly spend held for its parent: the old coin first
             [l, o, c, e, t], // the old coin's held for its parent: the costly spend first
         ] {
-            let output = wire(&token, &[(&early, height), (&late, HEIGHT)], &entries);
-            let kept = answer_under(output, fits).await;
+            let bumps = [(&early, height), (&late, HEIGHT)];
+            if height == genesis {
+                // Nothing but the budget stands against the shape.
+                let ample = answer_under(wire(&token, &bumps, &entries), u64::MAX).await;
+                assert_eq!(ample.unwrap(), 1);
+            }
+            let kept = answer_under(wire(&token, &bumps, &entries), fits).await;
             answers.push(kept.ok().map(|kept| kept == 1));
         }
     }
     assert_eq!(answers, [[DROPPED; 4], [DECLINED; 4]].concat());
+}
+
+/// One coin is spent once in a BEEF: with two proven transactions that spend
+/// the same coin it is no evidence, in either order; with a coin each it is.
+#[tokio::test]
+async fn a_beef_that_spends_one_coin_twice_is_dropped() {
+    let one = coin(1);
+    for (outside, answered) in [(1, DROPPED), (2, KEPT)] {
+        let mut other = coin(2);
+        other.inputs_mut()[0].source_output_index = outside;
+        let token = token_over(&[&one, &other]).await;
+        let bumps = [(&one, HEIGHT), (&other, HEIGHT + 1)];
+        let (a, b, t) = ((&one, Some(0)), (&other, Some(1)), (&token, None));
+        for entries in [[a, b, t], [b, a, t]] {
+            let output = wire(&token, &bumps, &entries);
+            assert_eq!(answer(output, &ChainParams::mainnet()).await, answered);
+        }
+    }
+}
+
+/// The same where one of the two is not proven: whichever stands first.
+#[tokio::test]
+async fn a_beef_that_spends_one_coin_twice_is_dropped_where_one_spender_is_unproven() {
+    let maker = coin(0);
+    let bare = spender(&[(&maker, 0)]);
+    let mut mined = bare.clone();
+    mined.set_lock_time(1);
+    let token = token_over(&[&bare, &mined]).await;
+    let bumps = [(&maker, HEIGHT), (&mined, HEIGHT + 1)];
+    let (m, b, p) = ((&maker, Some(0)), (&bare, None), (&mined, Some(1)));
+    for entries in [[m, b, p, (&token, None)], [m, p, b, (&token, None)]] {
+        let output = wire(&token, &bumps, &entries);
+        assert_eq!(answer(output, &ChainParams::mainnet()).await, DROPPED);
+    }
 }
