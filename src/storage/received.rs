@@ -39,10 +39,10 @@ pub enum ReceivedTake {
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedState {
     /// Valid and kept, and not counted yet: a later word takes it, with
-    /// nothing asked of the payer.
+    /// nothing asked of the payer. So is one the store holds back, whatever
+    /// word it stands on ([`ReceivedWait::Withheld`]).
     Held,
-    /// Counted in the balance and listed, but where the store holds its coins
-    /// back ([`ReceivedWait::Withheld`]).
+    /// Counted in the balance and listed.
     Taken,
     /// Over: another transaction took its coins, or no node ever had it.
     Ended,
@@ -128,9 +128,9 @@ pub enum ReceivedWait {
     /// and out of the list, those kept in a basket too: another transaction
     /// of the wallet that stands spends a coin that it spends, or that a
     /// payment it is built on spends, so one of the two is lost; or a payment
-    /// it is built on is over. Of received payments that spend one coin the
-    /// one a node had first is offered and the later ones wait; an action of
-    /// the wallet's own is offered ahead of them. It is offered once the
+    /// it is built on is over. Of those that spend one coin the one an action
+    /// of the wallet is built on already is offered, then an action of the
+    /// wallet's own, then the payment a node had first. It is offered once the
     /// other ends or its own proof completes it.
     Withheld,
     /// It is over ([`ReceivedState::Ended`]).
@@ -219,12 +219,12 @@ impl ReceivedWord {
 #[non_exhaustive]
 pub enum ReceivedAnswer {
     /// The payment was taken (`unproven`, or no send result): it is counted
-    /// and listed, but where another transaction the wallet holds spends a
-    /// coin that it spends and stands ahead of it. That one's coins are held
-    /// back, which `received_standing` says ([`ReceivedWait::Withheld`]) and
-    /// this answer does not.
+    /// and listed.
     Taken,
-    /// It is not counted (`sending`). As this crate's store answers it, it is
+    /// It is not counted (`sending`). Beside another transaction of the wallet
+    /// that spends a coin it spends and is offered in its place it is held on
+    /// `DoubleSpend`, by that one's txid, though a node has it: it is taken
+    /// once that one ends or its own proof is checked. As this crate's store answers it, it is
     /// valid and kept, and a later word takes it with nothing asked of the
     /// payer. An answer the call cannot read is held too.
     Held {

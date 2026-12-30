@@ -441,7 +441,8 @@ async fn ahead_of(road: Road, least: ReceivedTake) -> (World, InternalizeActionA
             let from = World::over(store, root, paid, posts, statuses, ReceivedTake::Node).await;
             answered(&from, &args).await;
             w.brought_by_a_sync(&from).await;
-            assert_eq!(stands(&w).await, Some((Taken, NoBroadcaster)));
+            // The mined one has its coin.
+            assert_eq!(stands(&w).await, Some((Held, NoBroadcaster)));
         }
     }
     (w, args, named)

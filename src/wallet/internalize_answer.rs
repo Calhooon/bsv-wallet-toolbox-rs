@@ -166,8 +166,19 @@ pub(crate) fn message(sentence: &str, lines: &[String]) -> String {
 /// What a held payment's answer says beside the reference's sentence: that it
 /// is valid and held, on which word it stands (left out where the store does
 /// not say), what takes it (`least`, the host's), and that nothing is left to
-/// the payer.
-pub(crate) fn held_sentence(word: Option<ReceivedWord>, least: ReceivedTake) -> String {
+/// the payer. Of one that waits beside another that spends a coin it spends
+/// (`beside_another`) it says that instead: no node's word takes it.
+pub(crate) fn held_sentence(
+    word: Option<ReceivedWord>,
+    least: ReceivedTake,
+    beside_another: bool,
+) -> String {
+    if beside_another {
+        return "The payment is valid and held: another transaction that spends a coin it \
+                spends is counted in its place. It will be counted once that one ends or its \
+                own proof is checked; the payer has nothing more to do."
+            .to_string();
+    }
     let on = word.map_or(String::new(), |word| format!(": {}", word.said()));
     let sending = match word {
         Some(ReceivedWord::Node | ReceivedWord::CheckedProof) => "",
