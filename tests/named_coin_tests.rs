@@ -284,6 +284,49 @@ async fn a_coin_of_what_stands_on_an_ended_payment_is_refused_with_a_row_or_with
     all_say(&basket, WAITS);
 }
 
+/// A payment that waits beside another of its coin and is built on one that
+/// ended: left out of every pick, and named, one refusal, that of a coin that
+/// waits. It stays while either reason stands.
+#[tokio::test]
+async fn a_coin_that_waits_and_stands_on_an_ended_payment_has_one_refusal() {
+    let mut scene = Scene::new().await;
+    let ended = scene.received(&[2], &[]).await;
+    scene.ends(ended).await;
+    let ahead = scene.received(&[1], &[]).await;
+    scene.node_word(ahead, 0).await;
+    let both = scene.received(&[1], &[ended]).await;
+    scene.node_word(both, 1).await;
+    for only_on_the_ended in [false, true] {
+        if only_on_the_ended {
+            scene.ends(ahead).await;
+        }
+        let offered: &[usize] = if only_on_the_ended { &[] } else { &[ahead] };
+        assert_eq!(scene.taken(true).await, which(offered));
+        let (txid, beef) = (scene.txid(both), scene.bundle(both));
+        let said = naming(&scene, &txid, 1, Some(&beef)).await;
+        all_say(&said, WAITS);
+        assert!(!said.concat().contains(ENDED), "{said:#?}");
+        // Its own coin, which an action must spend.
+        let coin = "SELECT output_id FROM outputs o JOIN transactions t USING (transaction_id) \
+                    WHERE t.txid = ? AND o.vout = 0";
+        let coin = sqlx::query_scalar(coin).bind(&txid);
+        let coin: i64 = coin.fetch_one(scene.store.pool()).await.unwrap();
+        for (_, no_send, sign, _) in CALLS {
+            let args = payment_of(300, no_send, sign);
+            let made = scene
+                .w
+                .create_action_offering(args, APP, &[coin], &[coin])
+                .await;
+            let refused = made.unwrap_err().to_string();
+            println!("  must spend: {refused}");
+            assert!(
+                refused.contains(WAITS) && !refused.contains(ENDED),
+                "{refused}"
+            );
+        }
+    }
+}
+
 /// A payment that ended beside another of its coin, and whose proof the store
 /// checked since, one it keeps until it is as deep as it asks: its output is
 /// given from the check on, with no wait for the depth.
