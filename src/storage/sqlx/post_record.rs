@@ -77,10 +77,14 @@
 //! this process's, one store a file a process; after a kill only DIRTY is
 //! left, which the next solo post settles.
 //!
+//! ONE SERVICE, ONE BROADCASTER, whatever name it was kept under: an untagged
+//! build from before `2420f3db` used two (`Posts::one_a_service`). That read
+//! alone asks a time, to tell which of the two words is the later.
+//!
 //! FOR A READER ALONE, two times are kept beside them: when the last start
 //! was written, and when each word was. By DIRTY (`PostRecord::unreported`)
 //! and these a host tells the words of the last post from those of one
-//! before it. No rule reads a time.
+//! before it. No other rule reads a time.
 //!
 //! ANOTHER PROCESS ON THE FILE (a second open of it is one too) reads the
 //! mark on disk and nothing of what is in flight here. From the commit of a
@@ -196,7 +200,7 @@ struct Word {
     answer: Option<String>,
     /// One that does not is holding.
     keeps_nothing: bool,
-    /// When it was recorded; for a reader, no rule here asks it.
+    /// When it was recorded; for a reader, and for [`Posts::one_a_service`].
     at: Option<DateTime<Utc>>,
 }
 
@@ -205,7 +209,8 @@ struct Word {
 struct Posts {
     /// A post was written as leaving and no solo post has reported since.
     dirty: bool,
-    /// When the last start was written; for a reader, no rule here asks it.
+    /// When the last start was written; for a reader, and for
+    /// [`Self::one_a_service`].
     started: Option<DateTime<Utc>>,
     /// Each broadcaster's word, by its name.
     words: std::collections::BTreeMap<String, Word>,
@@ -262,6 +267,43 @@ impl Posts {
             kept["startedAt"] = started.to_rfc3339().into();
         }
         history.insert(POSTS.to_string(), kept);
+    }
+
+    /// The words, one a service, each by the name it is kept under. Two names
+    /// of one service (`sent::one_service`) are one broadcaster: a build from
+    /// before `2420f3db` kept a post that erred under the collection's name
+    /// (`WhatsOnChain`) and an answer under the instance's (`WoC`). The later
+    /// word stands, but a word that is holding goes only by the report of a
+    /// solo post, as under one name: where nothing is dirty that is known of a
+    /// word no older than the last start, and of no other.
+    fn one_a_service(self) -> std::collections::BTreeMap<String, Word> {
+        let mut kept = std::collections::BTreeMap::<String, Word>::new();
+        for (name, word) in self.words {
+            let same = |of: &&String| crate::storage::sent::one_service(of, &name);
+            let Some(beside) = kept.keys().find(same).cloned() else {
+                kept.insert(name, word);
+                continue;
+            };
+            let newer = word.at > kept[&beside].at;
+            let (older, later) = if newer {
+                (&kept[&beside], &word)
+            } else {
+                (&word, &kept[&beside])
+            };
+            let solo = !self.dirty && self.started.is_some() && later.at >= self.started;
+            let stands = later.at > older.at && (!later.keeps_nothing || solo);
+            // The later word, or the one that is holding.
+            let takes = if stands || older.keeps_nothing == later.keeps_nothing {
+                newer
+            } else {
+                !word.keeps_nothing
+            };
+            if takes {
+                kept.remove(&beside);
+                kept.insert(name, word);
+            }
+        }
+        kept
     }
 
     /// The report of a post, `words`, about `txid`; `solo`: of a solo post
@@ -524,7 +566,7 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
         if let Some(posts) = posts {
             record.unreported |= posts.dirty;
             record.last_started_at = record.last_started_at.max(posts.started);
-            for (broadcaster, word) in posts.words {
+            for (broadcaster, word) in posts.one_a_service() {
                 hold(&mut words, broadcaster, word);
             }
         }
@@ -1084,6 +1126,56 @@ mod tests {
                 assert_eq!((posts.dirty, kept), (dirty, holding.clone()), "{sequence}");
             }
         }
+    }
+
+    /// A SERVICE THAT CHANGED ITS NAME IS NEVER FREER THAN ONE THAT DID NOT:
+    /// over every order of three posts, each out alone or two beside each
+    /// other, the name changed ahead of any of them, a record of two names
+    /// that keeps nothing keeps nothing under one name too.
+    #[test]
+    fn two_names_of_one_service_are_never_freer_than_one() {
+        let ours = "aa".repeat(32);
+        // Of each of the two services: not asked, refused, silent.
+        let answered = |name: &str, answer: usize| {
+            let entries = [vec![entry(&ours, "465")], vec![]];
+            (answer > 0).then(|| PostBeefResult {
+                name: name.to_string(),
+                ..word(entries[answer - 1].clone())
+            })
+        };
+        let free = |posts: Posts| {
+            let dirty = posts.dirty;
+            let words = posts.one_a_service();
+            !dirty && !words.is_empty() && words.values().all(|word| word.keeps_nothing)
+        };
+        let (mut both, mut closed) = (0, 0);
+        for sequence in 0..18usize.pow(3) * 4 {
+            let (order, changed) = (sequence / 4, sequence % 4);
+            let (mut one, mut two) = (Posts::default(), Posts::default());
+            for step in 0..3 {
+                let post = order / 18usize.pow(step) % 18;
+                let (solo, woc, arcade) = (post < 9, post % 3, post / 3 % 3);
+                let older = usize::try_from(step).unwrap() < changed;
+                for (posts, name) in [
+                    (&mut one, "WoC"),
+                    (&mut two, if older { "WhatsOnChain" } else { "WoC" }),
+                ] {
+                    (posts.dirty, posts.started) = (true, Some(Utc::now()));
+                    let words = [answered(name, woc), answered("ArcadeV2", arcade)];
+                    let words: Vec<_> = words.into_iter().flatten().collect();
+                    for _ in 0..if solo { 1 } else { 2 } {
+                        posts.hear(&ours, &words, solo);
+                    }
+                }
+            }
+            let (one, two) = (free(one), free(two));
+            assert!(one || !two, "{sequence}");
+            both += usize::from(one && two);
+            closed += usize::from(one && !two);
+        }
+        // Closed: a post after the refusal did not ask the service again.
+        println!("{both} free under both, {closed} under one name alone");
+        assert!(both > closed, "{both}, {closed}");
     }
 
     /// The mark and the words are read back as they were written.
