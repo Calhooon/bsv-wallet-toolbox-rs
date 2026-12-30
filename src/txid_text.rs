@@ -49,12 +49,6 @@ impl BeefText for Beef {
     }
 }
 
-/// `MerklePath::contains` by text: false for a text that is no txid.
-#[cfg(feature = "sqlite")]
-pub(crate) fn path_contains(path: &MerklePath, txid: &str) -> bool {
-    txid_of(txid).is_some_and(|t| path.contains(t))
-}
-
 /// The root `path` computes for the txid `text` names, as its text; `None`
 /// for a text that is no txid or a path that does not compute.
 pub(crate) fn root_text(path: &MerklePath, text: &str) -> Option<String> {

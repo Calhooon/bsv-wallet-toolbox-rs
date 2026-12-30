@@ -1,4 +1,5 @@
-use super::allocation::{allocate_change_input_by, release_change_input, ChangePick};
+use super::allocation::{release_change_input, ChangePick};
+use super::change_coins::ChangeCoins;
 use super::inputs::ExtendedInput;
 use super::must_spend::allocate_named_change_input;
 use super::outputs::ExtendedOutput;
@@ -456,6 +457,7 @@ async fn generate_change(
         // then the pick while the action is short. With no list this is
         // the reference's `while fee_excess < 0`.
         let mut named = pick.must_spend().iter().enumerate();
+        let mut coins = ChangeCoins::default();
         loop {
             // Check if we should add an output to balance a new input
             let add_output = wants_more(
@@ -495,17 +497,16 @@ async fn generate_change(
                 let (_, _, _, bare) = calculate_state(&allocated_inputs, &[])?;
                 let covered = bare >= 0;
 
-                allocate_change_input_by(
-                    &mut *conn,
-                    user_id,
-                    basket_id,
-                    transaction_id,
-                    target_sats,
-                    covered,
-                    pick,
-                    scripts,
-                )
-                .await?
+                coins
+                    .pick(
+                        &mut *conn,
+                        (user_id, basket_id, transaction_id),
+                        target_sats,
+                        covered,
+                        pick,
+                        scripts,
+                    )
+                    .await?
             } else {
                 break;
             };
