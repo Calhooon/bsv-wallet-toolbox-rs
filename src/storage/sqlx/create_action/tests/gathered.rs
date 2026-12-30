@@ -6,7 +6,8 @@ use super::super::*;
 use super::bundle_bytes::whole;
 use super::bundle_shapes::*;
 use crate::proof_leaf::{tx_of_len, unlink_unprovable};
-use crate::storage::sqlx::create_action::gathered::{one_at_a_time, Gathered};
+use crate::storage::sqlx::create_action::gathered::one_at_a_time::{with_few, MERGED_PATHS};
+use crate::storage::sqlx::create_action::gathered::Gathered;
 use bsv_rs::primitives::sha256d;
 use bsv_rs::transaction::{MerkleHash, MerklePath, MerklePathLeaf};
 use bsv_rs::Txid;
@@ -143,13 +144,14 @@ impl World {
         }
     }
 
-    /// A bundle as a store may hold one.
+    /// A bundle, its entries in any order: built in hand, sorted, read from its
+    /// bytes, or read and then given one more path.
     fn bundle(&self, dice: &Dice) -> Beef {
         let mut beef = Beef::new();
         for _ in 0..dice.below(4) {
             beef.merge_bump(self.path(dice));
         }
-        for _ in 0..dice.below(5) {
+        for _ in 0..dice.below(9) {
             let (raw, txid) = dice.of(&self.txs);
             if dice.one_in(5) {
                 beef.merge_txid_only(*txid);
@@ -157,19 +159,41 @@ impl World {
                 beef.merge_raw_tx(raw.clone(), None).unwrap();
             }
         }
-        beef.sort_txs();
-        beef
+        let kind = dice.below(4);
+        if kind == 0 {
+            beef.sort_txs();
+        }
+        if kind < 2 {
+            return beef;
+        }
+        let mut bytes = bsv_rs::primitives::Writer::new();
+        beef.to_writer(&mut bytes).unwrap();
+        // Not every path here is one a reader takes.
+        let Ok(mut read) = Beef::from_binary(&bytes.into_bytes()) else {
+            return beef;
+        };
+        if kind == 3 {
+            read.merge_bump(self.path(dice));
+        }
+        read
     }
 
     /// Some steps, each answer said, and the bundle they end in.
-    fn steps(&self, dice: &Dice, first: Beef, said: &mut Vec<String>) -> Beef {
+    fn steps(&self, dice: &Dice, first: Beef, said: &mut Vec<String>, met: &mut Met) -> Beef {
         let mut gathered = Gathered::of(first);
-        for _ in 0..1 + dice.below(12) {
+        let count = 1 + dice.below(12);
+        // One of them merges a bundle that is not in the sort's order.
+        let unsorted = dice.below(count);
+        for step in 0..count {
             let (raw, txid) = dice.of(&self.txs);
-            match dice.below(7) {
+            // A refused merge changes nothing.
+            let mut more = true;
+            let which = if step == unsorted { 7 } else { dice.below(7) };
+            match which {
                 0 | 1 => {
                     let at = gathered.add_path(self.path(dice)).unwrap();
                     said.push(format!("path at {at}"));
+                    more = false;
                 }
                 2 => {
                     let at = gathered.add_proof(self.path(dice), *txid).unwrap();
@@ -178,16 +202,25 @@ impl World {
                 }
                 3 => gathered.add_raw(raw.clone(), None).unwrap(),
                 4 => {
-                    if let Some(at) = gathered.path_of(*txid) {
+                    let at = gathered.path_of(*txid);
+                    more = at.is_some();
+                    if let Some(at) = at {
                         gathered.flag(at, *txid);
                         gathered.add_raw(raw.clone(), Some(at)).unwrap();
                     }
                 }
                 _ => {
-                    let answer = gathered.merge(&self.bundle(dice));
+                    let mut bundle = self.bundle(dice);
+                    while step == unsorted && !is_unsorted(&bundle) {
+                        bundle = self.bundle(dice);
+                    }
+                    let answer = gathered.merge(&bundle);
+                    more = answer.is_ok();
+                    met.unsorted |= more && step == unsorted;
                     said.push(format!("{:?}", answer.map_err(|e| e.to_string())));
                 }
             }
+            met.touched |= more;
             for (_, txid) in &self.txs {
                 let held = gathered.find(*txid);
                 let held = held.map(|held| (held.proven, held.raw.map(<[u8]>::len)));
@@ -198,47 +231,85 @@ impl World {
     }
 }
 
+/// What the steps came to.
+#[derive(Default)]
+struct Met {
+    /// One of them was more than a path.
+    touched: bool,
+    /// The bundle not in the sort's order was merged, not refused.
+    unsorted: bool,
+}
+
+fn is_unsorted(beef: &Beef) -> bool {
+    let txids = |beef: &Beef| -> Vec<Txid> { beef.txs().iter().map(|tx| tx.txid()).collect() };
+    let mut sorted = beef.clone();
+    sorted.sort_txs();
+    txids(&sorted) != txids(beef)
+}
+
 fn dice(seed: u64) -> Dice {
     Dice(Cell::new(
         seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d,
     ))
 }
 
+/// The first `few` paths and entries are merged as they come: all, none, and
+/// a few, after which what stands is taken apart.
+fn gathered_is_merged(seeds: std::ops::RangeInclusive<u64>) {
+    let world = world();
+    let mut unsorted = 0;
+    let count = seeds.end() - seeds.start() + 1;
+    for seed in seeds {
+        let run = |few: usize, merged_paths: usize| {
+            let before = MERGED_PATHS.replace(merged_paths);
+            let answer = with_few(few, || {
+                let dice = dice(seed);
+                let first = if dice.one_in(3) {
+                    world.bundle(&dice)
+                } else {
+                    Beef::new()
+                };
+                let (mut said, mut met) = (Vec::new(), Met::default());
+                let mut beef = world.steps(&dice, first, &mut said, &mut met);
+                // The library names a path on a transaction no path proves
+                // until it is told otherwise (`proof_leaf.rs`).
+                unlink_unprovable(&mut beef);
+                // Paths alone, added to a sorted bundle, leave the library's
+                // mark that it is sorted. No caller adds a path alone.
+                let first = beef.txs().first();
+                let first = first.map(|held| (held.txid(), held.bump_index_as_written()));
+                if let (false, Some((txid, path))) = (met.touched, first) {
+                    beef.set_bump_index(txid, path).unwrap();
+                }
+                (said, whole(&beef), met.unsorted)
+            });
+            MERGED_PATHS.set(before);
+            answer
+        };
+        let one_by_one = run(usize::MAX, 0);
+        assert_eq!(run(0, usize::MAX), one_by_one, "seed {seed}");
+        assert_eq!(run(0, 0), one_by_one, "seed {seed}, read back");
+        let few = 1 + seed as usize % 12;
+        assert_eq!(run(few, 0), one_by_one, "seed {seed}, after {few}");
+        unsorted += usize::from(one_by_one.2);
+    }
+    println!("{unsorted} of {count} sequences merge an unsorted bundle");
+    assert!(unsorted as u64 > count / 2, "{unsorted} of {count}");
+}
+
 #[test]
 fn what_is_gathered_is_what_is_merged_one_at_a_time() {
-    let world = world();
-    for seed in 1..=20_000 {
-        let run = |merged: bool, few: usize| {
-            one_at_a_time::ASKED.set(merged);
-            let few = one_at_a_time::FEW.replace(few);
-            let dice = dice(seed);
-            let first = if dice.one_in(3) {
-                world.bundle(&dice)
-            } else {
-                Beef::new()
-            };
-            let mut said = Vec::new();
-            let mut beef = world.steps(&dice, first, &mut said);
-            // The library names a path on a transaction no path proves until
-            // it is told otherwise (`proof_leaf.rs`).
-            unlink_unprovable(&mut beef);
-            // A path alone added to a sorted bundle leaves the library's mark
-            // that it is sorted; every caller here sorts what it built.
-            if let Some((txid, path)) = beef
-                .txs()
-                .first()
-                .map(|held| (held.txid(), held.bump_index_as_written()))
-            {
-                beef.set_bump_index(txid, path).unwrap();
-            }
-            one_at_a_time::ASKED.set(false);
-            one_at_a_time::FEW.set(few);
-            (said, whole(&beef))
-        };
-        let one_by_one = run(true, 0);
-        assert_eq!(run(false, usize::MAX), one_by_one, "seed {seed}");
-        assert_eq!(run(false, 0), one_by_one, "seed {seed}, read back");
-    }
+    gathered_is_merged(1..=7_000);
+}
+
+#[test]
+fn what_is_gathered_is_what_is_merged_one_at_a_time_second_part() {
+    gathered_is_merged(7_001..=14_000);
+}
+
+#[test]
+fn what_is_gathered_is_what_is_merged_one_at_a_time_third_part() {
+    gathered_is_merged(14_001..=20_000);
 }
 
 /// Bytes that are no transaction are refused, or taken, in the same words.
@@ -249,15 +320,12 @@ fn bytes_that_are_no_transaction_are_answered_as_a_merge_answers_them() {
     let cuts = (0..whole.len()).map(|n| whole[..n].to_vec());
     let mut refused = 0;
     for raw in cuts.chain([longer, vec![0xff; 80]]) {
-        let answer = |merged: bool| {
-            one_at_a_time::ASKED.set(merged);
-            let mut gathered = Gathered::of(Beef::new());
-            one_at_a_time::ASKED.set(false);
-            let answer = gathered.add_raw(raw.clone(), None);
+        let answer = |few: usize| {
+            let answer = with_few(few, || Gathered::of(Beef::new()).add_raw(raw.clone(), None));
             answer.map_err(|e| e.to_string())
         };
-        let once = answer(false);
-        assert_eq!(once, answer(true), "{} bytes", raw.len());
+        let once = answer(0);
+        assert_eq!(once, answer(usize::MAX), "{} bytes", raw.len());
         refused += usize::from(once.is_err());
     }
     assert!(refused >= whole.len(), "{refused}");

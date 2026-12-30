@@ -273,9 +273,6 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
         return Ok(());
     }
 
-    // Rebuild: the paths first, so each entry finds its own among them.
-    let mut pruned = Gathered::new(beef.version, beef.atomic_txid);
-
     let mut kept: Vec<usize> = needed.into_iter().collect();
     kept.sort_unstable();
 
@@ -285,6 +282,9 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
         .collect();
     bump_indices.sort_unstable();
     bump_indices.dedup();
+    // Rebuild: the paths first, so each entry finds its own among them.
+    let count = bump_indices.len().saturating_add(kept.len());
+    let mut pruned = Gathered::for_count(beef.version, beef.atomic_txid, count);
     for bi in bump_indices {
         if let Some(bump) = beef.bumps().get(bi) {
             pruned.add_path(bump.clone())?;

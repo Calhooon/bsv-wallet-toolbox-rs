@@ -12,7 +12,8 @@
 use super::super::*;
 use super::bundle_shapes::*;
 use super::split_txid_only_entries;
-use crate::storage::sqlx::create_action::gathered::one_at_a_time;
+use crate::storage::sqlx::create_action::gathered::one_at_a_time::{self, with_few};
+use crate::storage::sqlx::create_action::gathered::FEW;
 use bsv_rs::transaction::MockChainTracker;
 
 /// Instructions this process has retired (`rusage_info_v4.ri_instructions`).
@@ -91,7 +92,12 @@ fn shape(name: &str) -> Shape {
 
 /// `createAction` that spends `n` received coins, no one of them proven.
 async fn create(n: usize, shape: Shape) {
-    let (storage, user_id, _) = received(n, shape).await;
+    let (
+        Store {
+            storage, user_id, ..
+        },
+        _,
+    ) = received(n, shape).await;
     let need = ((n as f64 - 0.4) * 985.0) as u64 - 20;
     let args = serde_json::from_value(serde_json::json!({
         "description": "a payment out",
@@ -169,10 +175,9 @@ fn the_count_of_paths_sees_a_search_for_each_proof() {
     let looked_at = |n: usize, merged: bool| {
         let (paths, entries, subject) = fan_in(n, Shape::OwnHeights, vec![stray()]);
         let mut beef = held(paths, entries);
-        one_at_a_time::ASKED.set(merged);
         let from = one_at_a_time::LOOKED_AT.get();
-        prune_beef_to_roots(&mut beef, &[text(&subject)]).unwrap();
-        one_at_a_time::ASKED.set(false);
+        let few = if merged { usize::MAX } else { FEW };
+        with_few(few, || prune_beef_to_roots(&mut beef, &[text(&subject)])).unwrap();
         one_at_a_time::LOOKED_AT.get() - from
     };
     let times = |merged: bool| looked_at(200, merged) as f64 / looked_at(50, merged) as f64;

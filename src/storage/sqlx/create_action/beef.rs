@@ -72,7 +72,8 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
         .collect();
     let needed = needed_by_roots(user_beef, &txids, roots);
 
-    let mut kept = Gathered::new(user_beef.version, None);
+    let count = user_beef.bumps().len().saturating_add(txids.len());
+    let mut kept = Gathered::for_count(user_beef.version, None, count);
     for bump in user_beef.bumps() {
         kept.add_path(bump.clone())?;
     }
@@ -184,7 +185,6 @@ pub(super) async fn assemble_input_beef(
                         let (kept, from_storage) =
                             resolve_known_txid_only_entries(&mut *conn, user_beef, &roots).await?;
                         user_beef = kept;
-                        user_beef.sort_txs();
                         // The walk supplies each from storage; a root is
                         // already queued at depth 0.
                         for txid in from_storage {

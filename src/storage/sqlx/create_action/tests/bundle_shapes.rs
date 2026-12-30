@@ -34,16 +34,20 @@ pub(super) enum Shape {
     /// All in one block, every other path writing its last node, a copy of
     /// the one beside it, as the hash and not as the copy.
     CopyWritten,
+    /// All in one block, each its own path, every third with a level left out:
+    /// its root does not compute.
+    OneNoRoot,
+    /// All in one block, each its own path, every other one with a node more,
+    /// which is not the one the next path has in its place.
+    Disagree,
 }
 
-pub(super) const SHAPES: [Shape; 6] = [
-    Shape::OwnHeights,
-    Shape::OneApart,
-    Shape::OneFolded,
-    Shape::NoRoot,
-    Shape::TwoBlocks,
-    Shape::CopyWritten,
-];
+impl Shape {
+    /// The key library reads the bytes of every path.
+    pub(super) fn is_read(self) -> bool {
+        !matches!(self, Self::NoRoot | Self::OneNoRoot | Self::Disagree)
+    }
+}
 
 pub(super) fn text(txid: &Hash) -> String {
     Txid::from_wire_bytes(*txid).to_string()
@@ -160,6 +164,18 @@ pub(super) fn paths(txids: &[Hash], shape: Shape) -> (Vec<MerklePath>, Vec<usize
             let one = |i: usize| path(&levels, 2 * i, BASE, written(i));
             ((0..n).map(one).collect(), each)
         }
+        Shape::OneNoRoot => {
+            let (mut paths, each) = paths(txids, Shape::OneApart);
+            paths.iter_mut().step_by(3).for_each(|p| p.path[3].clear());
+            (paths, each)
+        }
+        Shape::Disagree => {
+            let (mut paths, each) = paths(txids, Shape::OneApart);
+            for (i, path) in paths.iter_mut().enumerate().skip(1).step_by(2) {
+                path.path[1].push(hashed(i + 2, filler(1, i)));
+            }
+            (paths, each)
+        }
         Shape::OneFolded => {
             let levels = block(txids, 0);
             let all: Vec<MerklePath> = (0..n).map(|i| path(&levels, 2 * i, BASE, false)).collect();
@@ -258,70 +274,127 @@ pub(super) fn held(paths: Vec<MerklePath>, entries: Vec<Entry>) -> Beef {
     beef
 }
 
-/// A store and its user, holding `n` received coins, each with a node's word,
-/// no proof of its own, and the bundle it came with: its proven parent and
-/// itself. Each coin's change input beside them.
-pub(super) async fn received(
-    n: usize,
-    shape: Shape,
-) -> (StorageSqlx, i64, Vec<AllocatedChangeInput>) {
-    use crate::storage::WalletStorageWriter;
-    let storage = StorageSqlx::in_memory().await.unwrap();
-    storage.migrate("bundles", "02test_key").await.unwrap();
-    storage.make_available().await.unwrap();
-    let (user, _) = storage.find_or_insert_user("02bundle_user").await.unwrap();
-    let basket = storage.find_or_create_default_basket(user.user_id).await;
-    let basket = basket.unwrap().basket_id;
+/// The change input of the coin `txid`.
+pub(super) fn change_input(txid: String) -> AllocatedChangeInput {
+    AllocatedChangeInput {
+        output_id: 1,
+        satoshis: COIN,
+        txid,
+        vout: 0,
+        locking_script: OPEN.to_vec(),
+        derivation_prefix: None,
+        derivation_suffix: None,
+        sender_identity_key: None,
+        received: true,
+    }
+}
+
+/// A store and its user, for coins to be put in ([`Store::receive`]).
+pub(super) struct Store {
+    pub(super) storage: StorageSqlx,
+    pub(super) user_id: i64,
+    basket: i64,
+}
+
+impl Store {
+    pub(super) async fn new() -> Self {
+        use crate::storage::WalletStorageWriter;
+        let storage = StorageSqlx::in_memory().await.unwrap();
+        storage.migrate("bundles", "02test_key").await.unwrap();
+        storage.make_available().await.unwrap();
+        let (user, _) = storage.find_or_insert_user("02bundle_user").await.unwrap();
+        let basket = storage.find_or_create_default_basket(user.user_id).await;
+        Self {
+            storage,
+            user_id: user.user_id,
+            basket: basket.unwrap().basket_id,
+        }
+    }
+
+    /// Puts in received coins, each its transaction and the bundle it came
+    /// with, with a node's word and no proof of its own. Their change inputs.
+    pub(super) async fn receive(&self, came: &[(Vec<u8>, Vec<u8>)]) -> Vec<AllocatedChangeInput> {
+        let mut coins = Vec::new();
+        let mut write = self.storage.write_tx().await.unwrap();
+        for (coin, came) in came {
+            let txid = text(&sha256d(coin));
+            for sql in [
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+                 version, lock_time, description, txid, raw_tx, input_beef, created_at, updated_at) \
+                 VALUES (?1, 'unproven', ?3, 0, 0, 1, 0, 'received', ?3, ?4, ?5, \
+                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                "INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, \
+                 locking_script, txid, type, spendable, change, provided_by, purpose, \
+                 derivation_prefix, derivation_suffix, output_description, created_at, updated_at) \
+                 SELECT ?1, transaction_id, ?2, 0, 1000, x'51', txid, 'P2PKH', 1, 1, 'storage', \
+                 'receive', 'cA==', 'cw==', 'a coin', created_at, updated_at \
+                 FROM transactions WHERE txid = ?3",
+                "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+                 VALUES (?3, 'a node', 'seen', CURRENT_TIMESTAMP)",
+                "INSERT INTO action_records (transaction_id, over_unproven) \
+                 SELECT transaction_id, 0 FROM transactions WHERE txid = ?3",
+            ] {
+                sqlx::query(sql)
+                    .bind(self.user_id)
+                    .bind(self.basket)
+                    .bind(&txid)
+                    .bind(coin)
+                    .bind(came)
+                    .execute(&mut *write)
+                    .await
+                    .unwrap();
+            }
+            coins.push(change_input(txid));
+        }
+        write.commit().await.unwrap();
+        coins
+    }
+}
+
+/// A store of `n` received coins, each come with its proven parent and itself,
+/// and each coin's change input.
+pub(super) async fn received(n: usize, shape: Shape) -> (Store, Vec<AllocatedChangeInput>) {
+    let store = Store::new().await;
     let parents: Vec<Vec<u8>> = (0..n).map(parent).collect();
     let txids: Vec<Hash> = parents.iter().map(|p| sha256d(p)).collect();
     let (paths, at) = paths(&txids, shape);
-    let mut coins = Vec::new();
-    let mut write = storage.write_tx().await.unwrap();
-    for (i, parent) in parents.into_iter().enumerate() {
+    let came = |(i, parent): (usize, Vec<u8>)| {
         let coin = tx(&[txids[i]], COIN);
-        let txid = text(&sha256d(&coin));
-        let came = bundle(
-            &[paths[at[i]].clone()],
-            &[Entry::Proven(parent, 0), Entry::Raw(coin.clone())],
-        );
-        for sql in [
-            "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
-             version, lock_time, description, txid, raw_tx, input_beef, created_at, updated_at) \
-             VALUES (?1, 'unproven', ?3, 0, 0, 1, 0, 'received', ?3, ?4, ?5, \
-             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-            "INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, \
-             locking_script, txid, type, spendable, change, provided_by, purpose, \
-             derivation_prefix, derivation_suffix, output_description, created_at, updated_at) \
-             SELECT ?1, transaction_id, ?2, 0, 1000, x'51', txid, 'P2PKH', 1, 1, 'storage', \
-             'receive', 'cA==', 'cw==', 'a coin', created_at, updated_at \
-             FROM transactions WHERE txid = ?3",
-            "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
-             VALUES (?3, 'a node', 'seen', CURRENT_TIMESTAMP)",
-            "INSERT INTO action_records (transaction_id, over_unproven) \
-             SELECT transaction_id, 0 FROM transactions WHERE txid = ?3",
-        ] {
-            sqlx::query(sql)
-                .bind(user.user_id)
-                .bind(basket)
-                .bind(&txid)
-                .bind(&coin)
-                .bind(&came)
-                .execute(&mut *write)
-                .await
-                .unwrap();
-        }
-        coins.push(AllocatedChangeInput {
-            output_id: i as i64 + 1,
-            satoshis: COIN,
-            txid,
-            vout: 0,
-            locking_script: OPEN.to_vec(),
-            derivation_prefix: None,
-            derivation_suffix: None,
-            sender_identity_key: None,
-            received: true,
-        });
+        let entries = [Entry::Proven(parent, 0), Entry::Raw(coin.clone())];
+        (coin, bundle(&[paths[at[i]].clone()], &entries))
+    };
+    let came: Vec<_> = parents.into_iter().enumerate().map(came).collect();
+    let coins = store.receive(&came).await;
+    (store, coins)
+}
+
+/// A store of `2 * n` received coins, two by two over one parent. The first
+/// came with it unproven, and with a second parent proven since by a proof the
+/// store holds; the second came with the shared parent proven.
+pub(super) async fn proven_since(n: usize, shape: Shape) -> (Store, Vec<AllocatedChangeInput>) {
+    let store = Store::new().await;
+    let grandparents: Vec<Vec<u8>> = (0..n).map(parent).collect();
+    let txids: Vec<Hash> = grandparents.iter().map(|p| sha256d(p)).collect();
+    let (paths, at) = paths(&txids, shape);
+    let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
+    for (i, grandparent) in grandparents.into_iter().enumerate() {
+        let (shared, since) = (tx(&[txids[i]], COIN + 1), tx(&[txids[i]], COIN + 2));
+        let (shared_id, since_id) = (sha256d(&shared), sha256d(&since));
+        let (first, second) = (tx(&[shared_id, since_id], COIN), tx(&[shared_id], COIN));
+        let entries = [
+            Entry::Proven(grandparent, 0),
+            Entry::Raw(shared.clone()),
+            Entry::Raw(since.clone()),
+            Entry::Raw(first.clone()),
+        ];
+        firsts.push((first, bundle(&[paths[at[i]].clone()], &entries)));
+        let height = BASE + 10_000 + 2 * i as u32;
+        let entries = [Entry::Proven(shared, 0), Entry::Raw(second.clone())];
+        seconds.push((second, bundle(&[lone(shared_id, height)], &entries)));
+        let path = lone(since_id, height + 1).to_binary().unwrap();
+        seed_proven_tx(&store.storage, &text(&since_id), &since, &path).await;
     }
-    write.commit().await.unwrap();
-    (storage, user.user_id, coins)
+    firsts.extend(seconds);
+    let coins = store.receive(&firsts).await;
+    (store, coins)
 }

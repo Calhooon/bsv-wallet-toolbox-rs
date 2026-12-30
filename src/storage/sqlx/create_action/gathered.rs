@@ -18,6 +18,9 @@
 //!   what it took.
 //! - The leaf of an entry that has a path is flagged as a txid.
 //!
+//! - What is merged of another bundle is what the library's `merge_beef` takes
+//!   of it, in its order ([`as_written`]).
+//!
 //! Where a block's paths do not fold in one pass to what they fold to one at a
 //! time ([`Union::take`]), what is gathered is merged, and the rest is merged
 //! into it one at a time by the library.
@@ -27,7 +30,8 @@ use crate::error::Result;
 use crate::proof_leaf::path_can_prove;
 use bsv_rs::primitives::Writer;
 use bsv_rs::transaction::{
-    Beef, BeefTx, MerkleHash, MerkleNode, MerklePath, MerklePathLeaf, BEEF_V2,
+    Beef, BeefTx, LastEntrySpend, LastEntryUndetermined, MerkleHash, MerkleNode, MerklePath,
+    MerklePathLeaf, BEEF_V2,
 };
 use bsv_rs::Txid;
 use std::collections::{HashMap, HashSet};
@@ -40,21 +44,6 @@ pub(super) fn look_at(_paths: usize) {}
 #[cfg(test)]
 pub(super) fn look_at(paths: usize) {
     one_at_a_time::LOOKED_AT.with(|sum| sum.set(sum.get() + paths as u64));
-}
-
-/// The merges one at a time, asked for by the tests that hold the two to one
-/// answer.
-#[cfg(test)]
-pub(super) mod one_at_a_time {
-    use std::cell::Cell;
-
-    thread_local! {
-        pub(in super::super) static LOOKED_AT: Cell<u64> = const { Cell::new(0) };
-        /// Every bundle gathered on this thread is merged as it comes.
-        pub(in super::super) static ASKED: Cell<bool> = const { Cell::new(false) };
-        /// [`super::FEW_PATHS`] on this thread.
-        pub(in super::super) static FEW: Cell<usize> = const { Cell::new(super::FEW_PATHS) };
-    }
 }
 
 /// The txid a leaf's hash is.
@@ -165,6 +154,8 @@ struct Parts {
     at: HashMap<Txid, usize>,
     /// The entries that no path proves and that may have taken one.
     unprovable: Vec<Txid>,
+    /// Those of them that have none, though a path may carry them.
+    unlinked: Vec<Txid>,
 }
 
 impl Parts {
@@ -178,16 +169,13 @@ impl Parts {
             entries: Vec::new(),
             at: HashMap::new(),
             unprovable: Vec::new(),
+            unlinked: Vec::new(),
         }
     }
 
     /// The parts of a bundle in hand; the bundle back where it does not hold
     /// what the merges would have given it.
     fn of(beef: Beef) -> std::result::Result<Self, Box<Beef>> {
-        #[cfg(test)]
-        if one_at_a_time::ASKED.get() {
-            return Err(Box::new(beef));
-        }
         let mut parts = Self::new(beef.version, beef.atomic_txid);
         for (i, path) in beef.bumps().iter().enumerate() {
             if parts.add_path(path) != Some(i) {
@@ -243,7 +231,16 @@ impl Parts {
                 at
             }
         };
-        for txid in carried_by(path) {
+        // A path added to its block's gives an entry without one the block's,
+        // whichever of the block's paths carries it.
+        let block = self.blocks[at].union.as_ref();
+        let of_block = |txid: &Txid| {
+            let hash = MerkleHash::from_wire_bytes(*txid.as_wire_bytes());
+            block.is_some_and(|union| union.offsets.contains_key(&hash))
+        };
+        let unlinked = self.unlinked.extract_if(.., |txid| of_block(txid));
+        let unlinked: Vec<Txid> = unlinked.collect();
+        for txid in unlinked.into_iter().chain(carried_by(path)) {
             let last = self.carried.entry(txid).or_insert(at);
             *last = at.max(*last);
             if let Some(entry) = self.at.get(&txid).map(|i| &mut self.entries[*i]) {
@@ -272,8 +269,10 @@ impl Parts {
     /// In the place of the entry of its txid, else last.
     fn put(&mut self, txid: Txid, raw: Option<Vec<u8>>, path: Option<usize>) {
         let provable = raw.as_deref().is_none_or(path_can_prove);
-        if !provable && path.is_some() {
-            self.unprovable.push(txid);
+        match path {
+            _ if provable => {}
+            Some(_) => self.unprovable.push(txid),
+            None => self.unlinked.push(txid),
         }
         let entry = Entry {
             txid,
@@ -295,7 +294,10 @@ impl Parts {
     fn unlink(&mut self) {
         for txid in std::mem::take(&mut self.unprovable) {
             if let Some(entry) = self.at.get(&txid).map(|i| &mut self.entries[*i]) {
-                entry.path = entry.path.filter(|_| entry.provable);
+                if !entry.provable {
+                    entry.path = None;
+                    self.unlinked.push(txid);
+                }
             }
         }
     }
@@ -312,10 +314,10 @@ impl Parts {
             .entries
             .split_at(ids.map_or(0, |last| last.saturating_add(1)));
         #[cfg(not(test))]
-        let few = FEW_PATHS;
+        let most = MERGED_PATHS;
         #[cfg(test)]
-        let few = one_at_a_time::FEW.get();
-        let read = (paths.len() > few)
+        let most = one_at_a_time::MERGED_PATHS.get();
+        let read = (paths.len() > most)
             .then(|| read_back(&paths, with).ok())
             .flatten();
         let mut beef = match read {
@@ -339,7 +341,7 @@ impl Parts {
 /// So many paths at most are merged: the library compares each with those
 /// before it, which costs less than their bytes read back. More are read back,
 /// which compares no two.
-const FEW_PATHS: usize = 256;
+const MERGED_PATHS: usize = 256;
 
 /// `paths` and `entries` through the bytes of a bundle (BRC-96), which hold no
 /// path of an entry here.
@@ -381,11 +383,44 @@ fn merged(paths: Vec<MerklePath>, entries: &[Entry]) -> Result<Beef> {
     Ok(beef)
 }
 
-enum Held {
-    Apart(Parts),
-    /// Merged one at a time from here on.
-    Merged(Beef),
+/// So many paths and entries at most are merged as they come: none.
+pub(super) const FEW: usize = 0;
+
+#[cfg(not(test))]
+fn few() -> usize {
+    FEW
 }
+#[cfg(test)]
+fn few() -> usize {
+    one_at_a_time::FEW.get()
+}
+
+/// The bytes of `other` as `merge_beef` takes it: the order of a bundle read
+/// from its bytes and not touched since is the one held, that of any other is
+/// the library's sort, where the bundle is marked for one.
+fn as_written(other: &Beef) -> Result<Vec<u8>> {
+    let touched = LastEntrySpend::NotDetermined {
+        reason: LastEntryUndetermined::NotInWireOrder,
+    };
+    if other.last_entry_spend() == touched {
+        return Ok(other.clone().to_binary()?);
+    }
+    let mut bytes = Writer::new();
+    other.to_writer(&mut bytes)?;
+    Ok(bytes.into_bytes())
+}
+
+enum Held {
+    /// Merged one at a time as they come, and `left` more so.
+    Merged {
+        beef: Beef,
+        left: usize,
+    },
+    Apart(Parts),
+}
+
+/// [`Held::Merged`] to the end.
+const ALL: usize = usize::MAX;
 
 /// What a bundle will hold: see the module.
 pub(super) struct Gathered(Held);
@@ -398,34 +433,54 @@ pub(super) struct Found<'a> {
 }
 
 impl Gathered {
-    /// Nothing yet.
-    pub(super) fn new(version: u32, atomic_txid: Option<Txid>) -> Self {
-        let mut empty = Beef::with_version(version);
-        empty.atomic_txid = atomic_txid;
-        Self::of(empty)
+    /// Nothing yet, and `count` paths and entries to come.
+    pub(super) fn for_count(version: u32, atomic_txid: Option<Txid>, count: usize) -> Self {
+        if count > few() {
+            return Self(Held::Apart(Parts::new(version, atomic_txid)));
+        }
+        let mut beef = Beef::with_version(version);
+        beef.atomic_txid = atomic_txid;
+        Self(Held::Merged { beef, left: ALL })
     }
 
     /// What `beef` holds.
     pub(super) fn of(beef: Beef) -> Self {
-        Self(match Parts::of(beef) {
-            Ok(parts) => Held::Apart(parts),
-            Err(beef) => Held::Merged(*beef),
-        })
+        Self(Held::Merged { beef, left: few() })
     }
 
     /// The bundle.
     pub(super) fn build(self) -> Result<Beef> {
         match self.0 {
             Held::Apart(parts) => parts.build(),
-            Held::Merged(beef) => Ok(beef),
+            Held::Merged { beef, .. } => Ok(beef),
         }
+    }
+
+    /// Before `count` more paths and entries: past the few, what is merged is
+    /// taken apart, where it can be.
+    fn before(&mut self, count: usize) {
+        let Held::Merged { beef, left } = &mut self.0 else {
+            return;
+        };
+        if let Some(fewer) = left.checked_sub(count) {
+            // `ALL` is no count: it stays.
+            *left = if *left == ALL { ALL } else { fewer };
+            return;
+        }
+        self.0 = match Parts::of(std::mem::take(beef)) {
+            Ok(parts) => Held::Apart(parts),
+            Err(beef) => Held::Merged {
+                beef: *beef,
+                left: ALL,
+            },
+        };
     }
 
     /// The place of the last path that carries `txid`.
     pub(super) fn path_of(&self, txid: Txid) -> Option<usize> {
         match &self.0 {
             Held::Apart(parts) => parts.carried.get(&txid).copied(),
-            Held::Merged(beef) => {
+            Held::Merged { beef, .. } => {
                 look_at(beef.bumps().len());
                 let carries = |path: &MerklePath| carried_by(path).any(|held| held == txid);
                 beef.bumps().iter().rposition(carries)
@@ -440,7 +495,7 @@ impl Gathered {
                 proven: parts.entries[*i].provable && parts.entries[*i].path.is_some(),
                 raw: parts.entries[*i].raw.as_deref(),
             }),
-            Held::Merged(beef) => beef.find_txid(txid).map(|entry| Found {
+            Held::Merged { beef, .. } => beef.find_txid(txid).map(|entry| Found {
                 proven: entry.bump_index().is_some(),
                 raw: entry.raw_tx(),
             }),
@@ -453,7 +508,7 @@ impl Gathered {
             Held::Apart(parts) => {
                 parts.blocks[at].flagged.insert(txid);
             }
-            Held::Merged(beef) => {
+            Held::Merged { beef, .. } => {
                 let _ = beef.edit_bump(at, |path| path.contains_and_mark(txid));
             }
         }
@@ -461,15 +516,19 @@ impl Gathered {
 
     /// Adds a path; its block's place among the bundle's.
     pub(super) fn add_path(&mut self, path: MerklePath) -> Result<usize> {
+        self.before(1);
         if let Held::Apart(parts) = &mut self.0 {
             if let Some(at) = parts.add_path(&path) {
                 return Ok(at);
             }
             let parts = std::mem::replace(parts, Parts::new(0, None));
-            self.0 = Held::Merged(parts.build()?);
+            self.0 = Held::Merged {
+                beef: parts.build()?,
+                left: ALL,
+            };
         }
         match &mut self.0 {
-            Held::Merged(beef) => {
+            Held::Merged { beef, .. } => {
                 look_at(beef.bumps().len());
                 Ok(beef.merge_bump(path))
             }
@@ -490,13 +549,14 @@ impl Gathered {
     /// last, proven by the path at `named`, else by the last that carries it.
     /// The refusal of bytes that are no transaction is the library's own.
     pub(super) fn add_raw(&mut self, raw: Vec<u8>, named: Option<usize>) -> bsv_rs::Result<()> {
+        self.before(1);
         match &mut self.0 {
             Held::Apart(parts) => {
                 let entry = BeefTx::from_raw_tx(raw, None)?;
                 let txid = entry.txid();
                 parts.add_known(txid, entry.raw_tx().map(<[u8]>::to_vec), named);
             }
-            Held::Merged(beef) => {
+            Held::Merged { beef, .. } => {
                 look_at(beef.bumps().len());
                 beef.merge_raw_tx(raw, named)?;
             }
@@ -508,38 +568,41 @@ impl Gathered {
     /// that is all it holds and this one holds nothing of it; the path is
     /// looked for here.
     pub(super) fn add_entry(&mut self, entry: &BeefTx) -> Result<()> {
-        let txid = entry.txid();
+        self.before(1);
         // The bytes alone: `merge_transaction` would bring the sources an
         // in-memory transaction links.
-        let raw = match (entry.raw_tx(), entry.tx()) {
-            (Some(raw), _) => Some(raw.to_vec()),
-            (None, Some(tx)) => Some(tx.to_binary()),
-            (None, None) => None,
-        };
-        if let Held::Merged(beef) = &self.0 {
-            look_at(beef.bumps().len());
-        }
-        match (&mut self.0, raw) {
-            (Held::Apart(parts), None) if parts.at.contains_key(&txid) => {}
-            (Held::Apart(parts), raw) => parts.add_known(txid, raw, None),
-            (Held::Merged(beef), None) => drop(beef.merge_txid_only(txid)),
-            (Held::Merged(beef), Some(raw)) => drop(beef.merge_raw_tx(raw, None)?),
+        let raw = entry.raw_tx().map(<[u8]>::to_vec);
+        let raw = raw.or_else(|| Some(entry.tx()?.to_binary()));
+        match &mut self.0 {
+            Held::Apart(parts) => {
+                let txid = entry.txid();
+                if raw.is_some() || !parts.at.contains_key(&txid) {
+                    parts.add_known(txid, raw, None);
+                }
+            }
+            Held::Merged { beef, .. } => {
+                look_at(beef.bumps().len());
+                if let Some(raw) = raw {
+                    beef.merge_raw_tx(raw, None)?;
+                } else {
+                    beef.merge_txid_only(entry.txid());
+                }
+            }
         }
         Ok(())
     }
 
     /// Adds what `other` holds, as the library's `merge_beef` does: what is
-    /// merged is `other` as its bytes read, in the order it holds its entries
-    /// (sort one built in hand first), and an entry held whole here is kept.
+    /// merged is `other` as its bytes read ([`as_written`]), and an entry held
+    /// whole here is kept.
     pub(super) fn merge(&mut self, other: &Beef) -> Result<()> {
-        if let Held::Merged(beef) = &mut self.0 {
+        self.before(other.bumps().len().saturating_add(other.txs().len()));
+        if let Held::Merged { beef, .. } = &mut self.0 {
             let added = other.bumps().len().saturating_add(other.txs().len());
             look_at(beef.bumps().len().saturating_mul(added));
             return merge_beef_linked(beef, other);
         }
-        let mut bytes = Writer::new();
-        other.to_writer(&mut bytes)?;
-        let other = Beef::from_binary(&bytes.into_bytes())?;
+        let other = Beef::from_binary(&as_written(other)?)?;
         for path in other.bumps() {
             self.add_path(path.clone())?;
         }
@@ -553,8 +616,33 @@ impl Gathered {
         }
         match &mut self.0 {
             Held::Apart(parts) => parts.unlink(),
-            Held::Merged(beef) => link_txids_carried_by_bumps(beef),
+            Held::Merged { beef, .. } => link_txids_carried_by_bumps(beef),
         }
         Ok(())
+    }
+}
+
+/// What the tests that hold the two ways to one answer ask for, on their own
+/// thread.
+#[cfg(test)]
+pub(super) mod one_at_a_time {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// See [`super::look_at`].
+        pub(in super::super) static LOOKED_AT: Cell<u64> = const { Cell::new(0) };
+        /// [`super::FEW`]: `usize::MAX` asks for the merges one at a time.
+        pub(in super::super) static FEW: Cell<usize> = const { Cell::new(super::FEW) };
+        /// [`super::MERGED_PATHS`].
+        pub(in super::super) static MERGED_PATHS: Cell<usize> =
+            const { Cell::new(super::MERGED_PATHS) };
+    }
+
+    /// `run` with the first `few` paths and entries merged as they come.
+    pub(in super::super) fn with_few<T>(few: usize, run: impl FnOnce() -> T) -> T {
+        let before = FEW.replace(few);
+        let answer = run();
+        FEW.set(before);
+        answer
     }
 }

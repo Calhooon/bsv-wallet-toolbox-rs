@@ -6,11 +6,15 @@
 use super::super::*;
 use super::bundle_shapes::*;
 use super::{assemble_input_beef, split_txid_only_entries, AssemblyTrackers};
+use crate::storage::sqlx::create_action::gathered::one_at_a_time;
 use crate::storage::sqlx::create_action::inputs::ExtendedInput;
-use bsv_rs::primitives::sha256;
+use bsv_rs::primitives::{sha256, sha256d};
 use std::fmt::Write;
 
-const COUNTS: [usize; 4] = [1, 2, 10, 250];
+/// Of these the merges one at a time are run here too; of [`MANY`], for their
+/// cost, the record alone.
+const COUNTS: [usize; 4] = [1, 2, 10, 40];
+const MANY: usize = 250;
 const RECORDED: &str = include_str!("bundle_bytes.txt");
 
 /// Everything a bundle in hand holds, in the order it holds it, and the bytes
@@ -51,15 +55,19 @@ fn by_id(entries: Vec<Entry>) -> Vec<Entry> {
 /// The prune and the split of a bundle of `n` proofs.
 fn functions(n: usize, shape: Shape) -> String {
     let mut out = String::new();
-    for (what, more, id) in [
-        ("whole", false, false),
-        ("one entry more", true, false),
-        ("one by its txid", true, true),
+    for (what, more, id, reversed) in [
+        ("whole", false, false, false),
+        ("one entry more", true, false, false),
+        ("one by its txid", true, true, false),
+        ("one by its txid, last entry first", true, true, true),
     ] {
         let (paths, mut entries, subject) =
             fan_in(n, shape, if more { vec![stray()] } else { vec![] });
         if id {
             entries = by_id(entries);
+        }
+        if reversed {
+            entries.reverse();
         }
         let beef = held(paths, entries);
         let mut roots = vec![text(&subject)];
@@ -79,20 +87,22 @@ fn functions(n: usize, shape: Shape) -> String {
     out
 }
 
+/// The assembly over `coins` and the caller's `inputs`; a tracker answers yes
+/// for every root where the caller brings a bundle or where it is `asked`.
 async fn assembled(
     storage: &StorageSqlx,
     inputs: &[ExtendedInput],
     coins: &[AllocatedChangeInput],
     caller: Option<&[u8]>,
     known: bool,
+    asked: bool,
 ) -> Result<String> {
     let mut conn = storage.pool().acquire().await.unwrap();
     let writer = Some(storage.writer());
-    let none = AssemblyTrackers::default();
     let every = bsv_rs::transaction::MockChainTracker::always_valid(900_000);
     let trackers = AssemblyTrackers {
-        verify: caller.is_some().then_some(&every as &dyn ChainTracker),
-        ..none
+        verify: (asked || caller.is_some()).then_some(&every as &dyn ChainTracker),
+        ..AssemblyTrackers::default()
     };
     let answer = assemble_input_beef(
         &mut conn,
@@ -107,22 +117,33 @@ async fn assembled(
     Ok(hex::encode(answer.await?.unwrap()))
 }
 
+fn input(txid: &Hash) -> ExtendedInput {
+    ExtendedInput {
+        received: false,
+        vin: 0,
+        txid: text(txid),
+        vout: 0,
+        satoshis: COIN,
+        locking_script: OPEN.to_vec(),
+        unlocking_script_length: 1,
+        input_description: None,
+        output: None,
+    }
+}
+
 /// The assembly of `createAction` over `n` coins received, over `n` proven
-/// ones, and over the caller's own bundle of `n` proofs.
+/// ones, over coins some of whose parents are proven since, and over the
+/// caller's own bundle of `n` proofs, its entries in one order and another.
 async fn assemblies(n: usize, shape: Shape) -> String {
     let mut out = String::new();
-    if shape != Shape::NoRoot {
-        let (storage, _, coins) = received(n, shape).await;
-        let holds = assembled(&storage, &[], &coins, None, false).await;
+    if shape.is_read() {
+        let (Store { storage, .. }, mut coins) = received(n, shape).await;
+        let holds = assembled(&storage, &[], &coins, None, false, false).await;
         out += &named(n, shape, "coins received", holds);
         // Every third one's parent proven again since, by the same path.
         let parents: Vec<Vec<u8>> = (0..n).map(parent).collect();
-        let txids: Vec<Hash> = parents
-            .iter()
-            .map(|p| bsv_rs::primitives::sha256d(p))
-            .collect();
+        let txids: Vec<Hash> = parents.iter().map(|p| sha256d(p)).collect();
         let (paths, at) = paths(&txids, shape);
-        let mut coins = coins;
         for i in 0..n {
             let path = paths[at[i]].to_binary().unwrap();
             seed_proven_tx(&storage, &text(&txids[i]), &parents[i], &path).await;
@@ -130,59 +151,119 @@ async fn assemblies(n: usize, shape: Shape) -> String {
                 coins[i].txid = text(&txids[i]);
             }
         }
-        let holds = assembled(&storage, &[], &coins, None, false).await;
+        let holds = assembled(&storage, &[], &coins, None, false, false).await;
         out += &named(n, shape, "coins proven and received", holds);
+
+        let (Store { storage, .. }, coins) = proven_since(n, shape).await;
+        let holds = assembled(&storage, &[], &coins, None, false, true).await;
+        out += &named(n, shape, "coins with a parent proven since", holds);
     }
-    let storage = StorageSqlx::in_memory().await.unwrap();
-    use crate::storage::WalletStorageWriter;
-    storage.migrate("bundles", "02test_key").await.unwrap();
-    storage.make_available().await.unwrap();
-    for (what, more, id, known) in [
-        ("as it came", false, false, false),
-        ("one entry more", true, false, true),
-        ("one by its txid", true, true, true),
+    let store = Store::new().await;
+    // A coin of the store, proven, that an entry of the caller's spends.
+    let coin = tx(&[sha256d(b"elsewhere")], COIN);
+    let coin_id = sha256d(&coin);
+    let spends = tx(&[coin_id], COIN);
+    let spends_id = sha256d(&spends);
+    let path = lone(coin_id, BASE + 20_000).to_binary().unwrap();
+    seed_proven_tx(&store.storage, &text(&coin_id), &coin, &path).await;
+    for (what, more, id, order) in [
+        ("as it came", false, false, 0),
+        ("one entry more", true, false, 0),
+        ("one by its txid", true, true, 0),
+        ("last entry first", false, false, 1),
+        ("one by its txid, last entry first", true, true, 1),
+        ("one that spends a coin first", false, false, 2),
+        ("one that spends a coin among them", false, false, 3),
     ] {
-        let (paths, mut entries, subject) =
-            fan_in(n, shape, if more { vec![stray()] } else { vec![] });
-        if id {
-            entries = by_id(entries);
+        for known in [false, true] {
+            let (paths, mut entries, subject) =
+                fan_in(n, shape, if more { vec![stray()] } else { vec![] });
+            if id {
+                entries = by_id(entries);
+            }
+            let mut inputs = vec![input(&subject)];
+            let mut coins = Vec::new();
+            if order == 1 {
+                entries.reverse();
+            }
+            if order >= 2 {
+                let at = if order == 2 { 0 } else { entries.len() };
+                entries.insert(at, Entry::Raw(spends.clone()));
+                inputs.push(input(&spends_id));
+                coins.push(change_input(text(&coin_id)));
+            }
+            let caller = bundle(&paths, &entries);
+            let holds =
+                assembled(&store.storage, &inputs, &coins, Some(&caller), known, true).await;
+            let known = if known { ", trusted" } else { "" };
+            out += &named(n, shape, &format!("the caller's, {what}{known}"), holds);
         }
-        let input = ExtendedInput {
-            received: false,
-            vin: 0,
-            txid: text(&subject),
-            vout: 0,
-            satoshis: COIN,
-            locking_script: OPEN.to_vec(),
-            unlocking_script_length: 1,
-            input_description: None,
-            output: None,
-        };
-        let caller = bundle(&paths, &entries);
-        let holds = assembled(&storage, &[input], &[], Some(&caller), known).await;
-        out += &named(n, shape, &format!("the caller's, {what}"), holds);
     }
     out
 }
 
-#[tokio::test]
-async fn a_bundle_holds_what_one_proof_at_a_time_gives_it() {
+/// The lines of `shape` over `counts`.
+async fn lines(shape: Shape, counts: &[usize]) -> String {
     let mut out = String::new();
-    for shape in SHAPES {
-        for n in COUNTS {
-            out += &functions(n, shape);
-            out += &assemblies(n, shape).await;
-        }
+    for n in counts {
+        out += &functions(*n, shape);
+        out += &assemblies(*n, shape).await;
     }
-    if let Ok(path) = std::env::var("BUNDLE_BYTES_RECORD") {
-        std::fs::write(path, &out).unwrap();
+    out
+}
+
+fn assert_same(what: &str, held: &str, expected: &str) {
+    let lines = held.lines().zip(expected.lines());
+    let differ: Vec<_> = lines.filter(|(a, b)| a != b).collect();
+    let count = differ.len();
+    assert!(differ.is_empty(), "{what}: {count} differ: {differ:#?}");
+    assert_eq!(held.lines().count(), expected.lines().count(), "{what}");
+}
+
+/// The lines of `shape` as gathered are the recorded ones, and those of the
+/// merges one at a time, run here. To record them, `BUNDLE_BYTES_RECORD` names
+/// a folder; the record is of the commit ahead of `gathered.rs` (836c58fd).
+async fn holds(shape: Shape) {
+    let few = lines(shape, &COUNTS).await;
+    let gathered = few.clone() + &lines(shape, &[MANY]).await;
+    if let Ok(folder) = std::env::var("BUNDLE_BYTES_RECORD") {
+        std::fs::write(format!("{folder}/{shape:?}.txt"), &gathered).unwrap();
         return;
     }
-    let differ: Vec<_> = out
-        .lines()
-        .zip(RECORDED.lines())
-        .filter(|(a, b)| a != b)
-        .collect();
-    assert!(differ.is_empty(), "{} differ: {differ:#?}", differ.len());
-    assert_eq!(out.lines().count(), RECORDED.lines().count());
+    let of_shape = |line: &&str| line.starts_with(&format!("{shape:?} "));
+    let recorded: Vec<&str> = RECORDED.lines().filter(of_shape).collect();
+    assert_same("the record", &gathered, &recorded.join("\n"));
+    let before = one_at_a_time::FEW.replace(usize::MAX);
+    let one_by_one = lines(shape, &COUNTS).await;
+    one_at_a_time::FEW.set(before);
+    assert_same("one at a time", &few, &one_by_one);
+}
+
+macro_rules! a_bundle_holds_what_one_proof_at_a_time_gives_it {
+    ($($name:ident: $shape:ident,)*) => {
+        $(#[tokio::test]
+        async fn $name() {
+            holds(Shape::$shape).await;
+        })*
+
+        #[test]
+        fn every_line_of_the_record_is_of_a_shape_tested() {
+            let shapes = [$(Shape::$shape),*].map(|shape| format!("{shape:?} "));
+            let tested = |line: &str| shapes.iter().any(|shape| line.starts_with(shape));
+            assert!(RECORDED.lines().all(tested));
+            let refused = RECORDED.lines().filter(|line| line.contains(": refused: "));
+            println!("{} lines, {} refused", RECORDED.lines().count(), refused.count());
+        }
+    };
+}
+
+a_bundle_holds_what_one_proof_at_a_time_gives_it! {
+    each_at_a_height_of_its_own: OwnHeights,
+    all_in_one_block: OneApart,
+    all_in_one_path: OneFolded,
+    a_root_that_does_not_compute: NoRoot,
+    two_blocks_at_one_height: TwoBlocks,
+    a_copy_written_as_its_hash: CopyWritten,
+    roots_of_one_block_that_do_not_compute: OneNoRoot,
+    paths_of_one_block_that_disagree: Disagree,
 }
