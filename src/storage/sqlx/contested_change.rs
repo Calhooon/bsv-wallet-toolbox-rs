@@ -35,6 +35,7 @@
 //! ([`WithheldOnce`]), so nothing has to be opened again and no
 //! provider is asked. A store with no such row pays one seek of an index.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sqlx::SqliteConnection;
@@ -516,13 +517,15 @@ impl Judged {
         for coin in self.coins.values() {
             let by = coin.by.iter().filter(|by| self.line.stands(**by, &mined));
             let by: Vec<&i64> = by.collect();
-            for id in by
-                .iter()
-                .filter(|id| below.contains(id) || mined.contains(id))
-            {
-                let first = by.iter().all(|by| by == id || kept(by) < kept(id));
+            // The one whose place is kept ahead of every other's here.
+            let last = by.iter().filter_map(|id| kept(id)).max();
+            let mut at_last = by.iter().filter(|id| kept(id) == last);
+            let first = at_last.next().filter(|_| last.is_some());
+            let first = first.filter(|_| at_last.next().is_none());
+            for id in &by {
+                let built_on = below.contains(id) || mined.contains(id);
                 let offered = !self.withheld.contains_key(id);
-                if by.len() > 1 && offered && !(first && kept(id).is_some()) {
+                if by.len() > 1 && built_on && offered && first != Some(id) {
                     keep.insert(**id);
                 }
             }
@@ -590,10 +593,26 @@ async fn stood_on(conn: &mut SqliteConnection, ids: &BTreeSet<i64>) -> Result<Ha
 }
 
 /// The place of one that is not mined among those that spend its coins, the
-/// least first: how far an action of the wallet built on it keeps it ahead;
-/// whether it was received; whether no node was heard to have it, and when one
-/// was; its row.
-type Place = ((u8, i64), bool, bool, Option<i64>, i64);
+/// least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    /// How far an action of the wallet built on it keeps it ahead.
+    built_on: (u8, i64),
+    received: bool,
+    /// Whether no node was heard to have it, and when one was.
+    unheard: bool,
+    word: Option<i64>,
+    row: i64,
+}
+
+impl Place {
+    /// Its order at a coin whose row names `named`: of the wallet's own
+    /// actions the one named goes ahead.
+    fn at(self, named: Option<i64>) -> impl Ord {
+        let not_named = !self.received && named != Some(self.row);
+        (self.built_on, self.received, not_named, self)
+    }
+}
 
 impl Line {
     /// Those whose proof was checked, one kept for later too, and what they
@@ -650,149 +669,269 @@ fn withheld_of_line(
     let stands = |id: &i64| line.stands(*id, &mined);
     let stood = |id: &i64| stands_as.get(id).copied().unwrap_or_default();
 
-    let mut withheld = BTreeMap::new();
-    let ended = line.members.iter();
-    let ended = ended.filter(|(id, m)| m.status == "failed" && !stood(id).checked);
-    for (id, _) in ended {
-        withhold(line, *id, None, &checked, &mut withheld);
-    }
-    let mut spent: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    let mut holds: Vec<Option<i64>> = vec![None; coins.len()];
-    for (at, coin) in coins.iter().enumerate() {
-        for by in coin.by.iter().filter(|by| stands(by)) {
-            if mined.contains(by) {
-                holds[at].get_or_insert(*by);
-            } else {
-                spent.entry(*by).or_default().push(at);
-            }
-        }
-    }
-    // What each of them is built on, of those still to be judged.
-    let mut ground: HashMap<i64, Vec<i64>> = HashMap::new();
-    for id in spent.keys() {
-        for above in built_over(line, *id, &checked) {
-            if above != *id && spent.contains_key(&above) {
-                ground.entry(above).or_default().push(*id);
-            }
-        }
-    }
     let built_on = line.own_makers(stands_as).into_iter();
     let built_on = line.with_what_it_is_built_on(built_on);
-    let place = |id: &i64| -> Place {
+    let (new, brought) = match as_they {
+        AsThey::Stand => (None, false),
+        AsThey::CameToStand(new) => (Some(new), false),
+        AsThey::WereBrought(new) => (Some(new), true),
+    };
+    let new: Option<HashSet<i64>> = new.map(|new| new.iter().copied().collect());
+    let place = |id: i64| -> Place {
         let Stood {
             received,
             word,
             kept,
             ..
-        } = stood(id);
+        } = stood(&id);
         let word = word.filter(|_| received);
-        let ahead = match (kept.filter(|_| built_on.contains(id)), as_they) {
-            (Some(kept), _) => (0, kept.saturating_neg()),
-            _ if !built_on.contains(id) => (3, 0),
-            (None, AsThey::CameToStand(new) | AsThey::WereBrought(new)) if !new.contains(id) => {
-                (1, 0)
-            }
-            (None, AsThey::WereBrought(_)) => (2, 0),
-            _ => (3, 0),
+        let stood_before = new.as_ref().is_some_and(|new| !new.contains(&id));
+        let ahead = match kept {
+            _ if !built_on.contains(&id) => (3, 0),
+            Some(kept) => (0, kept.saturating_neg()),
+            None if stood_before => (1, 0),
+            None if brought => (2, 0),
+            None => (3, 0),
         };
-        (ahead, received, word.is_none(), word, *id)
-    };
-    let ahead = |other: &i64, id: &i64, at: usize| {
-        let (theirs, ours) = (place(other), place(id));
-        let own = !theirs.1 && !ours.1 && theirs.0 == ours.0;
-        match coins[at].named.filter(|_| own) {
-            Some(named) if named == *other => true,
-            Some(named) if named == *id => false,
-            _ => theirs < ours,
+        Place {
+            built_on: ahead,
+            received,
+            unheard: word.is_none(),
+            word,
+            row: id,
         }
     };
-    let mut left: Vec<i64> = spent.keys().copied().collect();
-    left.sort_by_key(place);
-    let mut open: HashSet<i64> = left.iter().copied().collect();
-    while !left.is_empty() {
-        let mut waiting = Vec::new();
-        let mut first_grounded = None;
-        let mut moved = false;
-        for id in left {
-            if withheld.contains_key(&id) {
-                open.remove(&id);
-                moved = true;
-                continue;
+
+    let mut walk = Walk::over(line, &checked);
+    let ended = line.members.iter();
+    let ended = ended.filter(|(id, m)| m.status == "failed" && !stood(id).checked);
+    let mut ended: Vec<i64> = ended.map(|(id, _)| *id).collect();
+    ended.sort_unstable();
+    for id in ended {
+        walk.withhold(id, None);
+    }
+    let mut wanted = Vec::new();
+    for coin in coins {
+        let by = coin.by.iter().copied().filter(|by| stands(by));
+        let (mined, open): (Vec<i64>, Vec<i64>) = by.partition(|by| mined.contains(by));
+        let Some(holder) = mined.first().copied() else {
+            wanted.push((open, coin.named));
+            continue;
+        };
+        for id in open {
+            walk.withhold(id, Some(holder));
+        }
+    }
+    // Of what is still to be judged alone.
+    for (mut by, named) in wanted {
+        by.retain(|id| !walk.withheld.contains_key(id));
+        walk.wanted(by.into_iter().map(place).collect(), named);
+    }
+    walk.walk_to_the_end()
+}
+
+/// THE WALK of [`withheld_of_line`]: each step takes one to its end, offered or
+/// withheld, and looks again at those alone that waited for it. So it is as long
+/// as the line and the spends of its coins, however they are linked.
+struct Walk {
+    /// What is built on each itself, no further than one `completed` or of a
+    /// checked proof.
+    built: HashMap<i64, Vec<i64>>,
+    /// Those still to be judged.
+    open: HashMap<i64, Open>,
+    queues: Vec<Queue>,
+    /// Of what each is built on itself, how many are still to be judged or stand
+    /// on one that is.
+    unsettled: HashMap<i64, usize>,
+    /// Those of `open` whose ground is offered, the first ahead.
+    grounded: BTreeSet<(Place, i64)>,
+    /// Those of them that are the first at each of their coins.
+    first: Vec<i64>,
+    withheld: BTreeMap<i64, Option<i64>>,
+}
+
+/// One still to be judged: the coins it spends, and at how many it is first.
+struct Open {
+    place: Place,
+    at: Vec<usize>,
+    first_at: usize,
+}
+
+/// Who wants a coin, the first ahead, and the first still to be judged.
+struct Queue {
+    by: Vec<i64>,
+    next: usize,
+}
+
+impl Walk {
+    fn over(line: &Line, checked: &HashSet<i64>) -> Self {
+        let goes_on = |by: &i64| {
+            let word = line.members.get(by).map(|m| m.status.as_str());
+            word.is_some_and(|word| word != "completed") && !checked.contains(by)
+        };
+        let mut built: HashMap<i64, Vec<i64>> = HashMap::new();
+        let spends = line.spends.iter().filter(|(_, _, by)| goes_on(by));
+        let pairs: BTreeSet<(i64, i64)> = spends.map(|(maker, _, by)| (*maker, *by)).collect();
+        for (maker, by) in pairs {
+            built.entry(maker).or_default().push(by);
+        }
+        Self {
+            built,
+            open: HashMap::new(),
+            queues: Vec::new(),
+            unsettled: HashMap::new(),
+            grounded: BTreeSet::new(),
+            first: Vec::new(),
+            withheld: BTreeMap::new(),
+        }
+    }
+
+    /// A coin that `by` want, whose row names `named`.
+    fn wanted(&mut self, mut by: Vec<Place>, named: Option<i64>) {
+        by.sort_by_key(|place| place.at(named));
+        let at = self.queues.len();
+        for place in &by {
+            let open = self.open.entry(place.row).or_insert_with(|| Open {
+                place: *place,
+                at: Vec::new(),
+                first_at: 0,
+            });
+            open.at.push(at);
+        }
+        let by = by.into_iter().map(|place| place.row).collect();
+        self.queues.push(Queue { by, next: 0 });
+    }
+
+    /// Puts `id` among the withheld, for `holder`, and what is built on it.
+    fn withhold(&mut self, id: i64, holder: Option<i64>) {
+        let mut next = vec![id];
+        let mut gone = Vec::new();
+        while let Some(id) = next.pop() {
+            if let Entry::Vacant(withheld) = self.withheld.entry(id) {
+                withheld.insert(holder);
+                next.extend(self.built.get(&id).into_iter().flatten());
+                gone.extend(self.open.remove(&id));
             }
-            let ours = &spent[&id];
-            if let Some(holder) = ours.iter().find_map(|at| holds[*at]) {
-                withhold(line, id, Some(holder), &checked, &mut withheld);
-                open.remove(&id);
-                moved = true;
-                continue;
+        }
+        for open in gone {
+            self.grounded.remove(&(open.place, open.place.row));
+            for at in open.at {
+                self.go_on_at(at);
             }
-            // One withheld since is open no more.
-            let is_open = |other: &i64| open.contains(other) && !withheld.contains_key(other);
-            let grounded = !ground.get(&id).into_iter().flatten().any(is_open);
-            let is_first = |at: &usize| {
-                let others = coins[*at].by.iter().filter(|by| **by != id && is_open(by));
-                !others.into_iter().any(|other| ahead(other, &id, *at))
-            };
-            if grounded && ours.iter().all(is_first) {
-                for at in ours {
-                    holds[*at] = Some(id);
+        }
+    }
+
+    /// The first at the coin `at` was judged: the next one is.
+    fn go_on_at(&mut self, at: usize) {
+        let queue = &mut self.queues[at];
+        let was = queue.next;
+        while (queue.by.get(queue.next)).is_some_and(|by| !self.open.contains_key(by)) {
+            queue.next = queue.next.saturating_add(1);
+        }
+        if queue.next == was {
+            return;
+        }
+        if let Some(id) = queue.by.get(queue.next).copied() {
+            self.is_first_at_one(id);
+        }
+    }
+
+    fn is_first_at_one(&mut self, id: i64) {
+        if let Some(open) = self.open.get_mut(&id) {
+            open.first_at = open.first_at.saturating_add(1);
+        }
+        self.look_at(id);
+    }
+
+    fn look_at(&mut self, id: i64) {
+        let Some(open) = self.open.get(&id) else {
+            return;
+        };
+        if open.first_at == open.at.len() && self.grounded.contains(&(open.place, id)) {
+            self.first.push(id);
+        }
+    }
+
+    /// `id` is offered, and holds its coins.
+    fn offer(&mut self, id: i64) {
+        let Some(open) = self.open.remove(&id) else {
+            return;
+        };
+        self.grounded.remove(&(open.place, id));
+        for at in open.at {
+            // Nobody goes on at a coin that is held.
+            let others = std::mem::take(&mut self.queues[at].by);
+            for other in others.into_iter().filter(|other| *other != id) {
+                self.withhold(other, Some(id));
+            }
+        }
+        self.settle(id);
+    }
+
+    /// `id`, and what it stands on, is judged: what is built on it has one the
+    /// less to wait for.
+    fn settle(&mut self, id: i64) {
+        let mut next = vec![id];
+        while let Some(id) = next.pop() {
+            for by in self.built.get(&id).into_iter().flatten().copied() {
+                let Some(left) = self.unsettled.get_mut(&by) else {
+                    continue;
+                };
+                *left = left.saturating_sub(1);
+                if *left > 0 {
+                    continue;
                 }
-                open.remove(&id);
-                moved = true;
-                continue;
+                match self.open.get(&by) {
+                    Some(open) => {
+                        self.grounded.insert((open.place, by));
+                        if open.first_at == open.at.len() {
+                            self.first.push(by);
+                        }
+                    }
+                    None => next.push(by),
+                }
             }
-            if grounded && first_grounded.is_none() {
-                first_grounded = Some(id);
-            }
-            waiting.push(id);
         }
-        if let Some(id) = first_grounded.filter(|_| !moved) {
-            for at in &spent[&id] {
-                holds[*at] = Some(id);
-            }
-            open.remove(&id);
-            waiting.retain(|other| *other != id);
-        } else if !moved {
-            // None of them stands on ground: a ring of parents, which no
-            // bytes make.
-            for id in &waiting {
-                withhold(line, *id, None, &checked, &mut withheld);
-            }
-            break;
-        }
-        left = waiting;
     }
-    withheld
-}
 
-/// `id` and what is built on it, no further than one `completed` or of
-/// `checked`.
-fn built_over(line: &Line, id: i64, checked: &HashSet<i64>) -> BTreeSet<i64> {
-    let mut over = BTreeSet::new();
-    let mut next = vec![id];
-    while let Some(id) = next.pop() {
-        if over.insert(id) {
-            let built = line.children(id).map(|(_, by)| by);
-            let open = |by: &i64| {
-                let word = line.members.get(by).map(|m| m.status.as_str());
-                word.is_some_and(|word| word != "completed") && !checked.contains(by)
+    fn walk_to_the_end(mut self) -> BTreeMap<i64, Option<i64>> {
+        // Whatever is built on one still to be judged is unsettled.
+        let mut next: Vec<i64> = self.open.keys().copied().collect();
+        let mut over: HashSet<i64> = HashSet::new();
+        let mut from: HashSet<i64> = next.iter().copied().collect();
+        while let Some(id) = next.pop() {
+            for by in self.built.get(&id).into_iter().flatten().copied() {
+                let left = self.unsettled.entry(by).or_default();
+                *left = left.saturating_add(1);
+                over.insert(by);
+                if from.insert(by) {
+                    next.push(by);
+                }
+            }
+        }
+        let on_ground = self.open.iter().filter(|(id, _)| !over.contains(id));
+        self.grounded = on_ground.map(|(id, open)| (open.place, *id)).collect();
+        let first = self.queues.iter().filter_map(|queue| queue.by.first());
+        let first: Vec<i64> = first.copied().collect();
+        for id in first {
+            self.is_first_at_one(id);
+        }
+        loop {
+            // Where each waits for another, one ahead of what it is built on.
+            let stuck = || self.grounded.first().map(|(_, id)| *id);
+            let Some(id) = self.first.pop().or_else(stuck) else {
+                break;
             };
-            next.extend(built.filter(open));
+            self.offer(id);
         }
-    }
-    over
-}
-
-/// Puts `id` in `withheld`, for `holder`, and what is built on it.
-fn withhold(
-    line: &Line,
-    id: i64,
-    holder: Option<i64>,
-    checked: &HashSet<i64>,
-    withheld: &mut BTreeMap<i64, Option<i64>>,
-) {
-    for id in built_over(line, id, checked) {
-        withheld.entry(id).or_insert(holder);
+        // None of the rest stands on ground: a ring of parents, which no bytes
+        // make.
+        let mut rest: Vec<i64> = self.open.keys().copied().collect();
+        rest.sort_unstable();
+        for id in rest {
+            self.withhold(id, None);
+        }
+        self.withheld
     }
 }
 
@@ -830,7 +969,7 @@ pub(crate) async fn shown_mined_on(
 /// [`shown_mined_on`] of any row of `txid`.
 pub(crate) async fn shown_mined_txid_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
     let rows: Vec<i64> =
-        sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+        sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = +?")
             .bind(txid)
             .fetch_all(&mut *conn)
             .await?;
@@ -1033,7 +1172,7 @@ pub(crate) async fn record_standing_on(
 ) -> Result<()> {
     let rows = format!(
         "SELECT transaction_id, user_id, status FROM transactions t \
-         WHERE txid = ? AND (status <> 'failed' OR {})",
+         WHERE txid = +? AND (status <> 'failed' OR {})",
         super::beaten::proof_checked("t.txid")
     );
     let rows: Vec<(i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(rows))
@@ -1128,15 +1267,19 @@ async fn record_rows_on(
         super::held_receipts::settle_first_node_words_on(conn, &completed).await?;
     }
     let mut to_check = Vec::new();
+    let mut to_show = BTreeMap::new();
     for row in standing {
         if row.status != "completed" || row.spends.makers.is_empty() {
             continue;
         }
         if has_checked_proof(conn, &row.txid).await? {
-            recorded |= show_parents_on(conn, user_id, row.spends.makers, now).await?;
+            to_show.extend(row.spends.makers);
         } else {
             to_check.push(row.txid);
         }
+    }
+    if !to_show.is_empty() {
+        recorded |= show_parents_on(conn, user_id, to_show, now).await?;
     }
     // What stood already and is built on keeps its place beside these; so does
     // what one of these is built on, and one that is mined now.
@@ -1171,25 +1314,25 @@ async fn record_inputs_of(
     spending: &[(i64, &Input)],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let mut any = false;
-    let coins: Vec<Outpoint> = spending.iter().map(|(_, i)| i.outpoint.clone()).collect();
+    let mut wanted: BTreeMap<&Outpoint, (&Input, BTreeSet<i64>)> = BTreeMap::new();
+    for (id, input) in spending {
+        let (_, by) = wanted
+            .entry(&input.outpoint)
+            .or_insert_with(|| (input, BTreeSet::new()));
+        by.insert(*id);
+    }
+    let coins: Vec<Outpoint> = wanted.keys().map(|coin| (*coin).clone()).collect();
     let spenders = spends::who_spends(conn, user_id, &coins, None).await?;
-    for ((id, input), spenders) in spending.iter().zip(spenders) {
-        let holder = input.spent_by.filter(|_| input.held);
-        let others: BTreeSet<i64> = spenders
-            .iter()
-            .map(|spender| spender.transaction_id)
-            .chain(holder)
-            .filter(|other| other != id)
-            .collect();
-        if !others.is_empty() || input.maker_status == "failed" {
-            any = true;
-            record_on(conn, *id, input.output_id, now).await?;
-        }
-        for other in others {
-            record_on(conn, other, input.output_id, now).await?;
+    let mut records = Vec::new();
+    for ((input, mut by), spenders) in wanted.into_values().zip(spenders) {
+        by.extend(spenders.iter().map(|spender| spender.transaction_id));
+        by.extend(input.spent_by.filter(|_| input.held));
+        if by.len() > 1 || input.maker_status == "failed" {
+            records.extend(by.iter().map(|id| (*id, input.output_id)));
         }
     }
+    let any = !records.is_empty();
+    record_on(conn, records, now).await?;
     Ok(any)
 }
 
@@ -1209,11 +1352,9 @@ pub(crate) async fn record_shared_on(
         .into_iter()
         .map(|(_, input)| (input.outpoint, input.output_id))
         .collect();
-    for (id, coin) in &spending {
-        if let Some(output_id) = rows.get(coin) {
-            record_on(conn, *id, *output_id, now).await?;
-        }
-    }
+    let of_rows = spending.iter();
+    let of_rows = of_rows.filter_map(|(id, coin)| Some((*id, *rows.get(coin)?)));
+    record_on(conn, of_rows, now).await?;
     spending.retain(|(_, coin)| !rows.contains_key(coin));
     record_outside_on(conn, user_id, spending, now).await?;
     settle_places_on(conn, user_id, AsThey::WereBrought(&[])).await?;
@@ -1251,8 +1392,8 @@ pub(crate) async fn record_started_on(
 /// The records of each of `spending`, a transaction that stands and a coin it
 /// spends THAT THE STORE HOLDS NO ROW OF, and those of each other that stands
 /// and spends that coin, by the index of inputs. What two of them share is
-/// recorded by one coin: a second says nothing more of the two. Answers whether
-/// any is new.
+/// recorded by one coin: a second that the same ones spend says nothing more of
+/// them. Answers whether any is new.
 async fn record_outside_on(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -1264,26 +1405,49 @@ async fn record_outside_on(
     };
     // Of one alone the others are asked for: nearly always there is none.
     let alone = Some(*first).filter(|first| spending.iter().all(|(id, _)| id == first));
-    let (ids, coins): (Vec<i64>, Vec<Outpoint>) = spending.into_iter().unzip();
+    let mut wanted: BTreeMap<Outpoint, BTreeSet<i64>> = BTreeMap::new();
+    for (id, coin) in spending {
+        wanted.entry(coin).or_default().insert(id);
+    }
+    let coins: Vec<Outpoint> = wanted.keys().cloned().collect();
     let spenders = spends::who_spends(conn, user_id, &coins, alone).await?;
-    let mut told: HashSet<(i64, i64)> = HashSet::new();
+    let mut told: HashSet<BTreeSet<i64>> = HashSet::new();
     let mut records: BTreeSet<String> = BTreeSet::new();
-    for ((id, coin), spenders) in ids.into_iter().zip(&coins).zip(spenders) {
-        let others = spenders.iter().map(|spender| spender.transaction_id);
-        let others: BTreeSet<i64> = others.filter(|other| *other != id).collect();
-        let mut new = false;
-        for other in &others {
-            new |= told.insert((id.min(*other), id.max(*other)));
-        }
-        if new {
-            let who = others.into_iter().chain([id]);
-            records.extend(
-                who.map(|who| {
-                    serde_json::json!({ "transactionId": who, "coin": coin }).to_string()
-                }),
-            );
+    for ((coin, mut by), spenders) in wanted.into_iter().zip(spenders) {
+        by.extend(spenders.iter().map(|spender| spender.transaction_id));
+        if by.len() > 1 && !told.contains(&by) {
+            records
+                .extend(by.iter().map(|id| {
+                    serde_json::json!({ "transactionId": id, "coin": coin }).to_string()
+                }));
+            told.insert(by);
         }
     }
+    write_records_on(conn, &records, now).await
+}
+
+/// The records of `pairs`, each a transaction that stands and the row of a coin
+/// it spends, which another holds or whose maker is ended. Answers whether any
+/// is new.
+pub(crate) async fn record_on(
+    conn: &mut SqliteConnection,
+    pairs: impl IntoIterator<Item = (i64, i64)>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    let details = |(transaction_id, output_id): (i64, i64)| {
+        serde_json::json!({ "transactionId": transaction_id, "outputId": output_id }).to_string()
+    };
+    write_records_on(conn, &pairs.into_iter().map(details).collect(), now).await
+}
+
+/// THE ONE WRITE OF THE RECORDS, each once: those the store holds are read
+/// through once, whatever the count of the new ones. Answers whether any is
+/// new.
+async fn write_records_on(
+    conn: &mut SqliteConnection,
+    records: &BTreeSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
     if records.is_empty() {
         return Ok(false);
     }
@@ -1293,7 +1457,7 @@ async fn record_outside_on(
            (SELECT details FROM monitor_events WHERE event = ?1 AND details IS NOT NULL)",
     )
     .bind(CONTESTED_INPUT_EVENT)
-    .bind(serde_json::to_string(&records)?)
+    .bind(serde_json::to_string(records)?)
     .bind(now)
     .execute(&mut *conn)
     .await?;
@@ -1322,7 +1486,9 @@ async fn show_parents_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
     let mut seen = HashSet::new();
-    let mut recorded = false;
+    // Asked for all of them at once: a chain of them is read once.
+    let mut held: Vec<(i64, Input)> = Vec::new();
+    let mut outside: Vec<(i64, Outpoint)> = Vec::new();
     let mut to_show: Vec<(i64, (String, String))> = makers.into_iter().collect();
     while let Some((maker, (txid, was))) = to_show.pop() {
         if !seen.insert(maker) {
@@ -1347,10 +1513,8 @@ async fn show_parents_on(
             super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
             spends = inputs_on(conn, user_id, &tx).await?.remove(0);
         }
-        let held = spends.held.iter().map(|i| (maker, i));
-        recorded |= record_inputs_of(conn, user_id, &held.collect::<Vec<_>>(), now).await?;
-        let outside = spends.outside.into_iter().map(|coin| (maker, coin));
-        recorded |= record_outside_on(conn, user_id, outside.collect(), now).await?;
+        held.extend(spends.held.into_iter().map(|input| (maker, input)));
+        outside.extend(spends.outside.into_iter().map(|coin| (maker, coin)));
         tracing::warn!(
             txid = %txid,
             was = %was,
@@ -1359,7 +1523,9 @@ async fn show_parents_on(
         );
         to_show.extend(spends.makers);
     }
-    Ok(recorded)
+    let held: Vec<(i64, &Input)> = held.iter().map(|(id, input)| (*id, input)).collect();
+    let recorded = record_inputs_of(conn, user_id, &held, now).await?;
+    Ok(recorded | record_outside_on(conn, user_id, outside, now).await?)
 }
 
 /// Puts the request of `txid` where the proof task asks at its own pace,
@@ -1434,6 +1600,7 @@ pub(crate) async fn record_standing_over(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let mined = line.mined();
+    let mut records = Vec::new();
     for id in ids {
         for (vout, child) in line.children(*id) {
             if !line.stands(child, &mined) {
@@ -1448,11 +1615,10 @@ pub(crate) async fn record_standing_over(
             .bind(child)
             .fetch_optional(&mut *conn)
             .await?;
-            if let Some(coin) = coin {
-                record_on(conn, child, coin, now).await?;
-            }
+            records.extend(coin.map(|coin| (child, coin)));
         }
     }
+    record_on(conn, records, now).await?;
     Ok(())
 }
 
@@ -1542,9 +1708,16 @@ async fn drop_settled_on(conn: &mut SqliteConnection, back: &[i64], gone: &[Stri
     coins.retain(|_, coin| coin.touched && !coin.over && !coin.records.iter().any(|r| r.alone));
     let mut dropped: Vec<i64> = Vec::new();
     let mut settled: Vec<i64> = Vec::new();
-    for ((user_id, outpoint), coin) in coins {
-        let by_bytes = spends::who_spends(conn, user_id, &[outpoint], None).await?;
-        let by_bytes = by_bytes.iter().flatten().map(|s| s.transaction_id);
+    // Who spends them, asked once a user: they are in the order of the users.
+    let mut by_bytes: Vec<Vec<spends::Spender>> = Vec::new();
+    let places: Vec<(i64, Outpoint)> = coins.keys().cloned().collect();
+    for of_one in places.chunk_by(|(one, _), (other, _)| one == other) {
+        let (user_id, _) = of_one[0];
+        let outpoints: Vec<Outpoint> = of_one.iter().map(|(_, coin)| coin.clone()).collect();
+        by_bytes.extend(spends::who_spends(conn, user_id, &outpoints, None).await?);
+    }
+    for (coin, by_bytes) in coins.into_values().zip(by_bytes) {
+        let by_bytes = by_bytes.iter().map(|s| s.transaction_id);
         let mut wanted_by: BTreeSet<i64> = by_bytes.collect();
         let recorded = coin.records.iter().filter(|r| r.stands);
         wanted_by.extend(recorded.map(|r| r.tx));
@@ -1596,7 +1769,7 @@ pub(crate) async fn record_displaced_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands {
-        record_on(conn, holder, output_id, now).await?;
+        record_on(conn, [(holder, output_id)], now).await?;
     }
     Ok(())
 }
@@ -1629,29 +1802,6 @@ pub(crate) async fn unsigned_holders_on(
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().collect())
-}
-
-/// One record, once: `transaction_id` stands and spends `output_id`, which
-/// another holds or whose maker is ended.
-pub(crate) async fn record_on(
-    conn: &mut SqliteConnection,
-    transaction_id: i64,
-    output_id: i64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    let details =
-        serde_json::json!({ "transactionId": transaction_id, "outputId": output_id }).to_string();
-    sqlx::query(
-        "INSERT INTO monitor_events (event, details, created_at, updated_at) \
-         SELECT ?1, ?2, ?3, ?3 WHERE NOT EXISTS \
-           (SELECT 1 FROM monitor_events WHERE event = ?1 AND details = ?2)",
-    )
-    .bind(CONTESTED_INPUT_EVENT)
-    .bind(details)
-    .bind(now)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
