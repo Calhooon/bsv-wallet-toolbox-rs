@@ -167,7 +167,11 @@ impl StorageSqlx {
     }
 
     /// [`Self::root_is_over`], read on `conn`.
-    async fn root_is_over_on(&self, conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    pub(in crate::storage::sqlx) async fn root_is_over_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<bool> {
         if let Some(evidence) = self.standing_evidence_on(conn, txid).await? {
             tracing::warn!(
                 txid = %txid,

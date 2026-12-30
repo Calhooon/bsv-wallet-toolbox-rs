@@ -206,13 +206,21 @@ const SOURCES_SQL: &str = "\
     UNION SELECT other_txid FROM action_relations \
       WHERE transaction_id = ?1 AND kind LIKE 'names:%' AND holds = 1";
 
+/// Whether a request of the txid `?1` has not ended.
+const REQUEST_WAITS_SQL: &str = "\
+    SELECT EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid IN (?1, upper(?1)) \
+      AND status NOT IN ('failed', 'invalid', 'doubleSpend'))";
+
 impl StorageSqlx {
     /// Ends each action that waits to be signed or sent and stands on a failed
-    /// payment, with what is built on it, each in a write of its own: how
-    /// many. One a broadcaster may hold is left (`held.rs`), and so is one that
-    /// is built on something `completed` or that something `completed` is
-    /// built on. The coins it held are asked after as
-    /// every ended action's are (`ended_line`).
+    /// payment that is over ([`Self::is_over_on`]), with what is built on it,
+    /// each in a write of its own: how many. Where the payment may come back
+    /// the action is left as it is, its coins held: nothing signs, queues or
+    /// posts it meanwhile, the send pass posts it once the payment is back, and
+    /// its host may abort it. One a broadcaster may hold is left (`held.rs`),
+    /// and so is one that is built on something `completed` or that something
+    /// `completed` is built on. The coins it held are asked after as every
+    /// ended action's are (`ended_line`).
     pub(super) async fn end_unsent_over_failed(
         &self,
         services: Option<&dyn WalletServices>,
@@ -233,7 +241,7 @@ impl StorageSqlx {
     /// The failed payment the action `id` stands on, read ahead of any write.
     async fn waits_over_failed(&self, id: i64) -> Result<Option<String>> {
         let mut conn = self.pool().acquire().await?;
-        waits_over_failed_on(&mut conn, id).await
+        self.waits_over_failed_on(&mut conn, id).await
     }
 
     async fn end_unsent(
@@ -244,7 +252,7 @@ impl StorageSqlx {
     ) -> Result<usize> {
         let mut write = self.write_tx().await?;
         // Read again in this write: it may have moved, or the payment come back.
-        if waits_over_failed_on(&mut write, id).await?.is_none() {
+        if self.waits_over_failed_on(&mut write, id).await?.is_none() {
             return Ok(0);
         }
         let mut line = super::spends::built_on(&mut write, &[id]).await?;
@@ -274,34 +282,53 @@ impl StorageSqlx {
         );
         Ok(ended.with_it.len())
     }
-}
 
-async fn waits_over_failed_on(conn: &mut SqliteConnection, id: i64) -> Result<Option<String>> {
-    let waits: Option<Waiting> = sqlx::query_as(WAITS_SQL)
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some((id, raw_tx, Some(stored))) = waits else {
-        return Ok(None);
-    };
-    let roots = match raw_tx.filter(|raw| !raw.is_empty()) {
-        Some(raw) => parse_input_txids(&raw).unwrap_or_default(),
-        None => {
-            sqlx::query_scalar(SOURCES_SQL)
-                .bind(id)
-                .fetch_all(&mut *conn)
-                .await?
+    /// The payment the action `id` stands on that is over, while it waits.
+    async fn waits_over_failed_on(
+        &self,
+        conn: &mut SqliteConnection,
+        id: i64,
+    ) -> Result<Option<String>> {
+        let waits: Option<Waiting> = sqlx::query_as(WAITS_SQL)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some((id, raw_tx, Some(stored))) = waits else {
+            return Ok(None);
+        };
+        let roots = match raw_tx.filter(|raw| !raw.is_empty()) {
+            Some(raw) => parse_input_txids(&raw).unwrap_or_default(),
+            None => {
+                sqlx::query_scalar(SOURCES_SQL)
+                    .bind(id)
+                    .fetch_all(&mut *conn)
+                    .await?
+            }
+        };
+        if roots.is_empty() {
+            return Ok(None);
         }
-    };
-    if roots.is_empty() {
-        return Ok(None);
-    }
-    for failed in failed_under(conn, &stored, None, &roots).await?.failed {
-        if stands_below_none_completed(conn, id, &failed).await? {
-            return Ok(Some(failed));
+        for failed in failed_under(conn, &stored, None, &roots).await?.failed {
+            if self.is_over_on(conn, &failed).await?
+                && stands_below_none_completed(conn, id, &failed).await?
+            {
+                return Ok(Some(failed));
+            }
         }
+        Ok(None)
     }
-    Ok(None)
+
+    /// Whether the failed payment `txid` is over, by the test the records use
+    /// (`ended_roots.rs`): no word of the chain says otherwise of it or of what
+    /// is built on it, and no request of it still waits for one. One with no
+    /// request is asked about no more.
+    async fn is_over_on(&self, conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+        let waits: bool = sqlx::query_scalar(REQUEST_WAITS_SQL)
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(!waits && self.root_is_over_on(conn, txid).await?)
+    }
 }
 
 /// Whether the action `id` is built on `failed` with nothing `completed`
