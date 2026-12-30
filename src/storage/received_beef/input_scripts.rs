@@ -3,6 +3,9 @@
 //! each unproven ancestor) is run against the locking script and satoshis
 //! of the output it spends, under the node's mempool word for that input.
 //!
+//! Ahead of the scripts, and in the read that finds what to run, one coin is
+//! spent once (`coin_spends.rs`).
+//!
 //! The rule is the 0.14 line's (toolbox #422, `live_word::input_word` and
 //! `judge_input` there), built here from what bsv-rs 0.8 offers
 //! (`ProtocolEra`, `ScriptFlags::standard`, `Spend::with_transaction`):
@@ -36,6 +39,7 @@ use bsv_rs::script::{
 use bsv_rs::transaction::beef_stream::{display_hex, ChainTip, Element, Hash32, TxBody};
 use bsv_rs::transaction::{BeefStream, ChainTracker};
 
+use super::coin_spends::CoinSpends;
 use crate::error::{Error, Result};
 
 /// The work bound of one input, in bsv-rs's `work_limit` units (one per
@@ -174,11 +178,21 @@ pub(crate) async fn mining_tip(tracker: &dyn ChainTracker) -> Option<ChainTip> {
     tracker.mining_tip().await.ok().flatten()
 }
 
-fn refused(offset: u64, txid: &Hash32, input: u32, why: impl std::fmt::Display) -> Error {
+pub(super) fn refused(
+    offset: u64,
+    txid: &Hash32,
+    input: u32,
+    why: impl std::fmt::Display,
+) -> Error {
     Error::ValidationError(format!(
         "spend refused at offset {offset}, input {input} of {}: {why}",
         display_hex(txid)
     ))
+}
+
+/// Why an input is refused whose coin the BEEF does not leave to it.
+pub(super) fn no_unspent_output(vout: u32) -> String {
+    format!("the parent has no unspent output at vout {vout}")
 }
 
 fn stream_fault() -> Error {
@@ -226,17 +240,20 @@ struct Pass<'a> {
 /// prove (no BUMP of its own, its txid in no BUMP, or exactly 64 bytes
 /// long: BRC-237, `crate::proof_leaf`) against the output it spends, under
 /// its word: the subject and every unproven ancestor. A transaction the
-/// BEEF proves is not run.
+/// BEEF proves is not run. Before any script runs, the BEEF spends each coin
+/// once ([`CoinSpends`]).
 pub(crate) fn verify_unproven_inputs(
     bytes: &[u8],
     network: &str,
     tip: Option<ChainTip>,
 ) -> Result<()> {
-    // One read: the heights the BUMPs prove and the outputs an unproven
-    // transaction's inputs name.
+    // One read: the heights the BUMPs prove, the outputs an unproven
+    // transaction's inputs name, and the coins every transaction spends (the
+    // BUMPs come ahead of the transactions, so `heights` is whole by then).
     let mut heights: HashMap<Hash32, u64> = HashMap::new();
     let mut unproven: Vec<(Hash32, Vec<(Hash32, u32)>)> = Vec::new();
     let mut unprovable: HashSet<Hash32> = HashSet::new();
+    let mut coins = CoinSpends::default();
     for element in BeefStream::new(bytes) {
         match element.map_err(|_| stream_fault())? {
             Element::Bump(bump) => {
@@ -252,13 +269,17 @@ pub(crate) fn verify_unproven_inputs(
                 bump_index,
                 body,
                 ..
-            } if bump_index.is_none() || !crate::proof_leaf::path_can_prove(&body.raw) => {
-                if !crate::proof_leaf::path_can_prove(&body.raw) {
+            } => {
+                let provable = crate::proof_leaf::path_can_prove(&body.raw);
+                coins.read(txid, &body, provable && heights.contains_key(&txid))?;
+                if !provable {
                     unprovable.insert(txid);
                 }
-                unproven.push((txid, body.inputs.iter().map(|i| (i.prev, i.vout)).collect()))
+                if bump_index.is_none() || !provable {
+                    unproven.push((txid, body.inputs.iter().map(|i| (i.prev, i.vout)).collect()))
+                }
             }
-            _ => {}
+            Element::TxidOnly { .. } => {}
         }
     }
     // Nor does a BUMP leaf naming a 64-byte entry's txid prove it, nor give
@@ -422,12 +443,7 @@ impl Pass<'_> {
                 .outputs
                 .get(&input.vout)
                 .filter(|_| spent_once.insert((input.prev, input.vout)))
-                .ok_or_else(|| {
-                    refusal(format!(
-                        "the parent has no unspent output at vout {}",
-                        input.vout
-                    ))
-                })?;
+                .ok_or_else(|| refusal(no_unspent_output(input.vout)))?;
             sources.push(coin);
         }
         let transaction = transaction_cache(body);
