@@ -767,6 +767,7 @@ fn a_standing_as_json() {
         at: at(),
     };
     let standing = SentStanding {
+        reference: "an action".into(),
         txid: Some(RIVAL.into()),
         state: SentState::Ended(SentEnd {
             cause: SentEndCause::BuiltOnEnded,
@@ -789,6 +790,7 @@ fn a_standing_as_json() {
         }],
     };
     let form = json!({
+        "reference": "an action",
         "txid": RIVAL,
         "state": {"ended": {
             "cause": "builtOnEnded", "rival": [RIVAL, 7], "over": null, "at": null,

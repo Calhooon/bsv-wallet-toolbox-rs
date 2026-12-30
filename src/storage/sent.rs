@@ -37,6 +37,9 @@ const RIVALS_MAX: usize = 4;
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct SentStanding {
+    /// The action it is, by its reference: what `abortAction` is called with
+    /// to abort exactly this one. A store can hold two rows of one txid.
+    pub reference: String,
     /// Its transaction; `None` while it is not signed.
     pub txid: Option<String>,
     /// Where it stands.

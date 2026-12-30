@@ -105,7 +105,7 @@ const NON_ABORTABLE_STATUSES: &[TransactionStatus] =
 pub(super) struct TransactionRecord {
     pub(super) transaction_id: i64,
     pub(super) status: String,
-    is_outgoing: bool,
+    pub(super) is_outgoing: bool,
     pub(super) txid: Option<String>,
     pub(super) reference: String,
 }
@@ -689,7 +689,9 @@ pub(crate) async fn chain_evidence_for(
 /// Find a transaction by reference or txid.
 ///
 /// First searches by reference. If not found and the reference looks like
-/// a txid (64 hex characters), also searches by txid.
+/// a txid (64 hex characters), also searches by txid. The one function by
+/// which the abort, and a read of what may be aborted, find the row: of two
+/// rows of one txid both take the same.
 pub(super) async fn find_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -768,35 +770,6 @@ async fn find_transaction_by_txid(
         })),
         None => Ok(None),
     }
-}
-
-/// The action the user made that `of` names: its reference, or its txid. Of
-/// several rows of one txid, one that has not ended.
-pub(super) async fn find_made(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    of: &str,
-) -> Result<Option<TransactionRecord>> {
-    let row = sqlx::query(
-        "SELECT transaction_id, status, is_outgoing, txid, reference FROM transactions \
-         WHERE (reference = ?1 OR txid = ?2) AND +user_id = ?3 AND +is_outgoing = 1 \
-         ORDER BY reference = ?1 DESC, status = 'failed', transaction_id LIMIT 1",
-    )
-    .bind(of)
-    .bind(is_potential_txid(of).then_some(of))
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    row.map(|row| {
-        Ok(TransactionRecord {
-            transaction_id: get(&row, "transaction_id")?,
-            status: get(&row, "status")?,
-            is_outgoing: get(&row, "is_outgoing")?,
-            txid: get(&row, "txid")?,
-            reference: get(&row, "reference")?,
-        })
-    })
-    .transpose()
 }
 
 /// Check if a string could potentially be a transaction ID.

@@ -15,7 +15,9 @@
 
 use sqlx::SqliteConnection;
 
-use super::abort_action::{abort_verdict_on, find_made, AbortVerdict, ClosedBy, TransactionRecord};
+use super::abort_action::{
+    abort_verdict_on, find_transaction, AbortVerdict, ClosedBy, TransactionRecord,
+};
 use super::abort_recovery::never_posted_on;
 use super::end_record::EndCause;
 use super::held::beaten_for_good_on;
@@ -28,8 +30,8 @@ use crate::storage::{
     ServiceSaid,
 };
 
-/// Where the payment `of`, a reference or a txid, stands; `None` where the
-/// user made no such payment.
+/// Where the payment `of`, a reference or a txid, stands: of the row that an
+/// abort of `of` finds. `None` where that is no payment the user made.
 // Not a write: the pool's connections are `query_only`.
 #[allow(clippy::disallowed_methods)]
 pub(super) async fn standing_of(
@@ -38,7 +40,8 @@ pub(super) async fn standing_of(
     of: &str,
 ) -> Result<Option<SentStanding>> {
     let mut read = storage.pool().begin().await?;
-    let standing = match find_made(&mut read, user_id, of).await? {
+    let found = find_transaction(&mut read, user_id, of).await?;
+    let standing = match found.filter(|tx| tx.is_outgoing) {
         Some(tx) => Some(standing_on(storage, &mut read, &tx).await?),
         None => None,
     };
@@ -74,6 +77,7 @@ async fn standing_on(
         }
     };
     Ok(SentStanding {
+        reference: tx.reference.clone(),
         txid: txid.map(str::to_string),
         state,
         may,

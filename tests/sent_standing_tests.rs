@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::primitives::{to_base64, PrivateKey};
-use bsv_rs::transaction::{MerklePath, Transaction};
+use bsv_rs::transaction::{Beef, MerklePath, Transaction};
 use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::benchmark_support::{LoopbackAnswer, LoopbackTable};
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
@@ -148,6 +148,8 @@ impl Of {
         assert!(names.is_sorted(), "{row}: {names:?}");
         names.dedup();
         assert_eq!(names.len(), read.services.len(), "{row}: one entry each");
+        let by_reference = self.read(&read.reference).await;
+        assert_eq!(by_reference.as_ref(), Some(&read), "{row}: by reference");
         let json = serde_json::to_string(&read).unwrap();
         let back: SentStanding = serde_json::from_str(&json).unwrap();
         assert_eq!(back, read, "{row}: {json}");
@@ -931,6 +933,107 @@ async fn an_action_that_ended_before_it_was_signed() {
             .unwrap();
     let row = "not signed, ended with what it was built on";
     ended(&s, row, &built, SentEndCause::BuiltOnEnded).await;
+}
+
+/// One coin of the caller's, paid out whole: made twice, it is one
+/// transaction. Its txid, and the bundle a payee is given.
+async fn pays_a_named_coin_whole(w: &W) -> (String, Vec<u8>) {
+    let (beef, txid) = common::spend_beef(10, common::anyone_lock());
+    // 9500 satoshis in, and 9 for the fee: no change.
+    let mut args = payment_of(9491, true, true);
+    args.input_beef = Some(beef.clone());
+    args.inputs = Some(vec![CreateActionInput {
+        outpoint: Outpoint {
+            txid: txid.parse().unwrap(),
+            vout: 0,
+        },
+        input_description: "a coin from outside".into(),
+        unlocking_script: Some(common::anyone_unlock().to_binary()),
+        unlocking_script_length: None,
+        sequence_number: None,
+    }]);
+    let made = w.create_action(args, APP).await.unwrap();
+    let mut bundle = Beef::from_binary(&beef).unwrap();
+    bundle.merge_raw_tx(made.tx.unwrap(), None).unwrap();
+    let txid = made.txid.unwrap();
+    let given = bundle.to_binary_atomic(txid).unwrap();
+    (txid.to_string(), given)
+}
+
+/// The rows of `txid`, the first made first: reference, word, made here.
+async fn rows_of(store: &StorageSqlx, txid: &str) -> Vec<(String, String, bool)> {
+    sqlx::query_as(
+        "SELECT reference, status, is_outgoing FROM transactions WHERE txid = ? \
+         ORDER BY transaction_id",
+    )
+    .bind(txid)
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+/// A store can hold two rows of one txid. By the txid the read answers for
+/// the row the abort finds by it, and names that row; by its reference each
+/// is asked, and aborted, by itself.
+#[tokio::test]
+async fn two_rows_of_one_transaction() {
+    let (store, w, _) = funded(1).await;
+    let s = of(&store, w.identity_key()).await;
+    let (txid, bytes) = pays_a_named_coin_whole(&w).await;
+    s.abort(&txid).await.unwrap();
+    assert_eq!(pays_a_named_coin_whole(&w).await.0, txid, "made again");
+    let rows = rows_of(&store, &txid).await;
+    let words: Vec<_> = rows.iter().map(|(_, word, _)| word.as_str()).collect();
+    assert_eq!(words, ["failed", "nosend"]);
+    let out = || Some(SentBecause::BytesMayBeOut);
+    let may = SentMay::DoNotPayAgain;
+    for (row, named) in [
+        ("ended and made again, by its txid", &txid),
+        ("the ended one, by its reference", &rows[0].0),
+    ] {
+        let read = s.reads(row, named, "ended", may, out()).await;
+        assert_eq!(read.reference, rows[0].0, "{row}");
+    }
+    let row = "the one made again, by its reference";
+    let again = &rows[1].0;
+    let read = s.reads(row, again, "not sent", SentMay::Abort, None).await;
+    assert_eq!((&read.reference, read.txid.as_ref()), (again, Some(&txid)));
+
+    // Received first, and then made here.
+    let (store, w, _) = funded(1).await;
+    let s = of(&store, w.identity_key()).await;
+    let insertion = BasketInsertion {
+        basket: "tokens".into(),
+        custom_instructions: None,
+        tags: None,
+    };
+    let args = InternalizeActionArgs {
+        tx: bytes,
+        outputs: vec![InternalizeOutput {
+            output_index: 0,
+            protocol: "basket insertion".into(),
+            payment_remittance: None,
+            insertion_remittance: Some(insertion),
+        }],
+        description: "its own payment in".into(),
+        labels: None,
+        seek_permission: None,
+    };
+    w.internalize_action(args, APP).await.unwrap();
+    assert_eq!(pays_a_named_coin_whole(&w).await.0, txid);
+    let rows = rows_of(&store, &txid).await;
+    let here: Vec<_> = rows.iter().map(|(_, _, here)| *here).collect();
+    assert_eq!(here, [false, true]);
+    let refused = s.abort(&txid).await.unwrap_err();
+    assert!(refused.contains("outgoing"), "{refused}");
+    assert_eq!(s.read(&txid).await, None, "the row the abort finds");
+    // The post of the received one was taken, and it is one transaction.
+    let row = "received ahead of it, by its reference";
+    let held = held_by(&["MockProvider"]);
+    let read = s
+        .reads(row, &rows[1].0, "trying", SentMay::Wait, held)
+        .await;
+    assert_eq!(read.reference, rows[1].0);
 }
 
 /// Every end, by its cause.

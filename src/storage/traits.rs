@@ -742,8 +742,10 @@ pub trait WalletStorageReader: Send + Sync {
 
     /// Where the payment `of`, an action's reference or its txid, stands
     /// (#1094): its state, what its person may do and why no more, and what
-    /// each service said of it. `None` where the wallet made no such payment,
-    /// a received one among them. ONLY [`crate::storage::SentMay::PayAgain`]
+    /// each service said of it. It is of the row that `abortAction` finds by
+    /// `of`: where a store holds two rows of one txid the first of them, named
+    /// by the answer's reference. `None` where that is no payment the wallet
+    /// made, a received one among them. ONLY [`crate::storage::SentMay::PayAgain`]
     /// says that a second payment is safe, and only a checked proof of another
     /// transaction that spends a coin of the payment, as deep as the store
     /// asks, has it answered. It reads only, asks no service and decides
