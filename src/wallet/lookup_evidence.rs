@@ -406,15 +406,14 @@ fn bump_roots(bytes: &[u8]) -> std::result::Result<Vec<(u64, Hash32)>, Refused> 
 /// since 0.12 (#1076); this door takes no output beside one, and asks before
 /// the verifier runs, so no other answer depends on which spend it reads first.
 ///
-/// The heights are the verifier's (bsv-rs 0.12.0 `beef_stream`): a txid's is
-/// that of the earliest BUMP with it at level 0, whatever its own entry names
+/// The heights are the verifier's (bsv-rs 0.12.2 `beef_stream`): a txid's is
+/// that of the last BUMP with it at level 0, whatever its own entry names
 /// (`BeefIndex::proven_source_height`), and a transaction of 64 bytes has none
 /// and is unproven (BRC-237). The BUMPs lead the wire.
 fn spends_a_pre_genesis_coin(
     bytes: &[u8],
     genesis_height: u32,
 ) -> std::result::Result<bool, Refused> {
-    let mut placed = HashSet::new();
     let mut early = HashSet::new();
     let mut spent = Vec::new();
     for element in BeefStream::new(bytes) {
@@ -422,8 +421,10 @@ fn spends_a_pre_genesis_coin(
             Element::Bump(bump) => {
                 let below = bump.block_height < u64::from(genesis_height);
                 for txid in bump.proven() {
-                    if placed.insert(*txid) && below {
+                    if below {
                         early.insert(*txid);
+                    } else {
+                        early.remove(txid);
                     }
                 }
             }

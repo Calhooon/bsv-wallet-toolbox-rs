@@ -201,7 +201,8 @@ both workspaces, and a dependent moves its own requirement with it;
 It then moves from `"0.11.3"` to `"0.12"` (0.12.0 resolved at the move, #1076), in
 both workspaces. A caret on 0.11 does not take 0.12, so a dependent moves its own
 requirement with this crate, and builds with Rust 1.89 or later, the library's
-minimum; `tools/dependents-check.sh` was not run at the move.
+minimum; `tools/dependents-check.sh` was not run at the move. The floor is
+`"0.12.2"` since 2026-12-30, in both workspaces.
 
 ### Re-pin plan
 
