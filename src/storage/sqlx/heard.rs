@@ -19,88 +19,75 @@
 //! walks. A sync carries the request's history whole: the newer copy stands,
 //! and two stores' records are not merged.
 
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 
 use crate::services::post_answer::{PostAnswer, TxAnswer};
 use crate::services::PostBeefResult;
-use crate::storage::sent::{is_explorer, shown_name, HeardWord};
+use crate::storage::sent::{is_explorer, shown_name, HeardKind, HeardWord};
 
 /// The key of a request's history this module keeps.
 const HEARD: &str = "heard";
 
-/// What is kept of one service.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(super) struct Service {
-    /// The start of a post that is out to it and has not reported.
-    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
-    pub out: Option<DateTime<Utc>>,
-    /// The start of the last post known to have gone to it.
-    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
-    pub posted_at: Option<DateTime<Utc>>,
-    /// The first refusal heard from it.
-    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
-    pub first_refusal: Option<HeardWord>,
-    /// Its last answer, silence included.
-    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
-    pub last: Option<HeardWord>,
-    /// Its last take: one that says less does not replace it.
-    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
-    pub last_take: Option<HeardWord>,
-}
-
-/// A field that does not read is none, and the others stand.
-fn readable<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    field: D,
-) -> Result<Option<T>, D::Error> {
-    let value = Value::deserialize(field)?;
-    Ok(serde_json::from_value(value).ok())
-}
-
-/// The record of each service by its name.
-pub(super) type Heard = BTreeMap<String, Service>;
-
-/// The record in `history`; empty where there is none.
-pub(super) fn read(history: &Map<String, Value>) -> Heard {
-    let kept = history.get(HEARD).and_then(Value::as_object);
-    kept.into_iter()
-        .flatten()
-        .filter_map(|(name, service)| {
-            let service = Service::deserialize(service).ok()?;
-            Some((name.clone(), service))
-        })
-        .collect()
-}
-
-/// Keeps `heard` in `history`; a request with nothing on record has no key.
-fn write(history: &mut Map<String, Value>, heard: &Heard) {
-    if heard.is_empty() {
-        history.remove(HEARD);
-        return;
+/// Each service in `history` as it is stored, for a writer: it changes the
+/// fields it says and leaves the others as they stand.
+fn stored(history: &mut Map<String, Value>) -> Map<String, Value> {
+    match history.remove(HEARD) {
+        Some(Value::Object(mut services)) => {
+            services.retain(|_, service| service.is_object());
+            services
+        }
+        _ => Map::new(),
     }
-    let services = heard
-        .iter()
-        .map(|(name, service)| (name.clone(), serde_json::json!(service)));
-    history.insert(HEARD.to_string(), Value::Object(services.collect()));
+}
+
+/// Keeps `services` in `history`; a request with nothing on record has no key.
+fn keep(history: &mut Map<String, Value>, services: Map<String, Value>) {
+    if !services.is_empty() {
+        history.insert(HEARD.to_string(), Value::Object(services));
+    }
+}
+
+/// The time under `key`; none where there is none, or it does not read.
+fn time(service: &Value, key: &str) -> Option<DateTime<Utc>> {
+    DateTime::deserialize(service.get(key)?).ok()
+}
+
+/// The post that is `out`, else the one of `started`, did go to `service`.
+fn posted_to(service: &mut Value, started: Option<DateTime<Utc>>) {
+    let went = time(service, "out").or(started);
+    if let Some(at) = went.max(time(service, "postedAt")) {
+        service["postedAt"] = json!(at);
+    }
+    out_no_more(service);
+}
+
+fn out_no_more(service: &mut Value) {
+    if let Some(fields) = service.as_object_mut() {
+        fields.remove("out");
+    }
 }
 
 /// The start of a post that goes to each service of `to`, ahead of its bytes.
 /// One found out has not reported, and it did go. `to` is empty where the
 /// services do not list where they post.
 pub(super) fn start(history: &mut Map<String, Value>, to: &[String], now: DateTime<Utc>) {
-    let mut heard = read(history);
-    for service in heard.values_mut() {
-        service.posted_at = service.posted_at.max(service.out.take());
+    let mut services = stored(history);
+    for service in services.values_mut().filter(|s| s.get("out").is_some()) {
+        posted_to(service, None);
     }
     for name in to {
-        let service = heard.entry(shown_name(name).to_string()).or_default();
-        service.out = Some(now);
+        entry(&mut services, name)["out"] = json!(now);
     }
-    write(history, &heard);
+    keep(history, services);
+}
+
+/// What is kept of the service `name`.
+fn entry<'a>(services: &'a mut Map<String, Value>, name: &str) -> &'a mut Value {
+    services
+        .entry(shown_name(name))
+        .or_insert_with(|| json!({}))
 }
 
 /// The answers `words` to a post that carried `txid`, `started` as its mark
@@ -112,38 +99,44 @@ pub(super) fn report(
     started: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) {
-    let mut heard = read(history);
+    let mut services = stored(history);
     for result in words {
         for name in &result.answers.not_called {
-            not_posted_to(&mut heard, name);
+            not_posted_to(&mut services, name);
         }
         if left_out(result, txid) {
-            not_posted_to(&mut heard, &result.name);
+            not_posted_to(&mut services, &result.name);
             continue;
         }
-        let name = shown_name(&result.name).to_string();
-        let service = heard.entry(name).or_default();
-        service.posted_at = service.posted_at.max(service.out.take().or(started));
+        let service = entry(&mut services, &result.name);
+        posted_to(service, started);
         let word = HeardWord::of_post(result, txid, now);
-        if word.kind.takes() >= service.last_take.as_ref().map_or(1, |w| w.kind.takes()) {
-            service.last_take = Some(word.clone());
+        let kept = json!(word);
+        let taken = service.get("lastTake").and_then(kind_of_word);
+        if word.kind.takes() >= taken.map_or(1, HeardKind::takes) {
+            service["lastTake"] = kept.clone();
         }
-        if service.first_refusal.is_none() && word.is_refusal() {
-            service.first_refusal = Some(word.clone());
+        if word.is_refusal() && service.get("firstRefusal").and_then(kind_of_word).is_none() {
+            service["firstRefusal"] = kept.clone();
         }
-        service.last = Some(word);
+        service["last"] = kept;
     }
-    write(history, &heard);
+    keep(history, services);
+}
+
+/// The kind of a word on record; none where the word does not read.
+fn kind_of_word(word: &Value) -> Option<HeardKind> {
+    HeardWord::deserialize(word).ok().map(|word| word.kind)
 }
 
 /// The post did not go to `name`: it is out to it no more, and a service
 /// nothing else is known of leaves the record.
-fn not_posted_to(heard: &mut Heard, name: &str) {
+fn not_posted_to(services: &mut Map<String, Value>, name: &str) {
     let name = shown_name(name);
-    if let Some(service) = heard.get_mut(name) {
-        service.out = None;
-        if *service == Service::default() {
-            heard.remove(name);
+    if let Some(service) = services.get_mut(name) {
+        out_no_more(service);
+        if service.as_object().is_none_or(Map::is_empty) {
+            services.remove(name);
         }
     }
 }

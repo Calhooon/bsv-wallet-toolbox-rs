@@ -5,6 +5,10 @@
 use chrono::Duration;
 use serde_json::json;
 
+use std::collections::BTreeMap;
+
+use serde::{Deserializer, Serialize};
+
 use super::*;
 use crate::services::already_known_tests::one;
 use crate::services::post_answer::{PostAnswer, PostAnswers, Said, StatusWord, TxAnswer};
@@ -12,6 +16,50 @@ use crate::services::provider_entry_tests::bundle;
 use crate::services::providers::arcade::Arcade;
 use crate::services::{mock_server, Chain, MockServer, WhatsOnChain};
 use crate::storage::sent::HeardKind::{self, *};
+
+/// What is kept of one service.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Service {
+    /// The start of a post that is out to it and has not reported.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
+    out: Option<DateTime<Utc>>,
+    /// The start of the last post known to have gone to it.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
+    posted_at: Option<DateTime<Utc>>,
+    /// The first refusal heard from it.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
+    first_refusal: Option<HeardWord>,
+    /// Its last answer, silence included.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
+    last: Option<HeardWord>,
+    /// Its last take: one that says less does not replace it.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Option::is_none")]
+    last_take: Option<HeardWord>,
+}
+
+/// A field that does not read is none, and the others stand.
+fn readable<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    let value = Value::deserialize(field)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// The record of each service by its name.
+type Heard = BTreeMap<String, Service>;
+
+/// The record in `history`; empty where there is none.
+fn read(history: &Map<String, Value>) -> Heard {
+    let kept = history.get(HEARD).and_then(Value::as_object);
+    kept.into_iter()
+        .flatten()
+        .filter_map(|(name, service)| {
+            let service = Service::deserialize(service).ok()?;
+            Some((name.clone(), service))
+        })
+        .collect()
+}
 
 const RIVAL: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
