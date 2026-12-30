@@ -2,6 +2,7 @@ use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
 use crate::storage::sqlx::amounts;
+use crate::storage::sqlx::contested_change::{Barred, WithheldOnce, WITHHELD};
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
 use crate::storage::sqlx::received_rule::ReceivedRule;
@@ -42,6 +43,7 @@ pub(super) async fn validate_and_extend_inputs(
     args: &bsv_rs::wallet::CreateActionArgs,
     rule: ReceivedRule,
     scripts: &mut KeptScripts,
+    withheld: &mut WithheldOnce,
 ) -> Result<Vec<ExtendedInput>> {
     use bsv_rs::transaction::Beef;
 
@@ -52,6 +54,12 @@ pub(super) async fn validate_and_extend_inputs(
     } else {
         None
     };
+
+    // Asked of all their makers at once, whether or not the store holds a coin.
+    let named = args.inputs.iter().flatten();
+    let named = named.map(|input| input.outpoint.txid.to_string()).collect();
+    let bars = withheld.bars(conn, user_id, named, input_beef.as_ref());
+    let mut bars = bars.await?;
 
     if let Some(ref inputs) = args.inputs {
         for (i, input) in inputs.iter().enumerate() {
@@ -123,22 +131,36 @@ pub(super) async fn validate_and_extend_inputs(
                 )));
             };
 
-            if let Some(ref out) = output {
-                // A failed creator's output is a phantom, whatever its flag
-                // says (bsv-wallet-toolbox-rs #42 point 4).
-                let creator: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM transactions WHERE transaction_id = ?")
-                        .bind(out.transaction_id)
-                        .fetch_optional(&mut *conn)
-                        .await?;
-                if creator.as_deref() == Some("failed") {
+            // A failed creator's output is a phantom, whatever its flag says
+            // (bsv-wallet-toolbox-rs #42 point 4).
+            let barred = bars.of(&txid);
+            match &barred {
+                Some(Barred::Ended(txid)) => {
+                    let txid = txid.clone();
                     return Err(Error::FailedAncestor { txid });
                 }
+                Some(Barred::Spent((source, at), by)) => {
+                    return Err(Error::ValidationError(format!(
+                        "inputs[{i}]: output {txid}.{vout} is not spendable: the input \
+                         {source}.{at} of its transaction, or of one it is built on, \
+                         is spent by {by}, which is mined"
+                    )));
+                }
+                Some(Barred::Waits) | None => {}
+            }
+            if let Some(ref out) = output {
                 if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
                     return Err(Error::ValidationError(format!(
                         "inputs[{i}]: output {txid}.{vout} {why}"
                     )));
                 }
+            }
+            // One spent already is refused by its own review (`update_output_spent`).
+            let open = output.as_ref().is_none_or(|out| out.spendable);
+            if barred.is_some() && open {
+                return Err(Error::ValidationError(format!(
+                    "inputs[{i}]: output {txid}.{vout} {WITHHELD}"
+                )));
             }
 
             let unlocking_script_length = input
