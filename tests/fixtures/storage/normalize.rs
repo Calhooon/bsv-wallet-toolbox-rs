@@ -395,6 +395,10 @@ fn timestamp(key: &str) -> bool {
             | "when"
             | "started_at"
             | "recorded_at"
+            // The record of what each service said (`heard.rs`).
+            | "posted_at"
+            | "out"
+            | "at"
             | "timestamp"
             | "last_checked_at"
             | "next_check_at"

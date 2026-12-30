@@ -843,14 +843,15 @@ type Request = (
     bool,
 );
 
-/// `history` without the record of a post (#945), which the version these
-/// answers are held to did not keep: the `posts` key and the
-/// `submissionStarted` note.
+/// `history` without the record of a post (#945) and of what each service said
+/// (#1094), which the version these answers are held to did not keep: the
+/// `posts` and `heard` keys and the `submissionStarted` note.
 fn without_post_record(mut history: Value) -> Value {
     let Some(object) = history.as_object_mut() else {
         return history;
     };
     object.remove("posts");
+    object.remove("heard");
     if let Some(Value::Array(notes)) = object.get_mut("notes") {
         let before = notes.len();
         notes.retain(|note| note["what"] != "submissionStarted");
