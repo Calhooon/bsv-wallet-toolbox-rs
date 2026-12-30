@@ -6,7 +6,9 @@
 //! three words: its first refusal, its last answer and its last take; whether
 //! a post is out to it (`out`, written ahead of the bytes, so it is what a
 //! crash leaves), and the start of the last post known to have gone to it
-//! (`postedAt`). So the record has a ceiling, however often it is posted.
+//! (`postedAt`). At most [`SERVICES_MAX`] services are on it: one more is not
+//! added, and those there go on being written. So the record has a ceiling,
+//! whatever the services are called or write and however often it is posted.
 //!
 //! START is called where the mark of a post's start is made and REPORT beside
 //! each `Posts::hear` (`post_record.rs`), in writes that are made anyway.
@@ -29,6 +31,9 @@ use crate::storage::sent::{is_explorer, shown_name, HeardKind, HeardWord};
 
 /// The key of a request's history this module keeps.
 const HEARD: &str = "heard";
+
+/// The most services on record of one payment. A host posts to four or five.
+const SERVICES_MAX: usize = 16;
 
 /// Each service in `history` as it is stored, for a writer: it changes the
 /// fields it says and leaves the others as they stand.
@@ -78,16 +83,21 @@ pub(super) fn start(history: &mut Map<String, Value>, to: &[String], now: DateTi
         posted_to(service, None);
     }
     for name in to {
-        entry(&mut services, name)["out"] = json!(now);
+        if let Some(service) = entry(&mut services, name) {
+            service["out"] = json!(now);
+        }
     }
     keep(history, services);
 }
 
-/// What is kept of the service `name`.
-fn entry<'a>(services: &'a mut Map<String, Value>, name: &str) -> &'a mut Value {
-    services
-        .entry(shown_name(name))
-        .or_insert_with(|| json!({}))
+/// What is kept of the service `name`; none where it is not on record and
+/// there is no place for one more.
+fn entry<'a>(services: &'a mut Map<String, Value>, name: &str) -> Option<&'a mut Value> {
+    let name = shown_name(name);
+    if services.len() >= SERVICES_MAX && !services.contains_key(name.as_ref()) {
+        return None;
+    }
+    Some(services.entry(name).or_insert_with(|| json!({})))
 }
 
 /// The answers `words` to a post that carried `txid`, `started` as its mark
@@ -108,7 +118,9 @@ pub(super) fn report(
             not_posted_to(&mut services, &result.name);
             continue;
         }
-        let service = entry(&mut services, &result.name);
+        let Some(service) = entry(&mut services, &result.name) else {
+            continue;
+        };
         posted_to(service, started);
         let word = HeardWord::of_post(result, txid, now);
         let kept = json!(word);
@@ -133,10 +145,10 @@ fn kind_of_word(word: &Value) -> Option<HeardKind> {
 /// nothing else is known of leaves the record.
 fn not_posted_to(services: &mut Map<String, Value>, name: &str) {
     let name = shown_name(name);
-    if let Some(service) = services.get_mut(name) {
+    if let Some(service) = services.get_mut(name.as_ref()) {
         out_no_more(service);
         if service.as_object().is_none_or(Map::is_empty) {
-            services.remove(name);
+            services.remove(name.as_ref());
         }
     }
 }

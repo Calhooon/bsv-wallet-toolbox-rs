@@ -441,3 +441,121 @@ fn a_thousand_posts_of_every_kind_stay_under_the_ceiling() {
         assert!(first.text.as_ref().unwrap().len() > 200, "{name}");
     }
 }
+
+/// A name this crate does not know is kept without what ends or hides a line,
+/// at most 64 bytes of it and cut on a character; the same name finds it again.
+#[test]
+fn a_name_is_cleaned_and_cut() {
+    for (name, kept) in [
+        (
+            "a host's \"own\" \\ one".to_string(),
+            "a host's \"own\" \\ one".to_string(),
+        ),
+        (
+            "two\r\nlines\u{85}\u{1b}".to_string(),
+            "twolines".to_string(),
+        ),
+        ("x".repeat(5_000), "x".repeat(64)),
+        (
+            format!("x{}", "\u{2028}".repeat(90)),
+            format!("x{}", "\u{2028}".repeat(21)),
+        ),
+    ] {
+        let mut history = Map::new();
+        start(&mut history, &names(&[&name]), minute(0));
+        assert_eq!(read(&history).keys().collect::<Vec<_>>(), [&kept]);
+        let word = said(&name, RIVAL, PostAnswer::Refused, None);
+        post(&mut history, 1, &[&name], RIVAL, &[word]);
+        let record = read(&history);
+        assert_eq!(record.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(record[&kept].out, None);
+        // Not called: it leaves by the same name.
+        let mut history = Map::new();
+        start(&mut history, &names(&[&name]), minute(0));
+        let mut last = said("WoC", RIVAL, PostAnswer::NeverLeft, None);
+        last.answers.not_called = names(&[&name]);
+        report(&mut history, RIVAL, &[last], Some(minute(0)), minute(1));
+        assert_eq!(read(&history).get(&kept), None);
+    }
+}
+
+/// Sixteen services are on record at the most. One more is not added; those
+/// there go on being written, and a place one leaves is the next one's.
+#[test]
+fn a_seventeenth_service_is_not_added() {
+    let hosts: Vec<String> = (0..20).map(|n| format!("host {n:02}")).collect();
+    let words = |n: usize| {
+        let of = hosts[n..].iter();
+        of.map(|name| said(name, RIVAL, PostAnswer::Refused, None))
+            .collect::<Vec<_>>()
+    };
+    let mut history = Map::new();
+    start(&mut history, &hosts, minute(0));
+    assert!(read(&history).keys().eq(&hosts[..16]));
+    for n in 1..4 {
+        report(&mut history, RIVAL, &words(0), Some(minute(n)), minute(n));
+        let record = read(&history);
+        assert!(record.keys().eq(&hosts[..16]));
+        assert!(record
+            .values()
+            .all(|s| s.last.as_ref().unwrap().at == minute(n)));
+    }
+    // By the answers alone, too.
+    let mut history = Map::new();
+    report(&mut history, RIVAL, &words(2), None, minute(0));
+    assert!(read(&history).keys().eq(&hosts[2..18]));
+
+    let mut history = Map::new();
+    start(&mut history, &hosts[..16], minute(0));
+    let mut last = words(19);
+    last[0].answers.not_called = vec![hosts[3].clone()];
+    report(&mut history, RIVAL, &last, Some(minute(0)), minute(1));
+    let record = read(&history);
+    assert_eq!(record.len(), 16);
+    assert!(record.contains_key(&hosts[19]) && !record.contains_key(&hosts[3]));
+}
+
+/// The bytes of the largest record that `services` can leave: of each the
+/// longest refusal as the first and the last word, the longest take, and a
+/// post out beside one that went.
+fn largest(services: &[String], code: i32) -> usize {
+    let at = |n| minute(n) + Duration::nanoseconds(123_456_789);
+    let words = |answer, word: StatusWord| -> Vec<PostBeefResult> {
+        let of = services.iter().map(|name| {
+            let mut result = said(name, RIVAL, answer, Some(word.clone()));
+            let said = result.answers.txs[0].said.as_mut().unwrap();
+            said.code = Some(code);
+            said.text = Some("\"".repeat(300));
+            result
+        });
+        of.collect()
+    };
+    let refused = words(PostAnswer::Has, StatusWord::DoubleSpend);
+    let took = words(PostAnswer::Took, StatusWord::SeenMultipleNodes);
+    let mut history = Map::new();
+    for (n, words) in [(0, &refused), (1, &took), (2, &refused)] {
+        start(&mut history, services, at(n));
+        report(&mut history, RIVAL, words, Some(at(n)), at(n));
+    }
+    start(&mut history, services, at(3));
+    let record = &history["heard"];
+    let whole = |service: &Value| service.as_object().unwrap().len() == 5;
+    assert!(record.as_object().unwrap().values().all(whole), "{record}");
+    record.to_string().len()
+}
+
+/// THE CEILING OF ANY SERVICES, exact: a hundred whose names are the longest
+/// where they are kept, each character a quote or a backslash, and whose words
+/// are the longest a service can say.
+#[test]
+fn any_services_stay_under_the_ceiling() {
+    let odd = |n: usize| -> String {
+        let quote = |bit: usize| if n >> bit & 1 == 1 { '"' } else { '\\' };
+        (0..300).map(|bit| quote(bit % 7)).collect()
+    };
+    let hosts: Vec<String> = (0..100).map(odd).collect();
+    let any = largest(&hosts, i32::MIN);
+    let four = largest(&names(&FOUR), i32::from(u16::MAX));
+    assert_eq!((any, four), (26_369, 6_045));
+    assert!(four <= CEILING);
+}

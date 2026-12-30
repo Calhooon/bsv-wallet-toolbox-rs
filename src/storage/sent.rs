@@ -8,6 +8,8 @@
 //! fault or a timeout the kind is [`HeardKind::Unclear`], which carries no
 //! text. Nothing here reads or writes a store, and no rule reads a kind.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +18,7 @@ use crate::services::providers::arc::status_codes::is_transient_beef_validation_
 use crate::services::providers::node_word;
 use crate::services::traits::{PostBeefResult, TakenBy};
 use crate::txid_text::txid_of;
+use crate::wallet::internalize_answer::{clean_words, MAX_INSTANCE_NAME_BYTES};
 
 /// The most bytes of a service's text that is kept, cut at a character's end.
 const TEXT_MAX_BYTES: usize = 256;
@@ -53,7 +56,7 @@ const SERVICES: [(&str, PostInstanceKind, &[&str]); 7] = [
 ];
 
 /// The name a person is shown for the service `name`, and its kind. A name
-/// this crate does not know is a host's own service, shown as it is.
+/// this crate does not know is a host's own service.
 fn service(name: &str) -> (&str, PostInstanceKind) {
     SERVICES
         .iter()
@@ -63,9 +66,13 @@ fn service(name: &str) -> (&str, PostInstanceKind) {
         })
 }
 
-/// The one name of the service `name`, whichever of its names that is.
-pub(crate) fn shown_name(name: &str) -> &str {
-    service(name).0
+/// The one name of the service `name`, whichever of its names that is. A
+/// host's own is cleaned and cut as an instance's name in a note is.
+pub(crate) fn shown_name(name: &str) -> Cow<'_, str> {
+    match service(name) {
+        (own, PostInstanceKind::Host) => clean_words(own, MAX_INSTANCE_NAME_BYTES).into(),
+        (shown, _) => shown.into(),
+    }
 }
 
 /// Is `name` an explorer's? It is sent the transactions a post names, each
