@@ -1097,4 +1097,20 @@ mod tests {
         posts.write(&mut history);
         assert_eq!(Posts::read(&history), Some(posts));
     }
+
+    /// A writer that knows `posts` alone, as this module's was before the
+    /// record of what each service said (`heard.rs`): that one stays whole.
+    #[test]
+    fn a_writer_that_knows_posts_alone_leaves_what_was_heard() {
+        let ours = "aa".repeat(32);
+        let history = started("{}", &["ArcadeV2".to_string()], &ours);
+        let mut history = history_object(&history);
+        let heard = history["heard"].clone();
+        assert!(heard["Arcade"]["out"].is_string(), "{heard}");
+        let mut posts = Posts::read(&history).unwrap();
+        posts.hear(&ours, &[word(vec![entry(&ours, "465")])], true);
+        posts.write(&mut history);
+        let after = history_object(&marked(history, &ours));
+        assert_eq!(after["heard"], heard);
+    }
 }
