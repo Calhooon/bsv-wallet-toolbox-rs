@@ -661,6 +661,10 @@ async fn a_cancelled_payment_whose_rival_is_mined() {
         .reads(row, &txid, ended, SentMay::DoNotPayAgain, out())
         .await;
     assert!(!end(&read).beaten);
+    settled_at(&store, HEIGHT - 1).await;
+    let row = "its rival one block short of the depth";
+    s.reads(row, &txid, ended, SentMay::DoNotPayAgain, out())
+        .await;
     settled_at(&store, HEIGHT).await;
     let row = "its rival six blocks deep";
     let read = s.reads(row, &txid, ended, SentMay::PayAgain, None).await;
@@ -676,6 +680,71 @@ async fn a_cancelled_payment_whose_rival_is_mined() {
         .reads(row, &txid, ended, SentMay::DoNotPayAgain, out())
         .await;
     assert!(!end(&read).beaten);
+}
+
+/// A rival's proof at the depth is no evidence beside a proof of the payment
+/// itself, nor beside one of what is built on it.
+#[tokio::test]
+async fn a_rivals_proof_beside_one_that_shows_the_payment() {
+    let bytes = async |store: &StorageSqlx, txid: &str| {
+        let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        Transaction::from_binary(&raw).unwrap()
+    };
+    let (store, w, funds) = funded(1).await;
+    let txid = pay(&w, 1000).await;
+    let s = of(&store, w.identity_key()).await;
+    s.abort(&txid).await.unwrap();
+    settled_at(&store, HEIGHT).await;
+    proven(&store, &competitor(&funds[0])).await;
+    let row = "its rival's proof alone";
+    s.reads(row, &txid, "ended", SentMay::PayAgain, None).await;
+    proven(&store, &bytes(&store, &txid).await).await;
+    let row = "its own proof beside its rival's";
+    let out = Some(SentBecause::BytesMayBeOut);
+    let read = s
+        .reads(row, &txid, "ended", SentMay::DoNotPayAgain, out)
+        .await;
+    assert!(!end(&read).beaten);
+
+    let (s, p, c, funds) = parent_and_child(["failed", "invalid"]).await;
+    settled_at(&s.store, HEIGHT).await;
+    proven(&s.store, &competitor(&funds[0])).await;
+    let row = "beside a child nobody has mined";
+    s.reads(row, &p, "ended", SentMay::PayAgain, None).await;
+    proven(&s.store, &bytes(&s.store, &c).await).await;
+    set_words(&s.store, &c, "completed", "completed").await;
+    let row = "its child's proof beside its rival's";
+    let not_beaten = Some(SentBecause::NotBeaten);
+    let read = s
+        .reads(row, &p, "ended", SentMay::DoNotPayAgain, not_beaten)
+        .await;
+    assert!(!end(&read).beaten);
+}
+
+/// Aborted, and then a node says that it holds it: it is live again.
+#[tokio::test]
+async fn an_ended_payment_a_take_brings_back() {
+    let p = queued().await;
+    let s = Of::a(&p);
+    s.abort(&p.txid).await.unwrap();
+    let out = Some(SentBecause::BytesMayBeOut);
+    s.reads(
+        "ended, ahead of a take",
+        &p.txid,
+        "ended",
+        SentMay::DoNotPayAgain,
+        out,
+    )
+    .await;
+    seen(&p.store, &p.txid).await;
+    let row = "ended, then taken";
+    let held = held_by(NOBODY);
+    s.reads(row, &p.txid, "seen by a node", SentMay::Wait, held)
+        .await;
 }
 
 /// Refused by all, aborted, and its coin spent by the wallet's next payment,
@@ -716,6 +785,11 @@ async fn one_payment_end_to_end() {
 /// A coin from outside the wallet, which the caller signs for.
 async fn names_a_callers_coin(w: &W) -> String {
     let (beef, txid) = common::spend_beef(10, common::anyone_lock());
+    names_the_coin(w, beef, &txid).await
+}
+
+/// An action that names output 0 of `txid`, not signed; its reference.
+async fn names_the_coin(w: &W, beef: Vec<u8>, txid: &str) -> String {
     let mut args = payment_of(100, true, false);
     args.input_beef = Some(beef);
     args.inputs = Some(vec![CreateActionInput {
@@ -757,18 +831,53 @@ async fn names_a_coin_of_a_basket(store: &StorageSqlx, w: &W) -> String {
     names_a_callers_coin(w).await
 }
 
-/// Aborted ahead of its signature: whether anyone but the wallet can finish
-/// it.
+/// An action over a payment to the wallet that the caller names as its input,
+/// aborted; and then that payment taken in.
+async fn names_a_payment_taken_in_later() -> (Of, String) {
+    let root = PrivateKey::random();
+    let (store, w) = open(&root, "1").await;
+    let sender = PrivateKey::random().public_key();
+    let (tx, txid) = common::paying_derived_apart(&root, &sender, PREFIX, SUFFIXES[0]);
+    let named = names_the_coin(&w, tx.clone(), &txid).await;
+    let s = of(&store, w.identity_key()).await;
+    s.abort(&named).await.unwrap();
+    let args = InternalizeActionArgs {
+        tx,
+        outputs: vec![common::payment(0, PREFIX, SUFFIXES[0], &sender.to_hex())],
+        description: "the same coin in".into(),
+        labels: None,
+        seek_permission: None,
+    };
+    w.internalize_action(args, APP).await.unwrap();
+    let managed: bool = sqlx::query_scalar("SELECT change = 1 FROM outputs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(managed, "the coin is the wallet's own now");
+    (s, named)
+}
+
+/// Ended ahead of its signature, however it ended and whoever was to sign for
+/// its inputs: no second payment is said to be safe.
 #[tokio::test]
-async fn an_action_aborted_before_it_was_signed() {
-    let completed = || Some(SentBecause::CallerCouldComplete);
+async fn an_action_that_ended_before_it_was_signed() {
+    let ended = async |s: &Of, row: &str, of: &str, cause: SentEndCause| {
+        let never = Some(SentBecause::NeverSigned);
+        let read = s
+            .reads(row, of, "ended", SentMay::DoNotPayAgain, never)
+            .await;
+        assert_eq!((end(&read).cause, end(&read).beaten), (cause, false));
+        assert_eq!((read.txid, read.services), (None, vec![]), "{row}");
+    };
+    let by_user = SentEndCause::AbortedByUser;
+
     let (store, w, _) = funded(2).await;
     let s = of(&store, w.identity_key()).await;
     let alone = to_base64(&unsigned(&w, 1000).await);
     s.abort(&alone).await.unwrap();
     let row = "not signed, all inputs the wallet's";
-    let read = s.reads(row, &alone, "ended", SentMay::PayAgain, None).await;
-    assert!(!end(&read).beaten);
+    ended(&s, row, &alone, by_user).await;
 
     // Over change of a payment of its own, whose other output is its payee's.
     let paid = pay(&w, 1000).await;
@@ -776,7 +885,7 @@ async fn an_action_aborted_before_it_was_signed() {
     let over = to_base64(&unsigned(&w, 12_000).await);
     s.abort(&over).await.unwrap();
     let row = "not signed, over its own change";
-    s.reads(row, &over, "ended", SentMay::PayAgain, None).await;
+    ended(&s, row, &over, by_user).await;
 
     for in_a_basket in [false, true] {
         let (store, w, _) = funded(1).await;
@@ -790,14 +899,38 @@ async fn an_action_aborted_before_it_was_signed() {
         s.reads(&row, &named, "not sent", SentMay::Abort, None)
             .await;
         s.abort(&named).await.unwrap();
-        let row = format!("{row}, aborted");
-        s.reads(&row, &named, "ended", SentMay::DoNotPayAgain, completed())
-            .await;
-        // Once more, an hour and a mined payment later.
-        pass(&store, 60).await;
-        s.reads(&row, &named, "ended", SentMay::DoNotPayAgain, completed())
-            .await;
+        ended(&s, &format!("{row}, aborted"), &named, by_user).await;
+        // Every coin's row as a clock set back before the abort stamps it.
+        let back = "UPDATE outputs SET updated_at = ?";
+        sql(&store, back, "2020-01-01T00:00:00.000+00:00").await;
+        ended(&s, &format!("{row}, the clock set back"), &named, by_user).await;
     }
+
+    let (s, named) = names_a_payment_taken_in_later().await;
+    let row = "a caller's coin named, then taken in as a payment";
+    ended(&s, row, &named, by_user).await;
+
+    let (store, w, _) = funded(1).await;
+    let old = to_base64(&unsigned(&w, 1000).await);
+    pass(&store, 120).await;
+    let hour = Duration::from_secs(3600);
+    MonitorStorage::abort_abandoned(&store, hour).await.unwrap();
+    let s = of(&store, w.identity_key()).await;
+    let row = "not signed, given up at its age";
+    ended(&s, row, &old, SentEndCause::AgedOut).await;
+
+    let mut line = line("sending", "unsent").await;
+    line.ready(Road::Retire).await;
+    line.take(Road::Retire).await.unwrap();
+    let s = of(&line.store, line.w.identity_key()).await;
+    let built: String =
+        sqlx::query_scalar("SELECT reference FROM transactions WHERE transaction_id = ?")
+            .bind(line.u)
+            .fetch_one(line.store.pool())
+            .await
+            .unwrap();
+    let row = "not signed, ended with what it was built on";
+    ended(&s, row, &built, SentEndCause::BuiltOnEnded).await;
 }
 
 /// Every end, by its cause.

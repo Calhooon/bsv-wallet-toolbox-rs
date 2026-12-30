@@ -7,24 +7,19 @@
 //! WHAT THE PERSON MAY DO is asked, not worked out here. Of a live payment it
 //! is the abort's own decision (`abort_action::abort_verdict_on`), which names
 //! beside a refusal what keeps the abort closed. Of an ended one a second
-//! payment is safe on two grounds alone: a checked proof beats it as the store
-//! reads now (`held::beaten_for_good_on`), or the wallet never signed it and
-//! no input of it was the caller's to sign ([`the_wallet_alone_signs`]).
+//! payment is safe on one ground alone: a checked proof beats it as the store
+//! reads now (`held::beaten_for_good_on`). One the wallet never signed is no
+//! other: whether its caller named an input, and so can complete it alone, is
+//! not on record.
 
-use std::collections::HashSet;
-
-use bsv_rs::transaction::{Beef, Transaction};
-use chrono::{DateTime, Utc};
 use sqlx::SqliteConnection;
 
 use super::abort_action::{abort_verdict_on, find_made, AbortVerdict, TransactionRecord};
-use super::abort_recovery::{held_transaction_on, never_posted_on};
-use super::create_action::MANAGED_CHANGE_CLAUSE;
+use super::abort_recovery::never_posted_on;
 use super::end_record::EndCause;
 use super::held::beaten_for_good_on;
 use super::held_receipts::node_or_proof_condition;
 use super::recovery_reads::end_of;
-use super::stored_rows::get;
 use super::StorageSqlx;
 use crate::error::Result;
 use crate::storage::{
@@ -43,7 +38,7 @@ pub(super) async fn standing_of(
 ) -> Result<Option<SentStanding>> {
     let mut read = storage.pool().begin().await?;
     let standing = match find_made(&mut read, user_id, of).await? {
-        Some(tx) => Some(standing_on(storage, &mut read, user_id, &tx).await?),
+        Some(tx) => Some(standing_on(storage, &mut read, &tx).await?),
         None => None,
     };
     read.rollback().await?;
@@ -53,7 +48,6 @@ pub(super) async fn standing_of(
 async fn standing_on(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
-    user_id: i64,
     tx: &TransactionRecord,
 ) -> Result<SentStanding> {
     let txid = tx.txid.as_deref().filter(|txid| !txid.is_empty());
@@ -66,7 +60,7 @@ async fn standing_on(
             let nothing = Some(SentBecause::NothingToDo);
             (SentState::Mined, SentMay::Wait, nothing)
         }
-        "failed" => ended_on(conn, user_id, tx, txid).await?,
+        "failed" => ended_on(conn, tx, txid).await?,
         _ => {
             let state = live_state_on(storage, conn, tx, txid, &services).await?;
             match abort_verdict_on(storage, conn, tx, &tx.reference).await? {
@@ -147,7 +141,6 @@ fn gave_a_clear_word(service: &ServiceSaid) -> bool {
 /// How a payment ended, and whether a second one is safe.
 async fn ended_on(
     conn: &mut SqliteConnection,
-    user_id: i64,
     tx: &TransactionRecord,
     txid: Option<&str>,
 ) -> Result<(SentState, SentMay, Option<SentBecause>)> {
@@ -167,8 +160,7 @@ async fn ended_on(
     let because = if beaten {
         None
     } else if !signed {
-        let alone = the_wallet_alone_signs(conn, user_id, tx.transaction_id).await?;
-        (!alone).then_some(SentBecause::CallerCouldComplete)
+        Some(SentBecause::NeverSigned)
     } else {
         Some(match cause {
             EndCause::AbortedByUser | EndCause::AgedOut | EndCause::Aborted => {
@@ -210,81 +202,6 @@ fn shown_cause(cause: EndCause) -> SentEndCause {
             SentEndCause::NotKnown
         }
     }
-}
-
-/// Whether every input of the action `transaction_id`, never signed here, was
-/// a coin the wallet signs for by itself. An abort gives the coins back and
-/// leaves no list of them, so it is told by what is left:
-///
-/// - the action's input BEEF names every transaction it takes a coin of;
-/// - naming a coin as an input stamps the coin's row (`updated_at`), giving it
-///   back stamps it again, and no write moves a stamp back. So a coin whose
-///   row was last written before the action was made is no input of it;
-/// - a coin the wallet picks is its own managed change, which a caller cannot
-///   name;
-/// - a coin that one of those transactions spends is no input of another.
-///
-/// So it was where each output of each of those transactions is spent in the
-/// BEEF, or has a row of the user's that is managed change or was last written
-/// before the action. Any other output may have been the caller's: a coin the store holds no row of,
-/// one written since, a transaction whose bytes are not held. Then the store
-/// cannot tell, and the answer is no.
-async fn the_wallet_alone_signs(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    transaction_id: i64,
-) -> Result<bool> {
-    let (made, beef): (DateTime<Utc>, Option<Vec<u8>>) =
-        sqlx::query_as("SELECT created_at, input_beef FROM transactions WHERE transaction_id = ?")
-            .bind(transaction_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    let beef = beef.and_then(|bytes| Beef::from_binary(&bytes).ok());
-    let Some(beef) = beef.filter(|beef| !beef.txs().is_empty()) else {
-        return Ok(false);
-    };
-    let rows = format!(
-        "SELECT o.output_id, o.vout, o.updated_at, o.change = 1 {MANAGED_CHANGE_CLAUSE} AS managed \
-         FROM transactions t CROSS JOIN outputs o ON o.transaction_id = t.transaction_id \
-         WHERE t.txid = ? AND +t.user_id = ?"
-    );
-    let mut spent = HashSet::new();
-    for input in beef
-        .txs()
-        .iter()
-        .filter_map(|entry| entry.tx())
-        .flat_map(Transaction::inputs)
-    {
-        if let Ok(source) = input.get_source_txid() {
-            spent.insert((source.to_string(), input.source_output_index));
-        }
-    }
-    for source in beef.txs() {
-        let txid = source.txid().to_string();
-        let outputs = match source.tx() {
-            Some(tx) => tx.outputs().len(),
-            None => match held_transaction_on(conn, &txid).await? {
-                Some(tx) => tx.outputs().len(),
-                None => return Ok(false),
-            },
-        };
-        let rows = sqlx::query(sqlx::AssertSqlSafe(rows.as_str()))
-            .bind(&txid)
-            .bind(user_id)
-            .fetch_all(&mut *conn)
-            .await?;
-        let of_this = spent.iter().filter(|(spent, _)| *spent == txid);
-        let mut not_the_callers: HashSet<u32> = of_this.map(|(_, vout)| *vout).collect();
-        for row in &rows {
-            if get(row, "managed")? || get::<DateTime<Utc>>(row, "updated_at")? < made {
-                not_the_callers.insert(super::stored_rows::vout(row)?);
-            }
-        }
-        if not_the_callers.len() < outputs {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]

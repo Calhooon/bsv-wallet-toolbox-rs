@@ -140,7 +140,9 @@ pub enum SentMay {
     /// It is over in this wallet, and could still be mined: a second payment
     /// may pay its payee twice.
     DoNotPayAgain,
-    /// It is over and can never be mined.
+    /// It is over and can never be mined: a checked proof of another
+    /// transaction, as deep as the store asks, spends a coin of it. Nothing
+    /// else is answered so.
     PayAgain,
 }
 
@@ -164,9 +166,10 @@ pub enum SentBecause {
     /// It was aborted after it was signed. If its bytes get out after its
     /// person paid from other coins, its payee is paid twice.
     BytesMayBeOut,
-    /// It ended before the wallet signed it, and the caller was to sign an
-    /// input of it, or the store cannot tell that they were not.
-    CallerCouldComplete,
+    /// It ended and the wallet made no signature of it. Whether its caller
+    /// named an input, and could complete it alone, is not on record: a host
+    /// that knows it named none can tell its person that nothing was sent.
+    NeverSigned,
     /// It ended, and no checked proof as deep as the store asks spends a coin
     /// of it.
     NotBeaten,
