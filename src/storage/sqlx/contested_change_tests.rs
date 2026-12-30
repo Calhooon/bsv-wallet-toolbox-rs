@@ -20,6 +20,54 @@ async fn the_withheld_change_is_sought_and_not_scanned() {
     for sql in [INPUTS_SQL, RECORDED_SQL, FREE_SQL] {
         assert_sought(&s, sql).await;
     }
+    assert_sought(&s, &held_sql()).await;
+}
+
+/// What bars the coins an action names is asked in as many statements for
+/// fifty of them as for one, over what they are built on together.
+#[tokio::test]
+async fn what_bars_the_coins_named_is_asked_once_for_all_of_them() {
+    use bsv_rs::script::LockingScript;
+    use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+    let s = storage().await;
+    let (user, _) = seed_user(&s).await;
+    let made = |on: bsv_rs::Txid, vout: u32, outputs: usize| {
+        let output =
+            |_| TransactionOutput::new(1_000, LockingScript::from_binary(&[0x51]).unwrap());
+        let mut input = TransactionInput::new(on, vout);
+        input.unlocking_script = Some(bsv_rs::script::UnlockingScript::new());
+        Transaction::with_params(1, vec![input], (0..outputs).map(output).collect(), 0)
+    };
+    let mut beef = Beef::new();
+    let mut tip = bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap();
+    for _ in 0..50 {
+        let tx = made(tip, 0, 50);
+        tip = tx.txid();
+        beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+    }
+    let mut makers = Vec::new();
+    for vout in 0..50 {
+        let tx = made(tip, vout, 1);
+        makers.push(tx.id());
+        beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+    }
+    let mut conn = s.pool().acquire().await.unwrap();
+    let mut asked = Vec::new();
+    for count in [1, 10, 50] {
+        let named: BTreeSet<String> = makers[..count].iter().cloned().collect();
+        let from = ASKED.get();
+        let mut withheld = WithheldOnce::default();
+        let bars = withheld.bars(&mut conn, user, named, Some(&beef));
+        let mut bars = bars.await.unwrap();
+        asked.push(ASKED.get() - from);
+        assert!(makers[..count].iter().all(|maker| bars.of(maker).is_none()));
+        assert_eq!(bars.clear.len(), 50 + 1 + count, "each looked at once");
+    }
+    println!("statements for 1, 10 and 50 coins over a chain of 50: {asked:?}");
+    assert!(
+        asked[0] > 0 && asked.iter().all(|count| *count == asked[0]),
+        "{asked:?}"
+    );
 }
 
 /// Those of `line` that wait, by the words of the order alone (`which_wait`).

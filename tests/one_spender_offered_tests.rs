@@ -232,10 +232,10 @@ async fn a_word_heard_again_changes_nothing() {
     scene.offers(&[0], "heard again, hours later").await;
 }
 
-/// A payment kept in a basket of its own is held as one in the balance is. An
-/// action that names its coin is answered as on any other coin: it is built.
+/// A payment kept in a basket of its own is held as one in the balance is, and
+/// an action that names its coin is refused by name.
 #[tokio::test]
-async fn a_withheld_payment_in_a_basket_is_not_listed_and_is_spent_by_name() {
+async fn a_withheld_payment_in_a_basket_is_not_listed_and_not_spent_by_name() {
     let mut scene = Scene::new().await;
     for minute in 0..2 {
         let at = scene.made(&[1], &[]);
@@ -248,9 +248,12 @@ async fn a_withheld_payment_in_a_basket_is_not_listed_and_is_spent_by_name() {
         .map(|o| o.outpoint.txid.to_string())
         .collect();
     assert_eq!(kept, [scene.txid(0)]);
-    for at in [1, 0] {
-        assert_eq!(scene.naming(&[at], 1_000).await, Ok(which(&[at])));
-    }
+    let why = "is not spendable: its transaction, or one it is built on, spends an input";
+    let said = scene.naming(&[1], 1_000).await.unwrap_err();
+    println!("named: {said}");
+    let coin = format!("output {}.0 {why}", scene.txid(1));
+    assert!(said.contains(&coin), "{said}");
+    assert_eq!(scene.naming(&[0], 1_000).await, Ok(which(&[0])));
 }
 
 /// A coinbase spends no coin: each names the same output of no transaction,
@@ -329,11 +332,10 @@ async fn beside_a_named_coin_its_rival_is_never_added() {
 }
 
 /// `inputs` that name the coins of two payments, each built on one of two
-/// unproven payments of one coin, all of them in the store: THE CALL IS
-/// ANSWERED, over both, in either order. What a call names is not asked of
-/// here (#1128): only what the wallet picks is.
+/// unproven payments of one coin, all of them in the store: refused, naming the
+/// coin of the one that waits, in either order; the other's is given.
 #[tokio::test]
-async fn a_call_that_names_a_child_of_each_of_two_spenders_is_built_over_both() {
+async fn of_two_named_children_of_two_spenders_the_later_ones_is_refused_by_name() {
     let mut scene = Scene::new().await;
     for minute in 0..2 {
         let parent = scene.received(&[1], &[]).await;
@@ -344,11 +346,14 @@ async fn a_call_that_names_a_child_of_each_of_two_spenders_is_built_over_both() 
         scene.arrives_as(child as usize, Some("kept")).await;
         scene.node_word(child as usize, 5).await;
     }
-    for named in [&[2, 3][..], &[3, 2], &[3], &[2]] {
-        let answered = scene.naming(named, 1_000).await;
-        println!("{named:?}: {answered:?}");
-        assert_eq!(answered, Ok(which(named)));
+    let why = "is not spendable: its transaction, or one it is built on, spends an input";
+    for named in [&[2, 3][..], &[3, 2], &[3]] {
+        let said = scene.naming(named, 1_000).await.unwrap_err();
+        println!("{named:?}: {said}");
+        let coin = format!("output {}.0 {why}", scene.txid(3));
+        assert!(said.contains(&coin), "{said}");
     }
+    assert_eq!(scene.naming(&[2], 1_000).await, Ok(which(&[2])));
 }
 
 /// A call that names one coin while two others the wallet holds spend one: it

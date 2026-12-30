@@ -30,6 +30,8 @@ use serde_json::json;
 
 const TIP: u32 = ProtocolEra::MAINNET_CHRONICLE_HEIGHT + 2_000;
 const RULE: &str = "the parent has no unspent output at vout 0";
+const WAITS: &str = "spends an input that another transaction of the wallet spends";
+const MINED: &str = "which is mined";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Door {
@@ -313,6 +315,9 @@ impl Tally {
             Err(text) if text.contains(RULE) => "refused: one coin once",
             // Kept beside the one the store offers of the two (#1090).
             Err(text) if text.contains("The payment is valid and held") => "held",
+            // The store holds the other, and this one is the later (#1128).
+            Err(text) if text.contains(WAITS) => "refused: a coin that waits",
+            Err(text) if text.contains(MINED) => "refused: a coin never mined",
             Err(text) if text.contains("carried by txid alone") => "refused: a txid alone",
             Err(text) if text.contains("DuplicateInput") => "refused: one coin twice",
             Err(text) if text.contains("Invalid BEEF") => "refused: the structure",
@@ -433,12 +438,14 @@ async fn two_proven_spenders_of_one_coin_are_the_proofs_own_check() {
     assert!(!tally.0.keys().any(|(_, kind)| kind.contains("one coin")));
 }
 
-/// The bundle carries one of the two and the store holds the other: no door
-/// refuses it for that, whatever the store holds of the other. The payment or
-/// the action is in the store after, and the other has not failed; a payment
-/// beside which, or beside whose parent, the store offers the other is held.
+/// The bundle carries one of the two and the store holds the other. No door
+/// refuses a payment for that, whatever the store holds of the other: it is in
+/// the store after, and the other has not failed; one beside which, or beside
+/// whose parent, the store offers the other is held. An action that names a coin
+/// of the one it carries with no proof is refused by name, whether or not the
+/// store holds that one too; of one its bundle proves it is stored.
 #[tokio::test]
-async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alone() {
+async fn a_spender_beside_another_the_store_holds_is_held_and_no_action_is_built_on_it() {
     let mut tally = Tally::default();
     for (door, maker) in [Store, Wallet, Create]
         .into_iter()
@@ -487,6 +494,13 @@ async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alon
                         Store if waits => {
                             let held = "The payment is valid and held";
                             assert!(answer.is_err_and(|e| e.contains(held)), "{case}");
+                        }
+                        // Its coin is named, and the store offers the other.
+                        Create if !ours => {
+                            let why = if theirs && !let_in { MINED } else { WAITS };
+                            assert!(answer.is_err_and(|e| e.contains(why)), "{case}");
+                            assert_eq!(wrote, 0, "{case}");
+                            continue;
                         }
                         Create => assert_eq!(answer, Ok("stored"), "{case}"),
                         _ => assert_eq!(answer, Ok("taken"), "{case}"),
@@ -584,6 +598,10 @@ async fn two_stored_spenders_under_a_path_that_holds_neither_are_refused() {
             w.holds(tx, false).await;
             w.has_coin(tx).await;
         }
+        // With the pair not recorded, as a store an earlier version wrote may
+        // be: or the later one's coin is refused ahead of the bundle.
+        let pair = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+        sqlx::query(pair).execute(w.store.writer()).await.unwrap();
         let rows = [&ahead[0], &Row(two[0].clone(), false, true)].map(Clone::clone);
         let rows = [rows.as_slice(), &[Row(two[1].clone(), false, true)]].concat();
         let rows: Vec<Row> = order.iter().map(|at| rows[*at].clone()).collect();

@@ -351,9 +351,8 @@ async fn beside_an_own_action(least: ReceivedTake, kept: bool) -> (World, String
 
 /// A payment whose change the store holds back, an action of the wallet
 /// spending the coin that it spends: the read says so, to an action that names
-/// the rule and to one that names none, and no road the wallet picks by reaches
-/// its coin; one kept in a basket that a call names is spent as any other. The
-/// action over, the payment is read and offered as any other.
+/// the rule and to one that names none, and no road reaches its coin, managed
+/// change or kept in a basket. The action over, the payment is read and offered as any other.
 #[tokio::test]
 async fn a_payment_whose_change_is_held_back_beside_an_own_action_says_why() {
     let mut cells = 0;
@@ -397,12 +396,6 @@ async fn a_payment_whose_change_is_held_back_beside_an_own_action_says_why() {
                     assert_eq!(spend.from, ReceivedWord::CheckedProof, "{name}");
                 }
                 let did = w.does(road, labels).await;
-                if kept && free.is_none() {
-                    // A coin named is not refused for it (#1128).
-                    assert!(matches!(did, Did::Spent { .. }), "{name}: {did:?}");
-                    cells += 1;
-                    continue;
-                }
                 // The setting is asked ahead of it, in the refusal's words.
                 let refused = match free {
                     _ if road.picks() => Did::NotOffered,
