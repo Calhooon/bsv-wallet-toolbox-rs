@@ -33,6 +33,7 @@ use super::create_action::{
 };
 use super::end_record::{EndCause, Why};
 use super::ended_line::{end_rows_on, ending_of, With};
+use super::stored_rows::Unreadable;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::services::WalletServices;
@@ -220,7 +221,8 @@ impl StorageSqlx {
     /// its host may abort it. One a broadcaster may hold is left (`held.rs`),
     /// and so is one that is built on something `completed` or that something
     /// `completed` is built on. The coins it held are asked after as every
-    /// ended action's are (`ended_line`).
+    /// ended action's are (`ended_line`). One whose rows do not read is left,
+    /// named in one warning, and the others have their turn.
     pub(super) async fn end_unsent_over_failed(
         &self,
         services: Option<&dyn WalletServices>,
@@ -228,12 +230,27 @@ impl StorageSqlx {
         let waiting: Vec<i64> = sqlx::query_scalar(WAITING_SQL)
             .fetch_all(self.pool())
             .await?;
-        let mut count = 0usize;
+        let (mut count, mut left) = (0usize, Unreadable::default());
         for id in waiting {
-            let Some(failed) = self.waits_over_failed(id).await? else {
-                continue;
+            let ended = match self.waits_over_failed(id).await {
+                Ok(None) => continue,
+                Ok(Some(failed)) => self.end_unsent(services, id, &failed).await,
+                Err(why) => Err(why),
             };
-            count = count.saturating_add(self.end_unsent(services, id, &failed).await?);
+            match ended {
+                Ok(ended) => count = count.saturating_add(ended),
+                // The store itself does not answer: no other would be read.
+                Err(busy @ Error::StoreBusy { .. }) => return Err(busy),
+                Err(why) => left.leave(format!("the action {id} is left: {why}")),
+            }
+        }
+        if let Some((actions, why)) = left.told() {
+            tracing::warn!(
+                actions,
+                why = %why,
+                marker = "unsent_over_failed_left_unread",
+                "an action that waits to be signed or sent is left as it is where the store cannot tell what it stands on"
+            );
         }
         Ok(count)
     }
