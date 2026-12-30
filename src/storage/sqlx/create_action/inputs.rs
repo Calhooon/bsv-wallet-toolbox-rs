@@ -40,7 +40,7 @@ pub(super) async fn validate_and_extend_inputs(
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &bsv_rs::wallet::CreateActionArgs,
-    rule: ReceivedRule,
+    rule: ReceivedRule<'_>,
     scripts: &mut KeptScripts,
 ) -> Result<Vec<ExtendedInput>> {
     use bsv_rs::transaction::Beef;
@@ -68,7 +68,7 @@ pub(super) async fn validate_and_extend_inputs(
             // output's `purpose`: a coin kept in a basket of its own, or an
             // insertion over a row held before, is one too. Below a node's
             // word no action reaches it, nor, over an unproven parent, one that
-            // names no rule.
+            // does not name the rule for it.
             let mut received = false;
             if let Some(ref row) = output_row {
                 let transaction_id: i64 = get(row, "transaction_id")?;
@@ -80,7 +80,8 @@ pub(super) async fn validate_and_extend_inputs(
                 .fetch_one(&mut *conn)
                 .await?;
                 if received {
-                    refuse_unreachable(conn, transaction_id, &txid, rule.named).await?;
+                    refuse_unreachable(conn, transaction_id, &txid, rule.named.covers(&txid))
+                        .await?;
                 }
             }
 
@@ -134,7 +135,7 @@ pub(super) async fn validate_and_extend_inputs(
                 if creator.as_deref() == Some("failed") {
                     return Err(Error::FailedAncestor { txid });
                 }
-                if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
+                if let Err(why) = rule.ask_on(conn, out.transaction_id, &txid).await? {
                     return Err(Error::ValidationError(format!(
                         "inputs[{i}]: output {txid}.{vout} {why}"
                     )));
