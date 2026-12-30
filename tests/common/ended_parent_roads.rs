@@ -171,7 +171,7 @@ impl Run {
     }
 
     /// The transactions the bundle `beef` carries whole.
-    async fn carried(&self, beef: &[u8]) -> String {
+    pub async fn carried(&self, beef: &[u8]) -> String {
         let beef = Beef::from_binary(beef).unwrap();
         let names = self.names().await;
         let whole = beef.txs().iter().filter(|tx| !tx.is_txid_only());

@@ -12,13 +12,23 @@
 mod common;
 #[path = "common/ended_parent.rs"]
 mod ended_parent;
+#[path = "common/forwarding.rs"]
+mod forwarding;
 #[path = "common/ended_parent_roads.rs"]
 mod roads;
 #[path = "common/standing.rs"]
 mod standing;
 
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use bsv_rs::primitives::to_base64;
+use bsv_rs::wallet::*;
+use bsv_wallet_toolbox_rs::Wallet;
 use ended_parent::*;
+use forwarding::Forwarding;
 use roads::*;
+use standing::*;
 
 /// The kept coin of C, named beside a bundle that carries C over P.
 const NAMED: &str = "
@@ -111,4 +121,59 @@ async fn what_was_made_before_the_proof_leaves_without_the_failed_one() {
         close(run.store).await;
     }
     same(&rows, "", MADE_BEFORE);
+}
+
+/// What `signAction` hands out of an action made on C's change before P
+/// failed, and how often it read a request of the store, one of this process
+/// or of another: C proven since, or P standing yet.
+async fn signed_through(far: bool, posts: bool, proven: bool) -> (String, usize) {
+    let (file, run) = scene(
+        "UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2; \
+         UPDATE outputs SET spendable = 0 WHERE output_id = 8;",
+    )
+    .await;
+    let mut store = Forwarding::new(run.store.clone(), Arc::default());
+    store.far = far;
+    let read = store.requests_read.clone();
+    let w = Wallet::new(Some(root()), store, unspent()).await.unwrap();
+    run.store.set_chain_tracker(Arc::new(Headers)).await;
+    let made = w.create_action(args(SMALL, !posts, false, false), APP);
+    let reference = made.await.unwrap().signable_transaction.unwrap().reference;
+    if proven {
+        let failed = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2";
+        write_in(&file, failed).await;
+        run.c_is_mined().await;
+    }
+    read.store(0, Ordering::SeqCst);
+    let sign = SignActionArgs {
+        spends: std::collections::HashMap::new(),
+        reference: to_base64(&reference),
+        options: None,
+    };
+    let signed = w.sign_action(sign, APP).await.unwrap();
+    let read = read.load(Ordering::SeqCst);
+    assert_eq!(w.services().call_count("post_beef"), usize::from(posts));
+    let carried = run.carried(&signed.tx.unwrap()).await;
+    close(run.store).await;
+    (carried, read)
+}
+
+/// The store says in its answer that it cut the bundle, and the wallet reads
+/// nothing back, whether it did or not. One of another process says it over no
+/// wire: the bundle leaves as the action was made with.
+#[tokio::test]
+async fn the_store_says_that_it_cut_the_bundle_and_is_asked_nothing_more() {
+    for posts in [false, true] {
+        for far in [false, true] {
+            for proven in [false, true] {
+                let carried = match proven && !far {
+                    true => "C+T1",
+                    false => "C+FUND+P+T1",
+                };
+                let signed = signed_through(far, posts, proven).await;
+                let case = format!("posts {posts}, far {far}, proven {proven}");
+                assert_eq!(signed, (carried.to_string(), 0), "{case}");
+            }
+        }
+    }
 }

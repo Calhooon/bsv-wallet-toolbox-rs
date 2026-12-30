@@ -140,10 +140,7 @@ where
     let rows = written(&local).await;
 
     let internalized = Arc::new(AtomicUsize::new(0));
-    let other = Forwarding {
-        inner: store(&root).await,
-        internalized: internalized.clone(),
-    };
+    let other = Forwarding::new(store(&root).await, internalized.clone());
     let wallet = Wallet::new(Some(root.clone()), other, services())
         .await
         .unwrap();
@@ -290,10 +287,7 @@ async fn a_manager_answers_for_its_active_store() {
         let active: Arc<dyn bsv_wallet_toolbox_rs::MonitorStorage> = if is_local {
             Arc::new(inner)
         } else {
-            Arc::new(Forwarding {
-                inner,
-                internalized: internalized.clone(),
-            })
+            Arc::new(Forwarding::new(inner, internalized.clone()))
         };
         let manager = WalletStorageManager::new(root.public_key().to_hex(), Some(active), None);
         assert!(!manager.checks_received_beef_in_process().await);
@@ -340,10 +334,7 @@ async fn a_manager_switched_to_a_store_that_is_not_local_leaves_the_check_to_the
                 .await
                 .unwrap();
         }
-        let other = Forwarding {
-            inner,
-            internalized: internalized.clone(),
-        };
+        let other = Forwarding::new(inner, internalized.clone());
         let manager =
             WalletStorageManager::new(identity, Some(Arc::new(local)), Some(vec![Arc::new(other)]));
         manager.make_available().await.unwrap();
