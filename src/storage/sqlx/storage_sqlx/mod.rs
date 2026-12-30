@@ -359,6 +359,10 @@ pub struct StorageSqlx {
     /// writer pool's hooks (a fresh connection and an idle one both).
     #[cfg(test)]
     writer_acquires: Arc<std::sync::atomic::AtomicUsize>,
+    /// Tests only: for how many milliseconds the next pass over the ended
+    /// payments waits before it says whether records are owed still.
+    #[cfg(test)]
+    pause_after_a_pass: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A second handle over the same store: every field but `writes_for` is shared
@@ -398,6 +402,8 @@ impl Clone for StorageSqlx {
             busy_next_certificate_field: Arc::clone(&self.busy_next_certificate_field),
             #[cfg(test)]
             writer_acquires: Arc::clone(&self.writer_acquires),
+            #[cfg(test)]
+            pause_after_a_pass: Arc::clone(&self.pause_after_a_pass),
         }
     }
 }
@@ -566,6 +572,8 @@ impl StorageSqlx {
             busy_next_certificate_field: Default::default(),
             #[cfg(test)]
             writer_acquires,
+            #[cfg(test)]
+            pause_after_a_pass: Default::default(),
         };
         store.serve(served).await?;
         Ok(store)

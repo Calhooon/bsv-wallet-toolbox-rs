@@ -3,13 +3,19 @@
 //! other process's write is committed in between.
 
 use std::str::FromStr;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
+use bsv_rs::transaction::AlwaysValidChainTracker;
+use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 
 use super::Unreadable;
 use crate::storage::sqlx::contested_change;
-use crate::{StorageSqlx, WalletStorageWriter};
+use crate::storage::sqlx::create_action::create_action_internal;
+use crate::storage::sqlx::stored_index_tests::warnings::Warnings;
+use crate::{Error, StorageSqlx, WalletStorageWriter};
 
 const PROVEN: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -103,6 +109,131 @@ async fn a_pair_recorded_before_the_write_is_recorded_once() {
         r#"{"outputId":4,"transactionId":3}"#,
     ];
     assert_eq!(records(&store).await, whole);
+    other.close().await.unwrap();
+    store.close().await;
+}
+
+/// A fault of the records, each time one is written.
+const PLANTED: &str = "CREATE TRIGGER planted BEFORE INSERT ON monitor_events \
+                       BEGIN SELECT RAISE(ABORT, 'planted'); END";
+
+/// [`owing`], opened beside another writer, so the store knows what it owes.
+async fn left_owing(dir: &tempfile::TempDir) -> (StorageSqlx, SqliteConnection) {
+    let (store, mut other) = owing(dir).await;
+    let one = "UPDATE output_baskets SET number_of_desired_utxos = 1";
+    sqlx::query(one).execute(&mut other).await.unwrap();
+    let begin = sqlx::query("BEGIN IMMEDIATE").execute(&mut other).await;
+    begin.unwrap();
+    store.make_available().await.unwrap();
+    sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+    assert!(records(&store).await.is_empty());
+    (store, other)
+}
+
+/// Whether an action of 1,000 is made; the store has one good coin.
+async fn pays(store: &StorageSqlx) -> bool {
+    let args = CreateActionArgs {
+        description: "an action".to_string(),
+        input_beef: None,
+        inputs: None,
+        outputs: Some(vec![CreateActionOutput {
+            locking_script: vec![0x51],
+            satoshis: 1_000,
+            output_description: "an output".to_string(),
+            basket: None,
+            custom_instructions: None,
+            tags: None,
+        }]),
+        lock_time: None,
+        version: None,
+        labels: None,
+        options: None,
+    };
+    let headers = AlwaysValidChainTracker::new(2_000_000);
+    match create_action_internal(store, Some(&headers), 1, args).await {
+        Ok(_) => true,
+        // The one good coin is another action's, or held by one in flight.
+        Err(Error::InsufficientFunds { .. } | Error::StoreBusy { .. }) => false,
+        Err(other) => panic!("{other}"),
+    }
+}
+
+/// Waits until the pass that a test pauses has begun its pause.
+async fn pausing(store: &StorageSqlx) {
+    for _ in 0..5_000 {
+        if store.pause_after_a_pass.load(SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("no pass was run");
+}
+
+/// Whether the next action runs the pass again: it writes what is missing.
+/// Where it runs none, the change nothing withholds now pays for it.
+async fn runs_again(store: &StorageSqlx, other: &mut SqliteConnection) -> bool {
+    let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+    sqlx::query(delete).execute(&mut *other).await.unwrap();
+    let paid = pays(store).await;
+    let again = !records(store).await.is_empty();
+    assert!(again || paid);
+    again
+}
+
+/// An action that waits for the writer behind the one whose pass runs finds it
+/// done: the payment left unread is named once.
+#[tokio::test]
+async fn an_action_behind_the_pass_runs_no_second_one() {
+    let (heard, _guard) = Warnings::heard();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut other) = left_owing(&dir).await;
+    let damage = "UPDATE transactions SET status = X'01' WHERE transaction_id = 3";
+    sqlx::query(damage).execute(&mut other).await.unwrap();
+    heard.with("");
+    store.pause_after_a_pass.store(200, SeqCst);
+    tokio::join!(pays(&store), pays(&store));
+    let named = heard.with("ended_parent_left_unread");
+    assert_eq!(named.len(), 1, "{named:?}");
+    other.close().await.unwrap();
+    store.close().await;
+}
+
+/// An action whose pass failed says nothing over the one that ran whole after
+/// it.
+#[tokio::test]
+async fn a_pass_that_failed_asks_for_none_after_a_whole_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut other) = left_owing(&dir).await;
+    sqlx::query(PLANTED).execute(&mut other).await.unwrap();
+    store.pause_after_a_pass.store(300, SeqCst);
+    tokio::join!(pays(&store), async {
+        pausing(&store).await;
+        let mend = sqlx::query("DROP TRIGGER planted");
+        mend.execute(&mut other).await.unwrap();
+        pays(&store).await;
+        assert_eq!(records(&store).await.len(), 2);
+    });
+    assert!(!runs_again(&store, &mut other).await);
+    other.close().await.unwrap();
+    store.close().await;
+}
+
+/// Nor does an opening that failed, over an action's whole pass after it.
+#[tokio::test]
+async fn an_opening_that_failed_asks_for_none_after_a_whole_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut other) = left_owing(&dir).await;
+    sqlx::query(PLANTED).execute(&mut other).await.unwrap();
+    store.pause_after_a_pass.store(300, SeqCst);
+    let (opened, ()) = tokio::join!(store.make_available(), async {
+        pausing(&store).await;
+        let mend = sqlx::query("DROP TRIGGER planted");
+        mend.execute(&mut other).await.unwrap();
+        pays(&store).await;
+        assert_eq!(records(&store).await.len(), 2);
+    });
+    opened.unwrap();
+    assert!(!runs_again(&store, &mut other).await);
     other.close().await.unwrap();
     store.close().await;
 }

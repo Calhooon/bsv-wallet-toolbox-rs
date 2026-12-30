@@ -154,6 +154,8 @@ impl StorageSqlx {
     pub(in crate::storage::sqlx) async fn record_what_stands_on_the_ended(&self) {
         let mut left = Unreadable::default();
         let recorded = self.record_what_is_owed(&mut left).await;
+        #[cfg(test)]
+        self.paused_after_a_pass().await;
         if let Some((payments, why)) = left.told() {
             tracing::warn!(
                 payments,
@@ -168,6 +170,16 @@ impl StorageSqlx {
                 marker = "ended_parent_records_not_written",
                 "what stands on the ended payments is not recorded at this opening: the next one, or the status review, does it"
             );
+        }
+    }
+
+    /// Tests only: the wait a test asked for, once.
+    #[cfg(test)]
+    async fn paused_after_a_pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pause = Duration::from_millis(self.pause_after_a_pass.swap(0, SeqCst));
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
         }
     }
 
