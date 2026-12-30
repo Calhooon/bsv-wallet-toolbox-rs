@@ -1,0 +1,1115 @@
+OwnHeights 1: prune, whole: d51596ef44524e86c2d6edb8
+OwnHeights 1: split, whole: 2ee426907e441a459cbb39ca
+OwnHeights 1: split, whole, every entry a root: 2ee426907e441a459cbb39ca
+OwnHeights 1: prune, one entry more: d51596ef44524e86c2d6edb8
+OwnHeights 1: split, one entry more: 2ee426907e441a459cbb39ca
+OwnHeights 1: split, one entry more, every entry a root: 581f999b5666486d7009711d
+OwnHeights 1: prune, one by its txid: 313447e01f8a180cc717bfbb
+OwnHeights 1: split, one by its txid: 955322982f85fba3ebda474d
+OwnHeights 1: split, one by its txid, every entry a root: 14727018388c16786f8e2f18
+OwnHeights 1: prune, one by its txid, last entry first: dafad73ae83535f7a658a724
+OwnHeights 1: split, one by its txid, last entry first: d29d3497182100cf6d70cec3
+OwnHeights 1: split, one by its txid, last entry first, every entry a root: eb76365a558160c18e6a61dc
+OwnHeights 1: coins received: e030d55580bc1496f0b072b5
+OwnHeights 1: coins proven and received: fdcd3c98bc49a6e978342d53
+OwnHeights 1: coins with a parent proven since: df17082ab3f91c0352779acc
+OwnHeights 1: the caller's, as it came: e030d55580bc1496f0b072b5
+OwnHeights 1: the caller's, as it came, trusted: e030d55580bc1496f0b072b5
+OwnHeights 1: the caller's, one entry more: e030d55580bc1496f0b072b5
+OwnHeights 1: the caller's, one entry more, trusted: e030d55580bc1496f0b072b5
+OwnHeights 1: the caller's, one by its txid: e15843ecd1df25bd62a29035
+OwnHeights 1: the caller's, one by its txid, trusted: e15843ecd1df25bd62a29035
+OwnHeights 1: the caller's, last entry first: e030d55580bc1496f0b072b5
+OwnHeights 1: the caller's, last entry first, trusted: e030d55580bc1496f0b072b5
+OwnHeights 1: the caller's, one by its txid, last entry first: e15843ecd1df25bd62a29035
+OwnHeights 1: the caller's, one by its txid, last entry first, trusted: e15843ecd1df25bd62a29035
+OwnHeights 1: the caller's, one that spends a coin first: fc2e5ea127df76226ae507e6
+OwnHeights 1: the caller's, one that spends a coin first, trusted: fc2e5ea127df76226ae507e6
+OwnHeights 1: the caller's, one that spends a coin among them: 046adeeb43c47151a6e0a73f
+OwnHeights 1: the caller's, one that spends a coin among them, trusted: 046adeeb43c47151a6e0a73f
+OwnHeights 2: prune, whole: a398ad8f825eb78dacae6567
+OwnHeights 2: split, whole: 1372f7c1b5dfbff56326a69e
+OwnHeights 2: split, whole, every entry a root: 1372f7c1b5dfbff56326a69e
+OwnHeights 2: prune, one entry more: a398ad8f825eb78dacae6567
+OwnHeights 2: split, one entry more: 1372f7c1b5dfbff56326a69e
+OwnHeights 2: split, one entry more, every entry a root: 46c263418bfa8ea3942d6a8e
+OwnHeights 2: prune, one by its txid: 1819feaf082f604aae8ea973
+OwnHeights 2: split, one by its txid: 9186f4566cc03b21f81d85be
+OwnHeights 2: split, one by its txid, every entry a root: 7bde3f81464f687072ef32c9
+OwnHeights 2: prune, one by its txid, last entry first: 1d8de62f6bfa2fa0e4988d94
+OwnHeights 2: split, one by its txid, last entry first: dbaffb11e8c2bd7c580fe880
+OwnHeights 2: split, one by its txid, last entry first, every entry a root: 90a45ff2584e00c62d6c2d5c
+OwnHeights 2: coins received: 7d39b1b339ce6c9dd6bbb0e2
+OwnHeights 2: coins proven and received: e1511f5413230a686c09c55c
+OwnHeights 2: coins with a parent proven since: b846f868249ad3026edfe7ef
+OwnHeights 2: the caller's, as it came: 39e29d1bf3b647c56e65a9e1
+OwnHeights 2: the caller's, as it came, trusted: 39e29d1bf3b647c56e65a9e1
+OwnHeights 2: the caller's, one entry more: 39e29d1bf3b647c56e65a9e1
+OwnHeights 2: the caller's, one entry more, trusted: 39e29d1bf3b647c56e65a9e1
+OwnHeights 2: the caller's, one by its txid: 0be83fe73a856315d3aa7026
+OwnHeights 2: the caller's, one by its txid, trusted: 0be83fe73a856315d3aa7026
+OwnHeights 2: the caller's, last entry first: 91779b8644ab28ad3a5b0128
+OwnHeights 2: the caller's, last entry first, trusted: 91779b8644ab28ad3a5b0128
+OwnHeights 2: the caller's, one by its txid, last entry first: 593a3efa37dd1d9b5266e5df
+OwnHeights 2: the caller's, one by its txid, last entry first, trusted: 593a3efa37dd1d9b5266e5df
+OwnHeights 2: the caller's, one that spends a coin first: df7b1836ab1cfd30d791081a
+OwnHeights 2: the caller's, one that spends a coin first, trusted: df7b1836ab1cfd30d791081a
+OwnHeights 2: the caller's, one that spends a coin among them: 7b5a3f60f07db6491044eb9b
+OwnHeights 2: the caller's, one that spends a coin among them, trusted: 7b5a3f60f07db6491044eb9b
+OwnHeights 10: prune, whole: 61cc4f2cfcfcd84566289297
+OwnHeights 10: split, whole: 0f9148b49b3b4e2b11780e7b
+OwnHeights 10: split, whole, every entry a root: 0f9148b49b3b4e2b11780e7b
+OwnHeights 10: prune, one entry more: 61cc4f2cfcfcd84566289297
+OwnHeights 10: split, one entry more: 0f9148b49b3b4e2b11780e7b
+OwnHeights 10: split, one entry more, every entry a root: 983192b284dff82400c61bbe
+OwnHeights 10: prune, one by its txid: 58f978941e654d9fd70e95a8
+OwnHeights 10: split, one by its txid: d08a39ba393990313e7c27bd
+OwnHeights 10: split, one by its txid, every entry a root: 6f5dd112b81560501cda02f8
+OwnHeights 10: prune, one by its txid, last entry first: 079a1f33933091d8035eb836
+OwnHeights 10: split, one by its txid, last entry first: 647574e708d6f6ed197de87c
+OwnHeights 10: split, one by its txid, last entry first, every entry a root: 6c98049818b61f00901a4693
+OwnHeights 10: coins received: 3abf48183748b5be4ba2d3e1
+OwnHeights 10: coins proven and received: 45cc3c61e3183399eb351944
+OwnHeights 10: coins with a parent proven since: d24f37ebaa4f4135787801d7
+OwnHeights 10: the caller's, as it came: 18650ca00b7dc86644a9293c
+OwnHeights 10: the caller's, as it came, trusted: 18650ca00b7dc86644a9293c
+OwnHeights 10: the caller's, one entry more: 18650ca00b7dc86644a9293c
+OwnHeights 10: the caller's, one entry more, trusted: 18650ca00b7dc86644a9293c
+OwnHeights 10: the caller's, one by its txid: 35d517dd1c8533607b413fc0
+OwnHeights 10: the caller's, one by its txid, trusted: 35d517dd1c8533607b413fc0
+OwnHeights 10: the caller's, last entry first: 158df8cce0ee357d22038010
+OwnHeights 10: the caller's, last entry first, trusted: 158df8cce0ee357d22038010
+OwnHeights 10: the caller's, one by its txid, last entry first: e0f7da97f3274d22f13cd3ec
+OwnHeights 10: the caller's, one by its txid, last entry first, trusted: e0f7da97f3274d22f13cd3ec
+OwnHeights 10: the caller's, one that spends a coin first: a690532038f437134e460eba
+OwnHeights 10: the caller's, one that spends a coin first, trusted: a690532038f437134e460eba
+OwnHeights 10: the caller's, one that spends a coin among them: 2a89c88ed6b037e6a16428ca
+OwnHeights 10: the caller's, one that spends a coin among them, trusted: 2a89c88ed6b037e6a16428ca
+OwnHeights 40: prune, whole: 64868403fcb9f1fb0ade21a9
+OwnHeights 40: split, whole: f6260237cc00fc2edece377f
+OwnHeights 40: split, whole, every entry a root: f6260237cc00fc2edece377f
+OwnHeights 40: prune, one entry more: 64868403fcb9f1fb0ade21a9
+OwnHeights 40: split, one entry more: f6260237cc00fc2edece377f
+OwnHeights 40: split, one entry more, every entry a root: 5adcaffcca8321b7f3f91dae
+OwnHeights 40: prune, one by its txid: 175a85b838d2cef8560cd0e8
+OwnHeights 40: split, one by its txid: 69749739e44bcc230bf95d79
+OwnHeights 40: split, one by its txid, every entry a root: bdb544ccb18d512324cb99a0
+OwnHeights 40: prune, one by its txid, last entry first: d32ad16866fc2394f1b5fefc
+OwnHeights 40: split, one by its txid, last entry first: ca1c86c2511b08a04d3bd6f6
+OwnHeights 40: split, one by its txid, last entry first, every entry a root: e4fcacb9e3921fb2958ae36d
+OwnHeights 40: coins received: ec11ef5c27323fd49ef1e711
+OwnHeights 40: coins proven and received: 17c5f463072095021746a663
+OwnHeights 40: coins with a parent proven since: de5872105720b0bb4b85e9f1
+OwnHeights 40: the caller's, as it came: 13df640d8e34e0455375e23c
+OwnHeights 40: the caller's, as it came, trusted: 13df640d8e34e0455375e23c
+OwnHeights 40: the caller's, one entry more: 13df640d8e34e0455375e23c
+OwnHeights 40: the caller's, one entry more, trusted: 13df640d8e34e0455375e23c
+OwnHeights 40: the caller's, one by its txid: 7d092e8e641ebd7e5d11e6ad
+OwnHeights 40: the caller's, one by its txid, trusted: 7d092e8e641ebd7e5d11e6ad
+OwnHeights 40: the caller's, last entry first: 5cc744255928309e76114026
+OwnHeights 40: the caller's, last entry first, trusted: 5cc744255928309e76114026
+OwnHeights 40: the caller's, one by its txid, last entry first: cc6fc8d7b5df4f70e578636f
+OwnHeights 40: the caller's, one by its txid, last entry first, trusted: cc6fc8d7b5df4f70e578636f
+OwnHeights 40: the caller's, one that spends a coin first: 0875e2567534bc86eaf8e8b7
+OwnHeights 40: the caller's, one that spends a coin first, trusted: 0875e2567534bc86eaf8e8b7
+OwnHeights 40: the caller's, one that spends a coin among them: 92c249e8469db95e8ab75895
+OwnHeights 40: the caller's, one that spends a coin among them, trusted: 92c249e8469db95e8ab75895
+OwnHeights 250: prune, whole: 9d90f78d0f270a8d45c40684
+OwnHeights 250: split, whole: d46d8cc02ab9d6f39553ab9c
+OwnHeights 250: split, whole, every entry a root: d46d8cc02ab9d6f39553ab9c
+OwnHeights 250: prune, one entry more: 9d90f78d0f270a8d45c40684
+OwnHeights 250: split, one entry more: d46d8cc02ab9d6f39553ab9c
+OwnHeights 250: split, one entry more, every entry a root: a43b48434dc5929f84a20fb8
+OwnHeights 250: prune, one by its txid: b97ed31934a80e557d921f3b
+OwnHeights 250: split, one by its txid: 8b8e5a6690acaad98d240738
+OwnHeights 250: split, one by its txid, every entry a root: 3e3d5fc54f4206a0f4bac940
+OwnHeights 250: prune, one by its txid, last entry first: f5b81db5566bbe7ae786f1d0
+OwnHeights 250: split, one by its txid, last entry first: 8b844dba3c9ca0c458d41d95
+OwnHeights 250: split, one by its txid, last entry first, every entry a root: 2fad94ade9f23bc712d52e35
+OwnHeights 250: coins received: a8b2f3e557cae046f9f5ea00
+OwnHeights 250: coins proven and received: f2b2f873e836452e0afb4dac
+OwnHeights 250: coins with a parent proven since: ed0875253a4f94bbf22b0dfe
+OwnHeights 250: the caller's, as it came: f5ee281d1efc4a19a24ddfe5
+OwnHeights 250: the caller's, as it came, trusted: f5ee281d1efc4a19a24ddfe5
+OwnHeights 250: the caller's, one entry more: f5ee281d1efc4a19a24ddfe5
+OwnHeights 250: the caller's, one entry more, trusted: f5ee281d1efc4a19a24ddfe5
+OwnHeights 250: the caller's, one by its txid: 084ae30e355ffe0c2bf82683
+OwnHeights 250: the caller's, one by its txid, trusted: 084ae30e355ffe0c2bf82683
+OwnHeights 250: the caller's, last entry first: e331fc86cec80a2375475832
+OwnHeights 250: the caller's, last entry first, trusted: e331fc86cec80a2375475832
+OwnHeights 250: the caller's, one by its txid, last entry first: da6cb0943394489aaf626221
+OwnHeights 250: the caller's, one by its txid, last entry first, trusted: da6cb0943394489aaf626221
+OwnHeights 250: the caller's, one that spends a coin first: 769a660f14cf4bb2bf3bebea
+OwnHeights 250: the caller's, one that spends a coin first, trusted: 769a660f14cf4bb2bf3bebea
+OwnHeights 250: the caller's, one that spends a coin among them: fb341d0942025d3e3fcd3abd
+OwnHeights 250: the caller's, one that spends a coin among them, trusted: fb341d0942025d3e3fcd3abd
+OneApart 1: prune, whole: ed9f9dfc689be6b6c945491f
+OneApart 1: split, whole: 53a75892fca252f4dfd954f2
+OneApart 1: split, whole, every entry a root: 53a75892fca252f4dfd954f2
+OneApart 1: prune, one entry more: ed9f9dfc689be6b6c945491f
+OneApart 1: split, one entry more: 53a75892fca252f4dfd954f2
+OneApart 1: split, one entry more, every entry a root: 764abefdcf6b37fae178642e
+OneApart 1: prune, one by its txid: 313447e01f8a180cc717bfbb
+OneApart 1: split, one by its txid: c19f7d0da18686e41bc881e5
+OneApart 1: split, one by its txid, every entry a root: 4d4ce271759d86804285dbe9
+OneApart 1: prune, one by its txid, last entry first: dafad73ae83535f7a658a724
+OneApart 1: split, one by its txid, last entry first: 3e1e153754ae2cec0fb80e06
+OneApart 1: split, one by its txid, last entry first, every entry a root: a4fa45668fe69de16b1197e4
+OneApart 1: coins received: d540bda38d36d0b273e4ed8c
+OneApart 1: coins proven and received: 71dcb8325e0733134ca1e36d
+OneApart 1: coins with a parent proven since: df17082ab3f91c0352779acc
+OneApart 1: the caller's, as it came: d540bda38d36d0b273e4ed8c
+OneApart 1: the caller's, as it came, trusted: d540bda38d36d0b273e4ed8c
+OneApart 1: the caller's, one entry more: d540bda38d36d0b273e4ed8c
+OneApart 1: the caller's, one entry more, trusted: d540bda38d36d0b273e4ed8c
+OneApart 1: the caller's, one by its txid: eda73f96e275de07ea89579c
+OneApart 1: the caller's, one by its txid, trusted: eda73f96e275de07ea89579c
+OneApart 1: the caller's, last entry first: d540bda38d36d0b273e4ed8c
+OneApart 1: the caller's, last entry first, trusted: d540bda38d36d0b273e4ed8c
+OneApart 1: the caller's, one by its txid, last entry first: eda73f96e275de07ea89579c
+OneApart 1: the caller's, one by its txid, last entry first, trusted: eda73f96e275de07ea89579c
+OneApart 1: the caller's, one that spends a coin first: 34111f673c96acf1ebac46a1
+OneApart 1: the caller's, one that spends a coin first, trusted: 34111f673c96acf1ebac46a1
+OneApart 1: the caller's, one that spends a coin among them: 4652bea2308399e41a02bdd0
+OneApart 1: the caller's, one that spends a coin among them, trusted: 4652bea2308399e41a02bdd0
+OneApart 2: prune, whole: b6b30f7d454ed7c0e058c7c1
+OneApart 2: split, whole: e4aa34384bfaf6f394fa09f0
+OneApart 2: split, whole, every entry a root: e4aa34384bfaf6f394fa09f0
+OneApart 2: prune, one entry more: 133237f0f2a4753ca0d2abb0
+OneApart 2: split, one entry more: f592c9ae25a5d30785fedf63
+OneApart 2: split, one entry more, every entry a root: 3415c2b1cfec304e2afa12ef
+OneApart 2: prune, one by its txid: ddcbb796c9bd6189ec97bf98
+OneApart 2: split, one by its txid: f86f06882e86e611630c1ef7
+OneApart 2: split, one by its txid, every entry a root: fa99efc071f5744dc1e3338e
+OneApart 2: prune, one by its txid, last entry first: a38d2d29366419cfa9cfd6dd
+OneApart 2: split, one by its txid, last entry first: 9e7dd9130387aecd2f4177ee
+OneApart 2: split, one by its txid, last entry first, every entry a root: 5d09fba9a4fd42f67e3dec71
+OneApart 2: coins received: 5d939f28d6e0f5133d7d55c9
+OneApart 2: coins proven and received: 42cddefc31cd1e8aeb533534
+OneApart 2: coins with a parent proven since: b846f868249ad3026edfe7ef
+OneApart 2: the caller's, as it came: ef8cc0f0f7bdca30079194a9
+OneApart 2: the caller's, as it came, trusted: ef8cc0f0f7bdca30079194a9
+OneApart 2: the caller's, one entry more: ef8cc0f0f7bdca30079194a9
+OneApart 2: the caller's, one entry more, trusted: ef8cc0f0f7bdca30079194a9
+OneApart 2: the caller's, one by its txid: d01b00f05cca31e134d4cb31
+OneApart 2: the caller's, one by its txid, trusted: d01b00f05cca31e134d4cb31
+OneApart 2: the caller's, last entry first: cd7be63d2efb415142573241
+OneApart 2: the caller's, last entry first, trusted: cd7be63d2efb415142573241
+OneApart 2: the caller's, one by its txid, last entry first: 91eb94865a110a5a2fec98c4
+OneApart 2: the caller's, one by its txid, last entry first, trusted: 91eb94865a110a5a2fec98c4
+OneApart 2: the caller's, one that spends a coin first: d556517d4fecbfc59e5e9ac4
+OneApart 2: the caller's, one that spends a coin first, trusted: d556517d4fecbfc59e5e9ac4
+OneApart 2: the caller's, one that spends a coin among them: ba563f118f59123c6876d5a7
+OneApart 2: the caller's, one that spends a coin among them, trusted: ba563f118f59123c6876d5a7
+OneApart 10: prune, whole: f87a8dbf8967f0b3d6c194b4
+OneApart 10: split, whole: 3a5396611c8570665ae8dda4
+OneApart 10: split, whole, every entry a root: 3a5396611c8570665ae8dda4
+OneApart 10: prune, one entry more: 7ac7f726da95cb916b54e3eb
+OneApart 10: split, one entry more: 44d9b12b82905345f28e473d
+OneApart 10: split, one entry more, every entry a root: f559e1a85f26f20956122a3b
+OneApart 10: prune, one by its txid: 96205a0a1e28591bbb125c8c
+OneApart 10: split, one by its txid: 718361de1b0f1bca4258ea56
+OneApart 10: split, one by its txid, every entry a root: 4d4185bfd82542984e8ff059
+OneApart 10: prune, one by its txid, last entry first: a4d33c197673ae438fd61335
+OneApart 10: split, one by its txid, last entry first: 104169dad4b7da9834bf5b0b
+OneApart 10: split, one by its txid, last entry first, every entry a root: c8bbe58f4dbaa8d1ebca8a89
+OneApart 10: coins received: a9a6df5a28b21a22316f7a1c
+OneApart 10: coins proven and received: e1e207a299cb9d43ba8cceb0
+OneApart 10: coins with a parent proven since: d24f37ebaa4f4135787801d7
+OneApart 10: the caller's, as it came: 318ea56be6827672a20393a4
+OneApart 10: the caller's, as it came, trusted: 318ea56be6827672a20393a4
+OneApart 10: the caller's, one entry more: 318ea56be6827672a20393a4
+OneApart 10: the caller's, one entry more, trusted: 318ea56be6827672a20393a4
+OneApart 10: the caller's, one by its txid: 48f523099ccc67607a90b703
+OneApart 10: the caller's, one by its txid, trusted: 48f523099ccc67607a90b703
+OneApart 10: the caller's, last entry first: 24e076b7cf054388828bdbcb
+OneApart 10: the caller's, last entry first, trusted: 24e076b7cf054388828bdbcb
+OneApart 10: the caller's, one by its txid, last entry first: abc239d66b9aa98ac3116cdb
+OneApart 10: the caller's, one by its txid, last entry first, trusted: abc239d66b9aa98ac3116cdb
+OneApart 10: the caller's, one that spends a coin first: aed5b348b2689f0469432603
+OneApart 10: the caller's, one that spends a coin first, trusted: aed5b348b2689f0469432603
+OneApart 10: the caller's, one that spends a coin among them: 11243ed36edda253a8ce50c0
+OneApart 10: the caller's, one that spends a coin among them, trusted: 11243ed36edda253a8ce50c0
+OneApart 40: prune, whole: ba51d7a16fb0e93858778449
+OneApart 40: split, whole: fdd3fbefc99fe4c4bfacb67e
+OneApart 40: split, whole, every entry a root: fdd3fbefc99fe4c4bfacb67e
+OneApart 40: prune, one entry more: 1ce166a20a7aba50fe3cbd27
+OneApart 40: split, one entry more: f8807e7091a37d28e573e0e6
+OneApart 40: split, one entry more, every entry a root: f858f38fc0963aa641a10478
+OneApart 40: prune, one by its txid: a821e112a4170ed174ac1f06
+OneApart 40: split, one by its txid: 13e78ded54661334d3385101
+OneApart 40: split, one by its txid, every entry a root: e3a1cf822a84a54162bb5038
+OneApart 40: prune, one by its txid, last entry first: 297dc23d1542bd258c7da273
+OneApart 40: split, one by its txid, last entry first: e4edd9eb4b0c61a3fb840e12
+OneApart 40: split, one by its txid, last entry first, every entry a root: 428fa3b211ae222e460f5a42
+OneApart 40: coins received: d1733de0e2e8e170eebc24c4
+OneApart 40: coins proven and received: 22bf7421221599d2da4a34c5
+OneApart 40: coins with a parent proven since: de5872105720b0bb4b85e9f1
+OneApart 40: the caller's, as it came: 33e2d36a3652fe6319a13a05
+OneApart 40: the caller's, as it came, trusted: 33e2d36a3652fe6319a13a05
+OneApart 40: the caller's, one entry more: 33e2d36a3652fe6319a13a05
+OneApart 40: the caller's, one entry more, trusted: 33e2d36a3652fe6319a13a05
+OneApart 40: the caller's, one by its txid: 872d2628f53c9f4a6dda8b56
+OneApart 40: the caller's, one by its txid, trusted: 872d2628f53c9f4a6dda8b56
+OneApart 40: the caller's, last entry first: 3d31f2257f9254f2999e0a1c
+OneApart 40: the caller's, last entry first, trusted: 3d31f2257f9254f2999e0a1c
+OneApart 40: the caller's, one by its txid, last entry first: 91862d65a1811ca30f15c239
+OneApart 40: the caller's, one by its txid, last entry first, trusted: 91862d65a1811ca30f15c239
+OneApart 40: the caller's, one that spends a coin first: 4d1e9e7a5f35ee94589c5f5c
+OneApart 40: the caller's, one that spends a coin first, trusted: 4d1e9e7a5f35ee94589c5f5c
+OneApart 40: the caller's, one that spends a coin among them: 75c6b1ca2c5a7350f52304db
+OneApart 40: the caller's, one that spends a coin among them, trusted: 75c6b1ca2c5a7350f52304db
+OneApart 250: prune, whole: b5d64e5bb3a54be8b27a0089
+OneApart 250: split, whole: bb5f4e6133a050068d4f9140
+OneApart 250: split, whole, every entry a root: bb5f4e6133a050068d4f9140
+OneApart 250: prune, one entry more: df910536f91c0a893e89c992
+OneApart 250: split, one entry more: 16f1fa3971c928f9018c2d5f
+OneApart 250: split, one entry more, every entry a root: c53422df476048cf32694c4a
+OneApart 250: prune, one by its txid: 4544820b67c63d0ef012ec47
+OneApart 250: split, one by its txid: 858072f0ccbf6a5176740725
+OneApart 250: split, one by its txid, every entry a root: 6587883335df68311d150097
+OneApart 250: prune, one by its txid, last entry first: 3d477e2c98ddc79c14010fb0
+OneApart 250: split, one by its txid, last entry first: 2ad676cc1e76575720b59809
+OneApart 250: split, one by its txid, last entry first, every entry a root: 760d451aaf3d6d03a23f419d
+OneApart 250: coins received: ca389aa8762211fbd83ec5d4
+OneApart 250: coins proven and received: 3d5dba7283975ef62f651610
+OneApart 250: coins with a parent proven since: ed0875253a4f94bbf22b0dfe
+OneApart 250: the caller's, as it came: 70814bf322c5e81a5acc494f
+OneApart 250: the caller's, as it came, trusted: 70814bf322c5e81a5acc494f
+OneApart 250: the caller's, one entry more: 70814bf322c5e81a5acc494f
+OneApart 250: the caller's, one entry more, trusted: 70814bf322c5e81a5acc494f
+OneApart 250: the caller's, one by its txid: 29684cf644091bfa2b64da48
+OneApart 250: the caller's, one by its txid, trusted: 29684cf644091bfa2b64da48
+OneApart 250: the caller's, last entry first: e8f06453edba2497f8832070
+OneApart 250: the caller's, last entry first, trusted: e8f06453edba2497f8832070
+OneApart 250: the caller's, one by its txid, last entry first: 97a043e967f2db4bdb732b55
+OneApart 250: the caller's, one by its txid, last entry first, trusted: 97a043e967f2db4bdb732b55
+OneApart 250: the caller's, one that spends a coin first: 5559090e5a306ed8d113f69d
+OneApart 250: the caller's, one that spends a coin first, trusted: 5559090e5a306ed8d113f69d
+OneApart 250: the caller's, one that spends a coin among them: e7e35950eb633bcf139be275
+OneApart 250: the caller's, one that spends a coin among them, trusted: e7e35950eb633bcf139be275
+OneFolded 1: prune, whole: ed9f9dfc689be6b6c945491f
+OneFolded 1: split, whole: 53a75892fca252f4dfd954f2
+OneFolded 1: split, whole, every entry a root: 53a75892fca252f4dfd954f2
+OneFolded 1: prune, one entry more: ed9f9dfc689be6b6c945491f
+OneFolded 1: split, one entry more: 53a75892fca252f4dfd954f2
+OneFolded 1: split, one entry more, every entry a root: 764abefdcf6b37fae178642e
+OneFolded 1: prune, one by its txid: 313447e01f8a180cc717bfbb
+OneFolded 1: split, one by its txid: c19f7d0da18686e41bc881e5
+OneFolded 1: split, one by its txid, every entry a root: 4d4ce271759d86804285dbe9
+OneFolded 1: prune, one by its txid, last entry first: dafad73ae83535f7a658a724
+OneFolded 1: split, one by its txid, last entry first: 3e1e153754ae2cec0fb80e06
+OneFolded 1: split, one by its txid, last entry first, every entry a root: a4fa45668fe69de16b1197e4
+OneFolded 1: coins received: d540bda38d36d0b273e4ed8c
+OneFolded 1: coins proven and received: 71dcb8325e0733134ca1e36d
+OneFolded 1: coins with a parent proven since: df17082ab3f91c0352779acc
+OneFolded 1: the caller's, as it came: d540bda38d36d0b273e4ed8c
+OneFolded 1: the caller's, as it came, trusted: d540bda38d36d0b273e4ed8c
+OneFolded 1: the caller's, one entry more: d540bda38d36d0b273e4ed8c
+OneFolded 1: the caller's, one entry more, trusted: d540bda38d36d0b273e4ed8c
+OneFolded 1: the caller's, one by its txid: eda73f96e275de07ea89579c
+OneFolded 1: the caller's, one by its txid, trusted: eda73f96e275de07ea89579c
+OneFolded 1: the caller's, last entry first: d540bda38d36d0b273e4ed8c
+OneFolded 1: the caller's, last entry first, trusted: d540bda38d36d0b273e4ed8c
+OneFolded 1: the caller's, one by its txid, last entry first: eda73f96e275de07ea89579c
+OneFolded 1: the caller's, one by its txid, last entry first, trusted: eda73f96e275de07ea89579c
+OneFolded 1: the caller's, one that spends a coin first: 34111f673c96acf1ebac46a1
+OneFolded 1: the caller's, one that spends a coin first, trusted: 34111f673c96acf1ebac46a1
+OneFolded 1: the caller's, one that spends a coin among them: 4652bea2308399e41a02bdd0
+OneFolded 1: the caller's, one that spends a coin among them, trusted: 4652bea2308399e41a02bdd0
+OneFolded 2: prune, whole: 133237f0f2a4753ca0d2abb0
+OneFolded 2: split, whole: f592c9ae25a5d30785fedf63
+OneFolded 2: split, whole, every entry a root: f592c9ae25a5d30785fedf63
+OneFolded 2: prune, one entry more: 133237f0f2a4753ca0d2abb0
+OneFolded 2: split, one entry more: f592c9ae25a5d30785fedf63
+OneFolded 2: split, one entry more, every entry a root: 3415c2b1cfec304e2afa12ef
+OneFolded 2: prune, one by its txid: 74e9413b536e2bd2b2c7cb3c
+OneFolded 2: split, one by its txid: f86f06882e86e611630c1ef7
+OneFolded 2: split, one by its txid, every entry a root: fa99efc071f5744dc1e3338e
+OneFolded 2: prune, one by its txid, last entry first: 3c57ce8a1ce2cf8771617e7b
+OneFolded 2: split, one by its txid, last entry first: 9e7dd9130387aecd2f4177ee
+OneFolded 2: split, one by its txid, last entry first, every entry a root: 5d09fba9a4fd42f67e3dec71
+OneFolded 2: coins received: 5d939f28d6e0f5133d7d55c9
+OneFolded 2: coins proven and received: 42cddefc31cd1e8aeb533534
+OneFolded 2: coins with a parent proven since: b846f868249ad3026edfe7ef
+OneFolded 2: the caller's, as it came: ef8cc0f0f7bdca30079194a9
+OneFolded 2: the caller's, as it came, trusted: ef8cc0f0f7bdca30079194a9
+OneFolded 2: the caller's, one entry more: ef8cc0f0f7bdca30079194a9
+OneFolded 2: the caller's, one entry more, trusted: ef8cc0f0f7bdca30079194a9
+OneFolded 2: the caller's, one by its txid: d01b00f05cca31e134d4cb31
+OneFolded 2: the caller's, one by its txid, trusted: d01b00f05cca31e134d4cb31
+OneFolded 2: the caller's, last entry first: cd7be63d2efb415142573241
+OneFolded 2: the caller's, last entry first, trusted: cd7be63d2efb415142573241
+OneFolded 2: the caller's, one by its txid, last entry first: 91eb94865a110a5a2fec98c4
+OneFolded 2: the caller's, one by its txid, last entry first, trusted: 91eb94865a110a5a2fec98c4
+OneFolded 2: the caller's, one that spends a coin first: d556517d4fecbfc59e5e9ac4
+OneFolded 2: the caller's, one that spends a coin first, trusted: d556517d4fecbfc59e5e9ac4
+OneFolded 2: the caller's, one that spends a coin among them: ba563f118f59123c6876d5a7
+OneFolded 2: the caller's, one that spends a coin among them, trusted: ba563f118f59123c6876d5a7
+OneFolded 10: prune, whole: 7ac7f726da95cb916b54e3eb
+OneFolded 10: split, whole: 44d9b12b82905345f28e473d
+OneFolded 10: split, whole, every entry a root: 44d9b12b82905345f28e473d
+OneFolded 10: prune, one entry more: 7ac7f726da95cb916b54e3eb
+OneFolded 10: split, one entry more: 44d9b12b82905345f28e473d
+OneFolded 10: split, one entry more, every entry a root: f559e1a85f26f20956122a3b
+OneFolded 10: prune, one by its txid: 4d7fc3fa763ac221a816459d
+OneFolded 10: split, one by its txid: 718361de1b0f1bca4258ea56
+OneFolded 10: split, one by its txid, every entry a root: 4d4185bfd82542984e8ff059
+OneFolded 10: prune, one by its txid, last entry first: 5a3b183d4eaf9dcc8eeca51c
+OneFolded 10: split, one by its txid, last entry first: 104169dad4b7da9834bf5b0b
+OneFolded 10: split, one by its txid, last entry first, every entry a root: c8bbe58f4dbaa8d1ebca8a89
+OneFolded 10: coins received: a9a6df5a28b21a22316f7a1c
+OneFolded 10: coins proven and received: e1e207a299cb9d43ba8cceb0
+OneFolded 10: coins with a parent proven since: d24f37ebaa4f4135787801d7
+OneFolded 10: the caller's, as it came: 318ea56be6827672a20393a4
+OneFolded 10: the caller's, as it came, trusted: 318ea56be6827672a20393a4
+OneFolded 10: the caller's, one entry more: 318ea56be6827672a20393a4
+OneFolded 10: the caller's, one entry more, trusted: 318ea56be6827672a20393a4
+OneFolded 10: the caller's, one by its txid: 48f523099ccc67607a90b703
+OneFolded 10: the caller's, one by its txid, trusted: 48f523099ccc67607a90b703
+OneFolded 10: the caller's, last entry first: 24e076b7cf054388828bdbcb
+OneFolded 10: the caller's, last entry first, trusted: 24e076b7cf054388828bdbcb
+OneFolded 10: the caller's, one by its txid, last entry first: abc239d66b9aa98ac3116cdb
+OneFolded 10: the caller's, one by its txid, last entry first, trusted: abc239d66b9aa98ac3116cdb
+OneFolded 10: the caller's, one that spends a coin first: aed5b348b2689f0469432603
+OneFolded 10: the caller's, one that spends a coin first, trusted: aed5b348b2689f0469432603
+OneFolded 10: the caller's, one that spends a coin among them: 11243ed36edda253a8ce50c0
+OneFolded 10: the caller's, one that spends a coin among them, trusted: 11243ed36edda253a8ce50c0
+OneFolded 40: prune, whole: 1ce166a20a7aba50fe3cbd27
+OneFolded 40: split, whole: f8807e7091a37d28e573e0e6
+OneFolded 40: split, whole, every entry a root: f8807e7091a37d28e573e0e6
+OneFolded 40: prune, one entry more: 1ce166a20a7aba50fe3cbd27
+OneFolded 40: split, one entry more: f8807e7091a37d28e573e0e6
+OneFolded 40: split, one entry more, every entry a root: f858f38fc0963aa641a10478
+OneFolded 40: prune, one by its txid: 9a3624c2ba2f785abee6b004
+OneFolded 40: split, one by its txid: 13e78ded54661334d3385101
+OneFolded 40: split, one by its txid, every entry a root: e3a1cf822a84a54162bb5038
+OneFolded 40: prune, one by its txid, last entry first: a5e4afdfda974d2240f67d1a
+OneFolded 40: split, one by its txid, last entry first: e4edd9eb4b0c61a3fb840e12
+OneFolded 40: split, one by its txid, last entry first, every entry a root: 428fa3b211ae222e460f5a42
+OneFolded 40: coins received: d1733de0e2e8e170eebc24c4
+OneFolded 40: coins proven and received: 22bf7421221599d2da4a34c5
+OneFolded 40: coins with a parent proven since: de5872105720b0bb4b85e9f1
+OneFolded 40: the caller's, as it came: 33e2d36a3652fe6319a13a05
+OneFolded 40: the caller's, as it came, trusted: 33e2d36a3652fe6319a13a05
+OneFolded 40: the caller's, one entry more: 33e2d36a3652fe6319a13a05
+OneFolded 40: the caller's, one entry more, trusted: 33e2d36a3652fe6319a13a05
+OneFolded 40: the caller's, one by its txid: 872d2628f53c9f4a6dda8b56
+OneFolded 40: the caller's, one by its txid, trusted: 872d2628f53c9f4a6dda8b56
+OneFolded 40: the caller's, last entry first: 3d31f2257f9254f2999e0a1c
+OneFolded 40: the caller's, last entry first, trusted: 3d31f2257f9254f2999e0a1c
+OneFolded 40: the caller's, one by its txid, last entry first: 91862d65a1811ca30f15c239
+OneFolded 40: the caller's, one by its txid, last entry first, trusted: 91862d65a1811ca30f15c239
+OneFolded 40: the caller's, one that spends a coin first: 4d1e9e7a5f35ee94589c5f5c
+OneFolded 40: the caller's, one that spends a coin first, trusted: 4d1e9e7a5f35ee94589c5f5c
+OneFolded 40: the caller's, one that spends a coin among them: 75c6b1ca2c5a7350f52304db
+OneFolded 40: the caller's, one that spends a coin among them, trusted: 75c6b1ca2c5a7350f52304db
+OneFolded 250: prune, whole: df910536f91c0a893e89c992
+OneFolded 250: split, whole: 16f1fa3971c928f9018c2d5f
+OneFolded 250: split, whole, every entry a root: 16f1fa3971c928f9018c2d5f
+OneFolded 250: prune, one entry more: df910536f91c0a893e89c992
+OneFolded 250: split, one entry more: 16f1fa3971c928f9018c2d5f
+OneFolded 250: split, one entry more, every entry a root: c53422df476048cf32694c4a
+OneFolded 250: prune, one by its txid: dbd5bb0182c3fa830b4ba8f9
+OneFolded 250: split, one by its txid: 858072f0ccbf6a5176740725
+OneFolded 250: split, one by its txid, every entry a root: 6587883335df68311d150097
+OneFolded 250: prune, one by its txid, last entry first: 1aed064c2349a2f0360e836d
+OneFolded 250: split, one by its txid, last entry first: 2ad676cc1e76575720b59809
+OneFolded 250: split, one by its txid, last entry first, every entry a root: 760d451aaf3d6d03a23f419d
+OneFolded 250: coins received: ca389aa8762211fbd83ec5d4
+OneFolded 250: coins proven and received: 3d5dba7283975ef62f651610
+OneFolded 250: coins with a parent proven since: ed0875253a4f94bbf22b0dfe
+OneFolded 250: the caller's, as it came: 70814bf322c5e81a5acc494f
+OneFolded 250: the caller's, as it came, trusted: 70814bf322c5e81a5acc494f
+OneFolded 250: the caller's, one entry more: 70814bf322c5e81a5acc494f
+OneFolded 250: the caller's, one entry more, trusted: 70814bf322c5e81a5acc494f
+OneFolded 250: the caller's, one by its txid: 29684cf644091bfa2b64da48
+OneFolded 250: the caller's, one by its txid, trusted: 29684cf644091bfa2b64da48
+OneFolded 250: the caller's, last entry first: e8f06453edba2497f8832070
+OneFolded 250: the caller's, last entry first, trusted: e8f06453edba2497f8832070
+OneFolded 250: the caller's, one by its txid, last entry first: 97a043e967f2db4bdb732b55
+OneFolded 250: the caller's, one by its txid, last entry first, trusted: 97a043e967f2db4bdb732b55
+OneFolded 250: the caller's, one that spends a coin first: 5559090e5a306ed8d113f69d
+OneFolded 250: the caller's, one that spends a coin first, trusted: 5559090e5a306ed8d113f69d
+OneFolded 250: the caller's, one that spends a coin among them: e7e35950eb633bcf139be275
+OneFolded 250: the caller's, one that spends a coin among them, trusted: e7e35950eb633bcf139be275
+NoRoot 1: prune, whole: 4164f44217e6aaa29c5c5fe7
+NoRoot 1: split, whole: a61656d7ca88146b3ed0e8df
+NoRoot 1: split, whole, every entry a root: a61656d7ca88146b3ed0e8df
+NoRoot 1: prune, one entry more: 4164f44217e6aaa29c5c5fe7
+NoRoot 1: split, one entry more: a61656d7ca88146b3ed0e8df
+NoRoot 1: split, one entry more, every entry a root: b29a205e380ba7cfadf362ba
+NoRoot 1: prune, one by its txid: 6821457e93a8fb62a539c507
+NoRoot 1: split, one by its txid: f6a1d9c1a33a6b0687aec741
+NoRoot 1: split, one by its txid, every entry a root: ccf04816335782999ee3ff90
+NoRoot 1: prune, one by its txid, last entry first: 79323433ae51a6c4c2767403
+NoRoot 1: split, one by its txid, last entry first: bb2e3614e92519b045ff13c0
+NoRoot 1: split, one by its txid, last entry first, every entry a root: 39d958f27506765771e82c91
+NoRoot 1: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 1: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: prune, whole: 48b6fdedb24b20dff9b37799
+NoRoot 2: split, whole: a7a3b5f02e385f496acd3c99
+NoRoot 2: split, whole, every entry a root: a7a3b5f02e385f496acd3c99
+NoRoot 2: prune, one entry more: 48b6fdedb24b20dff9b37799
+NoRoot 2: split, one entry more: a7a3b5f02e385f496acd3c99
+NoRoot 2: split, one entry more, every entry a root: c138f860db5ab014cb0a2fe1
+NoRoot 2: prune, one by its txid: 06809dd268448fbdc7297603
+NoRoot 2: split, one by its txid: 222a920b738a1deee90cc965
+NoRoot 2: split, one by its txid, every entry a root: 362999e9447a6f50514b0fd4
+NoRoot 2: prune, one by its txid, last entry first: 379cc9a67b13408cc8c907bd
+NoRoot 2: split, one by its txid, last entry first: 643ad7ff2bfc1b5df56fbb6e
+NoRoot 2: split, one by its txid, last entry first, every entry a root: 46836e192d226eef2a86609d
+NoRoot 2: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 2: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: prune, whole: c03c425ff00f5dd57a64bafd
+NoRoot 10: split, whole: dd9ca177a75f2edfb0085560
+NoRoot 10: split, whole, every entry a root: dd9ca177a75f2edfb0085560
+NoRoot 10: prune, one entry more: c03c425ff00f5dd57a64bafd
+NoRoot 10: split, one entry more: dd9ca177a75f2edfb0085560
+NoRoot 10: split, one entry more, every entry a root: b868cd300e83edaba22f46f2
+NoRoot 10: prune, one by its txid: b8550732e4a5cd7d02a5d770
+NoRoot 10: split, one by its txid: 218a1941b522d634955fd963
+NoRoot 10: split, one by its txid, every entry a root: 36d99b4f4f516028b5a33950
+NoRoot 10: prune, one by its txid, last entry first: f93e0f2d06b7a9f9b0e24b52
+NoRoot 10: split, one by its txid, last entry first: 8e43986195713725ba9a7320
+NoRoot 10: split, one by its txid, last entry first, every entry a root: 46ec6a1e074c1af79d5125e9
+NoRoot 10: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 10: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: prune, whole: 0f45ae042a9771018b4523d0
+NoRoot 40: split, whole: 32a5e28e30240afd8aa90d78
+NoRoot 40: split, whole, every entry a root: 32a5e28e30240afd8aa90d78
+NoRoot 40: prune, one entry more: 0f45ae042a9771018b4523d0
+NoRoot 40: split, one entry more: 32a5e28e30240afd8aa90d78
+NoRoot 40: split, one entry more, every entry a root: 89b111b58077beea4412f027
+NoRoot 40: prune, one by its txid: 4a454db6e1a7a5069c22df4b
+NoRoot 40: split, one by its txid: 40f99486b866485b4d3d719d
+NoRoot 40: split, one by its txid, every entry a root: ce1380f2a958ee551e4f5d1a
+NoRoot 40: prune, one by its txid, last entry first: 49cfa9c337afd4d3892e2160
+NoRoot 40: split, one by its txid, last entry first: fe8d8c2d8292623aabc2ef65
+NoRoot 40: split, one by its txid, last entry first, every entry a root: 67c89e28791d2f93b5effa9e
+NoRoot 40: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 40: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: prune, whole: 0277d42526c48864bea7abe3
+NoRoot 250: split, whole: 1ac22c7e0510b1c7f776739b
+NoRoot 250: split, whole, every entry a root: 1ac22c7e0510b1c7f776739b
+NoRoot 250: prune, one entry more: 0277d42526c48864bea7abe3
+NoRoot 250: split, one entry more: 1ac22c7e0510b1c7f776739b
+NoRoot 250: split, one entry more, every entry a root: 49a1384f275687ba71203bf3
+NoRoot 250: prune, one by its txid: 2e0c5e7a0c1629f39bf8b6ed
+NoRoot 250: split, one by its txid: 213ff3eaf0c487f6779750ec
+NoRoot 250: split, one by its txid, every entry a root: 1f8df446286269e61631142a
+NoRoot 250: prune, one by its txid, last entry first: 651b4b1a2e3ab183c217a7f9
+NoRoot 250: split, one by its txid, last entry first: 4f5aa81214da3b2a5df630d7
+NoRoot 250: split, one by its txid, last entry first, every entry a root: a662e4e27f2f355386144630
+NoRoot 250: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+NoRoot 250: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+TwoBlocks 1: prune, whole: ed9f9dfc689be6b6c945491f
+TwoBlocks 1: split, whole: 53a75892fca252f4dfd954f2
+TwoBlocks 1: split, whole, every entry a root: 53a75892fca252f4dfd954f2
+TwoBlocks 1: prune, one entry more: ed9f9dfc689be6b6c945491f
+TwoBlocks 1: split, one entry more: 53a75892fca252f4dfd954f2
+TwoBlocks 1: split, one entry more, every entry a root: 764abefdcf6b37fae178642e
+TwoBlocks 1: prune, one by its txid: 313447e01f8a180cc717bfbb
+TwoBlocks 1: split, one by its txid: c19f7d0da18686e41bc881e5
+TwoBlocks 1: split, one by its txid, every entry a root: 4d4ce271759d86804285dbe9
+TwoBlocks 1: prune, one by its txid, last entry first: dafad73ae83535f7a658a724
+TwoBlocks 1: split, one by its txid, last entry first: 3e1e153754ae2cec0fb80e06
+TwoBlocks 1: split, one by its txid, last entry first, every entry a root: a4fa45668fe69de16b1197e4
+TwoBlocks 1: coins received: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: coins proven and received: 71dcb8325e0733134ca1e36d
+TwoBlocks 1: coins with a parent proven since: df17082ab3f91c0352779acc
+TwoBlocks 1: the caller's, as it came: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: the caller's, as it came, trusted: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: the caller's, one entry more: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: the caller's, one entry more, trusted: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: the caller's, one by its txid: eda73f96e275de07ea89579c
+TwoBlocks 1: the caller's, one by its txid, trusted: eda73f96e275de07ea89579c
+TwoBlocks 1: the caller's, last entry first: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: the caller's, last entry first, trusted: d540bda38d36d0b273e4ed8c
+TwoBlocks 1: the caller's, one by its txid, last entry first: eda73f96e275de07ea89579c
+TwoBlocks 1: the caller's, one by its txid, last entry first, trusted: eda73f96e275de07ea89579c
+TwoBlocks 1: the caller's, one that spends a coin first: 34111f673c96acf1ebac46a1
+TwoBlocks 1: the caller's, one that spends a coin first, trusted: 34111f673c96acf1ebac46a1
+TwoBlocks 1: the caller's, one that spends a coin among them: 4652bea2308399e41a02bdd0
+TwoBlocks 1: the caller's, one that spends a coin among them, trusted: 4652bea2308399e41a02bdd0
+TwoBlocks 2: prune, whole: a903c7a0d12e982b13ed5310
+TwoBlocks 2: split, whole: 5a2d8e418140964c9cf258eb
+TwoBlocks 2: split, whole, every entry a root: 5a2d8e418140964c9cf258eb
+TwoBlocks 2: prune, one entry more: a903c7a0d12e982b13ed5310
+TwoBlocks 2: split, one entry more: 5a2d8e418140964c9cf258eb
+TwoBlocks 2: split, one entry more, every entry a root: 7f300591202af7c369961b33
+TwoBlocks 2: prune, one by its txid: 4ca2fbcd253cec8d2234a26c
+TwoBlocks 2: split, one by its txid: d6d3a5e3a95afcb89eacaeff
+TwoBlocks 2: split, one by its txid, every entry a root: f3b19417481eeba3182e6f80
+TwoBlocks 2: prune, one by its txid, last entry first: ae101d35c85f56ae1661ffb7
+TwoBlocks 2: split, one by its txid, last entry first: 97560c05e2cb5bc8df442c90
+TwoBlocks 2: split, one by its txid, last entry first, every entry a root: 615ed2c2808e8922435757a9
+TwoBlocks 2: coins received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [d63ebde13e675ddd,482ebc05c1cf61c0]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 4 tx(s), 2 bump(s), 1112 bytes
+TwoBlocks 2: coins proven and received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [6a0f8348493599f8,482ebc05c1cf61c0]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1050 bytes
+TwoBlocks 2: coins with a parent proven since: b846f868249ad3026edfe7ef
+TwoBlocks 2: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1091 bytes
+TwoBlocks 2: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1091 bytes
+TwoBlocks 2: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1091 bytes
+TwoBlocks 2: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1091 bytes
+TwoBlocks 2: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1061 bytes
+TwoBlocks 2: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1061 bytes
+TwoBlocks 2: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1091 bytes
+TwoBlocks 2: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1091 bytes
+TwoBlocks 2: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1061 bytes
+TwoBlocks 2: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 3 tx(s), 2 bump(s), 1061 bytes
+TwoBlocks 2: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 5 tx(s), 3 bump(s), 1676 bytes
+TwoBlocks 2: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 5 tx(s), 3 bump(s), 1676 bytes
+TwoBlocks 2: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 5 tx(s), 3 bump(s), 1676 bytes
+TwoBlocks 2: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [7cab87539ce396ad,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 5 tx(s), 3 bump(s), 1676 bytes
+TwoBlocks 10: prune, whole: d1c65431b68fabdf8967f360
+TwoBlocks 10: split, whole: a037a6d8404f4d01ba928822
+TwoBlocks 10: split, whole, every entry a root: a037a6d8404f4d01ba928822
+TwoBlocks 10: prune, one entry more: 1b3d5df82951eee30b75e95a
+TwoBlocks 10: split, one entry more: 04eec192c48b0ed8e2056b16
+TwoBlocks 10: split, one entry more, every entry a root: 5ecc8c0f4326a3dde969fea6
+TwoBlocks 10: prune, one by its txid: 8490d70c5561ea5f80a7486e
+TwoBlocks 10: split, one by its txid: 63a60e4fa6a078ae0eaae367
+TwoBlocks 10: split, one by its txid, every entry a root: d1d73d4ec70d5fcfa83de074
+TwoBlocks 10: prune, one by its txid, last entry first: 0f7cdcc2d10be57a8dbb4ac5
+TwoBlocks 10: split, one by its txid, last entry first: c6daef78093c50eebb5715d1
+TwoBlocks 10: split, one by its txid, last entry first, every entry a root: 2a696f79ace25f9d44eec5cc
+TwoBlocks 10: coins received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [d63ebde13e675ddd,482ebc05c1cf61c0,e09ad7d9cd0820eb,137e2a519b946a5b,dcf94fc1c16bf285,2ddb8e870dad3d2a,71bf20d7c27aef86,99c043aa20d47ee8,6c3fd2a5593ce58e,0696b1e5f94c0153]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 20 tx(s), 2 bump(s), 2860 bytes
+TwoBlocks 10: coins proven and received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [6a0f8348493599f8,482ebc05c1cf61c0,b0c85cbcae1045da,1098f9ae015503a4,dcf94fc1c16bf285,87d0006f546c536a,4bd54401e9f430d3,99c043aa20d47ee8,6b1894307200cb6e,bd9807da64b23280]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 2 bump(s), 2426 bytes
+TwoBlocks 10: coins with a parent proven since: d24f37ebaa4f4135787801d7
+TwoBlocks 10: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2671 bytes
+TwoBlocks 10: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2671 bytes
+TwoBlocks 10: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2671 bytes
+TwoBlocks 10: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2671 bytes
+TwoBlocks 10: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2641 bytes
+TwoBlocks 10: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2641 bytes
+TwoBlocks 10: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2671 bytes
+TwoBlocks 10: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2671 bytes
+TwoBlocks 10: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2641 bytes
+TwoBlocks 10: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 2 bump(s), 2641 bytes
+TwoBlocks 10: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 3 bump(s), 3256 bytes
+TwoBlocks 10: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 3 bump(s), 3256 bytes
+TwoBlocks 10: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 3 bump(s), 3256 bytes
+TwoBlocks 10: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 3 bump(s), 3256 bytes
+TwoBlocks 40: prune, whole: 4615fc134a46eeb433988251
+TwoBlocks 40: split, whole: 78135a5106aae73427e25398
+TwoBlocks 40: split, whole, every entry a root: 78135a5106aae73427e25398
+TwoBlocks 40: prune, one entry more: 6b430d60c9895c58eebb8373
+TwoBlocks 40: split, one entry more: a3829d0f788f2a169281126f
+TwoBlocks 40: split, one entry more, every entry a root: 084a94f7936baab7d6f5a618
+TwoBlocks 40: prune, one by its txid: 30a72e29600d24b9c756e2fe
+TwoBlocks 40: split, one by its txid: c343a7cb63ad1c67492190d1
+TwoBlocks 40: split, one by its txid, every entry a root: ebb9515ba62fd02155ce021b
+TwoBlocks 40: prune, one by its txid, last entry first: c98919b97c88300e9e3bbdd7
+TwoBlocks 40: split, one by its txid, last entry first: 0441fcbb5d9cc11e153ba3f4
+TwoBlocks 40: split, one by its txid, last entry first, every entry a root: 0fdcc4b892af291c29dee80e
+TwoBlocks 40: coins received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [d63ebde13e675ddd,482ebc05c1cf61c0,e09ad7d9cd0820eb,137e2a519b946a5b,dcf94fc1c16bf285,2ddb8e870dad3d2a,71bf20d7c27aef86,99c043aa20d47ee8,6c3fd2a5593ce58e,0696b1e5f94c0153,62062384bef7d941,7cbf2d2bb833b19a,d38ef2faf05d213b,4cbaddaee4eea4d2,170095d8c0267ec5,ef62af4482168376,0a6f09bcbbb69c52,13ff750b46dc5996,d9ae5be64bd6ae99,ea089d9cdc2f5b8f,013833324c78b428,840dd595c65af29d,ad82fae62c4e742e,96c6cf336bc19a5c,040d4e349c41d0e3,b78118f698b1d56b,61dd0c3a81736714,e7ae624b87315e7c,6a7ab3be7bac166d,f127cd4ee386cc26,b4361d0dd5f871cc,493581a21c166c73,673ac0d2114117df,3a7a2b37d7263c00,608637d040669d9c,e82c73a8bdb48890,a37fc7e8c7c135e8,958745ed10d88a37,d7be56b974465cce,5b0b79e6d0b4d650]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 80 tx(s), 2 bump(s), 9534 bytes
+TwoBlocks 40: coins proven and received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [6a0f8348493599f8,482ebc05c1cf61c0,b0c85cbcae1045da,1098f9ae015503a4,dcf94fc1c16bf285,87d0006f546c536a,4bd54401e9f430d3,99c043aa20d47ee8,6b1894307200cb6e,bd9807da64b23280,62062384bef7d941,d14aa7f73272c2bc,e1645f6f3e735583,4cbaddaee4eea4d2,f75db5e489a9cba7,674883735109b745,0a6f09bcbbb69c52,83b37d863502bcc9,4f3da51951bdbfde,ea089d9cdc2f5b8f,7319db579bd9f619,cefb13ebbf46f849,ad82fae62c4e742e,7e3e3cdfaf774f0e,ae6a7670bb748f04,b78118f698b1d56b,97c730c7609c17bb,3cfab7b066313c94,6a7ab3be7bac166d,8a72b0b335f89a1b,de1f18cf0c72da5f,493581a21c166c73,185dcd8afaeb2455,2135c2a2a27967e2,608637d040669d9c,d3c8e6f37812715a,c055d07262678d65,958745ed10d88a37,196af25ec34cddd0,e05b2ed2e213d9b8]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 53 tx(s), 2 bump(s), 7860 bytes
+TwoBlocks 40: coins with a parent proven since: de5872105720b0bb4b85e9f1
+TwoBlocks 40: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8715 bytes
+TwoBlocks 40: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8715 bytes
+TwoBlocks 40: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8715 bytes
+TwoBlocks 40: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8715 bytes
+TwoBlocks 40: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8685 bytes
+TwoBlocks 40: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8685 bytes
+TwoBlocks 40: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8715 bytes
+TwoBlocks 40: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8715 bytes
+TwoBlocks 40: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8685 bytes
+TwoBlocks 40: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 2 bump(s), 8685 bytes
+TwoBlocks 40: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 3 bump(s), 9300 bytes
+TwoBlocks 40: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 3 bump(s), 9300 bytes
+TwoBlocks 40: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 3 bump(s), 9300 bytes
+TwoBlocks 40: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 3 bump(s), 9300 bytes
+TwoBlocks 250: prune, whole: 0097396160f6fc4807ecf867
+TwoBlocks 250: split, whole: 569026cfb2d4d761f1bc77f5
+TwoBlocks 250: split, whole, every entry a root: 569026cfb2d4d761f1bc77f5
+TwoBlocks 250: prune, one entry more: 43e2705c61d54c9ca0d99747
+TwoBlocks 250: split, one entry more: f73d30175a48e6475ef89a7f
+TwoBlocks 250: split, one entry more, every entry a root: 77ff842c93a2994586b9b7d4
+TwoBlocks 250: prune, one by its txid: f1b8fbbb374f02c6753d8e8c
+TwoBlocks 250: split, one by its txid: 068760722c9509a3ae507789
+TwoBlocks 250: split, one by its txid, every entry a root: be96eb98f7f763eef04bb743
+TwoBlocks 250: prune, one by its txid, last entry first: 0f5da50ea84584f634dda29f
+TwoBlocks 250: split, one by its txid, last entry first: 5d18a3c80853023151fb9bf4
+TwoBlocks 250: split, one by its txid, last entry first, every entry a root: b3a1f9f301f98cd7816d2807
+TwoBlocks 250: coins received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [d63ebde13e675ddd,482ebc05c1cf61c0,e09ad7d9cd0820eb,137e2a519b946a5b,dcf94fc1c16bf285,2ddb8e870dad3d2a,71bf20d7c27aef86,99c043aa20d47ee8,6c3fd2a5593ce58e,0696b1e5f94c0153,62062384bef7d941,7cbf2d2bb833b19a,d38ef2faf05d213b,4cbaddaee4eea4d2,170095d8c0267ec5,ef62af4482168376,0a6f09bcbbb69c52,13ff750b46dc5996,d9ae5be64bd6ae99,ea089d9cdc2f5b8f,013833324c78b428,840dd595c65af29d,ad82fae62c4e742e,96c6cf336bc19a5c,040d4e349c41d0e3,b78118f698b1d56b,61dd0c3a81736714,e7ae624b87315e7c,6a7ab3be7bac166d,f127cd4ee386cc26,b4361d0dd5f871cc,493581a21c166c73,673ac0d2114117df,3a7a2b37d7263c00,608637d040669d9c,e82c73a8bdb48890,a37fc7e8c7c135e8,958745ed10d88a37,d7be56b974465cce,5b0b79e6d0b4d650,1ff656c039c39864,ef2e301a900fa814,57b86b7a2ecb34fd,f19be6f72b7eb1d9,22989e6dd1920170,dedb2f548fd386f7,c6dba32acf23b0a5,dc9639a7286182bb,72a72e83fadf2c95,f85c9dcb72c8c9a7,d6b17d324e2f693c,63d848fe5a0e582a,f95ee98ae5b47fb9,f891a4c7c87976bc,6f7b9c242fe82b9b,f6d7b0a39baec1dd,cfe08a63ccac5fb5,d1ecbd330244111b,83fe16100eac0fa8,6c2c6f23945b51cf,480bf0bcb4600a18,cf462a183c6613be,242e9e179bd53051,b21bcbb2ac9f1616,7f4288c3cf698755,8bcd20cf3e53e212,fa11959f03f691ae,ce4cef38a36f10e8,033cb18bb7be7ac8,79ca05f3eb81c933,1f2b7ccef0445541,f8096fdf8024337a,8bf3cd1680c5e4a7,aec4a8d2e2633d18,1d3584edd08c33c5,13e8b3f3eaff32ec,0da94b7232dc8b34,2505ec697c70176a,8157f11058c22eff,9907003ae05bc211,ada23d970ffd3eb1,939d88f9029e652f,d8155e7ba93d6bf7,06ed73d97485ba19,bc4acfdaf2165cf8,e41dd4cd2f5445a9,6b4bf6b7e171ce4a,66965631ef7653e3,43ba8e9ae3f47552,0707b97a12360b77,ed5825c5efa24253,df4a37b00efdaf77,72359ea847f6e6dd,5640c847c18db0f7,2cb52dc450ea7167,53340fbe7ca98da1,4aab37e2fc3ef017,1df698dde0f9952d,df28c66b6381442d,d93d2f209f3fceac,ccd875c5f7d99e7a,a23960bec347b327,b3d021ba40a1b5a4,b4bea1fcfef4c42a,315783e2d3b57d57,9bbd02c37d1243b6,73ef80d33391ec5e,6a5ee41206e29d2b,63f702af906f2242,a3b390f0458ce1d2,ea5db6d513f1913f,63a6a545c1bdea50,d2cb9dee57bcac41,83868ac140272167,7798159f7b397211,fdf4abb2a0e437af,740a7df7035a7bd7,1bb586c1d9eff118,3a37b3a86ebad590,987640b89a5cf214,15d95a6bf9bf2140,7b9f24a431e820b6,f6a076e19daa0c91,e6a49971aec3fc71,79ee7c5abaa26b56,4be398adc7c84e2c,e429ae3d224cbf35,1fb06e5d244a3e51,850ad492df3908f2,a2660de31f792c30,6bb0f358716a4740,535041685542ef35,cec1e84f9168844c,620eee4aa57159ac,b5b69d8e75993ee2,5eb4281fcc35a5b2,74d359cada55d920,061f615e96425d01,20c3690bf4a5d2e6,31c5d17d56013b10,60097d072b70b0a9,a8e470e0e25644c0,be81eea8ea0dbb53,49a4c5f7e433d7ef,ca3efd52a97c7ae8,dc7a8ace07c432e8,594206906d43adb7,da1891237bfd38ab,dd1995b520564e85,2eb494ce54ea00b3,fd47b21ec5d56297,d291e1c2d2f4db77,58480e4ca103bde9,c2118483eba872f1,19149a4398a4254f,4449905af669a88a,30fc22588ba2a610,9f6c9890aa3887aa,2f73b3d55b2eefcb,6bc4960262959b32,7559c0d437275091,0acce8a39b858245,f36e8076e3d02ce6,18f95a386c2323d5,a3ed9f5d0d5c407a,405abee8fa308d06,dac316348123b389,881a30458299c153,dbda91c9cb46292a,0b6c0c4ae232c58e,4d562c670da9caa8,ca9cba519eae9467,ff86347ed6ff3202,5385da0cdede53ac,27aed65d1426d2b9,a339fd702200999f,2c544c9a54ea55d3,60bd39aedd979b95,cb3c8af47a23bfb5,376c3815b78c1035,52b83bd0405d3ae4,6ab7bb2f45d1c4d1,35d20afaf384658f,c88a2a43ee98e3d3,b82d44cfcfa3b723,230c5d8287229b12,0e10c538155a25df,68717048f8fedae2,c00bfa4c1ae31a9a,1d9e17b1fdbd0dad,545d6940c00376e4,c2b379eba9266ed0,7f66e3b38e3d35ba,95ff25a234a67b7d,2a462be80fde387b,f9377fb581141d19,7458715cd6a67875,d49d7c1c2ec7cdc6,682dbcd6fbf3eda2,90f23b7973e576b9,5ae86a55ef6ec10f,b0ae96881385e37b,8afb56068a589fcc,a5fe12d3fb67f672,e5ed42c233d6d0c0,7fd7a6716479318d,f16a5115edad8955,055313896e936be8,9dfcc77907724ed9,e248bd3a8913de8b,1571418455be1cbe,73a4fb85dc535595,921b5779938f07bc,833da65e8d0b53ad,c6b8030715743acb,41f5dcac170a22cc,65047b31da83d775,f300e217a0bc16d5,69d02ceac22db9f0,4e24758a2901945d,63c1583de8fafca0,1c7c7158d5c822a3,b06da5a9e871b211,cf0d34fd98f006a8,ad45ae5bb3658c47,d1202c4dde041699,3eb1b029bded5ad8,de8c8853ad833dad,9efd9ecc6511dcd8,5271005f9bd5af03,1e19eb329ce1f740,3ca87734ab12ce37,79f0ba71e559e0b2,3bf856af265f84a0,eb7bb38f6b8124af,024b06dd9cfa2223,e2c8bb33066da947,266e17940254f866,1c2d5ea4922c5578,a83283d083f49924,a8f421eb61a07e19,4430828280053471,b9c85d32b2a655b6,5419e6234cc0fee4,50c763c0d717c8a7,f759697f9d2f0ceb,a74f2bd129b26683,be7cd7e72385edbe,45622441d602bc18,c29ef1851b726eb9]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 500 tx(s), 2 bump(s), 57564 bytes
+TwoBlocks 250: coins proven and received: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [6a0f8348493599f8,482ebc05c1cf61c0,b0c85cbcae1045da,1098f9ae015503a4,dcf94fc1c16bf285,87d0006f546c536a,4bd54401e9f430d3,99c043aa20d47ee8,6b1894307200cb6e,bd9807da64b23280,62062384bef7d941,d14aa7f73272c2bc,e1645f6f3e735583,4cbaddaee4eea4d2,f75db5e489a9cba7,674883735109b745,0a6f09bcbbb69c52,83b37d863502bcc9,4f3da51951bdbfde,ea089d9cdc2f5b8f,7319db579bd9f619,cefb13ebbf46f849,ad82fae62c4e742e,7e3e3cdfaf774f0e,ae6a7670bb748f04,b78118f698b1d56b,97c730c7609c17bb,3cfab7b066313c94,6a7ab3be7bac166d,8a72b0b335f89a1b,de1f18cf0c72da5f,493581a21c166c73,185dcd8afaeb2455,2135c2a2a27967e2,608637d040669d9c,d3c8e6f37812715a,c055d07262678d65,958745ed10d88a37,196af25ec34cddd0,e05b2ed2e213d9b8,1ff656c039c39864,f23eae5284078202,41839e4217564109,f19be6f72b7eb1d9,1f663388e744c1a8,a52376f6dc924853,c6dba32acf23b0a5,23122553c0635b7e,ff952864ee2ddc31,f85c9dcb72c8c9a7,bddbc0c97cfb0593,cb4eeb2fdf760a07,f95ee98ae5b47fb9,9e596a9f4e62f9e2,a90d74b51be3e638,f6d7b0a39baec1dd,bdad0f042aa5c0df,0b69240aa6f8f5b5,83fe16100eac0fa8,1355212af5eed3fa,adbb918f03f7ad7c,cf462a183c6613be,d2ea0b8866e46bf0,3a7242d1a5a0a796,7f4288c3cf698755,5a19497d899752b6,bca79a537646c793,ce4cef38a36f10e8,2458618337f4d5f9,dd911101c3c8114f,1f2b7ccef0445541,df3697ca76514d9b,7d423faed66f3f68,aec4a8d2e2633d18,33e1197154fd73b1,a8f65f69163460c4,0da94b7232dc8b34,d687724eccb64ba7,28ba070d220e4dd8,9907003ae05bc211,2be30f0e1dd59372,1d7e4135d942bd20,d8155e7ba93d6bf7,4657359d0e3b80a2,a3f546e23a749068,e41dd4cd2f5445a9,fc217edd208788f2,cdd746fbdcb9101e,43ba8e9ae3f47552,75639347b3ee3e14,90bf51be5fff522e,df4a37b00efdaf77,5a567d726e869d05,2c57c701cc7aea58,2cb52dc450ea7167,5a7e07179ca82e1c,5ce2d0102a9b0fc1,1df698dde0f9952d,5cc5aee92d2dbc4c,a4579f3214bdf7f0,ccd875c5f7d99e7a,85f35c500de95c71,e39cdc9f63cf0ded,b4bea1fcfef4c42a,7a2e94f56e4dbad6,9d575ea031d78110,73ef80d33391ec5e,1e6be5f8a1950bbe,a663435d7ed5a860,a3b390f0458ce1d2,ec054813f728bb21,a9a3a451a27c9c5b,d2cb9dee57bcac41,638937cbf05ef099,7b5e4fe739808972,fdf4abb2a0e437af,1b4327a2ed05c4f9,946f64a73284c068,3a37b3a86ebad590,f5ecdfd3f4c96209,202b4a820053b059,7b9f24a431e820b6,e0f325aff8a04627,601278fc4b3fe2ad,79ee7c5abaa26b56,bafcf99e10212150,4b84c12fb572dac9,1fb06e5d244a3e51,73dd33d60d7299fd,7672558e5b0865cc,6bb0f358716a4740,6bfae62969a37339,f02c0396ecc98e59,620eee4aa57159ac,c2c54c10f69d3bbb,9fd1c0731c46a231,74d359cada55d920,e1bde0ae367a6cbf,9c426b3a353a04d3,31c5d17d56013b10,05da8219a10933e9,0d6094a89c6d1a77,be81eea8ea0dbb53,0a8167bad74c6c87,71d6a1537c9a1066,dc7a8ace07c432e8,0a0623ac083fe086,db38f981cd215d0d,dd1995b520564e85,ddd2e6dfa5be7c23,f494654d0e9de365,d291e1c2d2f4db77,95a9a6183c1feeba,a89dddd9b667a9ec,19149a4398a4254f,44bda0a6fcab4083,e52fb9d6311dee22,9f6c9890aa3887aa,c8fe08ba1c54abc6,af11e8f301a1342e,7559c0d437275091,ec614792abe300fb,02296b4952b268ee,18f95a386c2323d5,4de5a952aaf5123f,8cf045413ba47f2d,dac316348123b389,f5c7d6b930b8e383,c2035a7d12224df0,0b6c0c4ae232c58e,a447801896e175e0,54f07d8792ae5646,ff86347ed6ff3202,236582a557697880,f5097ec16bd88f08,a339fd702200999f,842c9b1c4a530010,7ee890145efabdbb,cb3c8af47a23bfb5,cfc7c32a617f6664,c357e5a27737aa84,6ab7bb2f45d1c4d1,b4691387a9f00975,4461668f768155a2,b82d44cfcfa3b723,5bd49ed4e76e3bae,b42b9abc7bf7001e,68717048f8fedae2,900f1313bf003381,e95c42e58ee10d03,545d6940c00376e4,bad2dc280ae4309e,49053cb7d2749353,95ff25a234a67b7d,b7025477be873b37,ab92db2d96cc590f,7458715cd6a67875,071a94fde9e0097b,d76e92cea8cab010,90f23b7973e576b9,f4a8513c1ca01520,f770279e2050d586,8afb56068a589fcc,b095e93f0012157a,06f20f9e2231872d,7fd7a6716479318d,72811b6531a2d549,b9e1c2e89c1c01ed,9dfcc77907724ed9,979fd719281da74a,786480b2a566e04a,73a4fb85dc535595,b92e2a1e65f486fc,9135a1bfe74b28a9,c6b8030715743acb,4244e9360af686de,1d339d5a0ea91aee,f300e217a0bc16d5,b1256620801392ce,4f509cd6883dc374,63c1583de8fafca0,cc802d37283d2bfe,8af05c75220307c1,cf0d34fd98f006a8,8ddc40a91a09d017,7657397fb8d31315,3eb1b029bded5ad8,eda7b6fc9be29eef,2beb75b4d5cc02c7,5271005f9bd5af03,a2b536b85224313d,1f0ab58d128a6599,79f0ba71e559e0b2,fdb3cfd1a258fd08,8b439471164d3fe3,024b06dd9cfa2223,dd2dfac494ffa5b8,edab87e17ba05395,1c2d5ea4922c5578,edc243c2df53d242,605fbc027f50636f,4430828280053471,cf7f44157a3fdcfe,235f357e86e9e97d,50c763c0d717c8a7,3c1608f78f060092,2a0591c2a443d5e9,be7cd7e72385edbe,1a923c894d8a4928,4022c59079144403]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 333 tx(s), 2 bump(s), 47210 bytes
+TwoBlocks 250: coins with a parent proven since: ed0875253a4f94bbf22b0dfe
+TwoBlocks 250: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52333 bytes
+TwoBlocks 250: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52333 bytes
+TwoBlocks 250: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52333 bytes
+TwoBlocks 250: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52333 bytes
+TwoBlocks 250: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52303 bytes
+TwoBlocks 250: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52303 bytes
+TwoBlocks 250: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52333 bytes
+TwoBlocks 250: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52333 bytes
+TwoBlocks 250: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52303 bytes
+TwoBlocks 250: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 2 bump(s), 52303 bytes
+TwoBlocks 250: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 3 bump(s), 52920 bytes
+TwoBlocks 250: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 3 bump(s), 52920 bytes
+TwoBlocks 250: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 3 bump(s), 52920 bytes
+TwoBlocks 250: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 3 bump(s), 52920 bytes
+CopyWritten 1: prune, whole: ed9f9dfc689be6b6c945491f
+CopyWritten 1: split, whole: 53a75892fca252f4dfd954f2
+CopyWritten 1: split, whole, every entry a root: 53a75892fca252f4dfd954f2
+CopyWritten 1: prune, one entry more: ed9f9dfc689be6b6c945491f
+CopyWritten 1: split, one entry more: 53a75892fca252f4dfd954f2
+CopyWritten 1: split, one entry more, every entry a root: 764abefdcf6b37fae178642e
+CopyWritten 1: prune, one by its txid: 313447e01f8a180cc717bfbb
+CopyWritten 1: split, one by its txid: c19f7d0da18686e41bc881e5
+CopyWritten 1: split, one by its txid, every entry a root: 4d4ce271759d86804285dbe9
+CopyWritten 1: prune, one by its txid, last entry first: dafad73ae83535f7a658a724
+CopyWritten 1: split, one by its txid, last entry first: 3e1e153754ae2cec0fb80e06
+CopyWritten 1: split, one by its txid, last entry first, every entry a root: a4fa45668fe69de16b1197e4
+CopyWritten 1: coins received: d540bda38d36d0b273e4ed8c
+CopyWritten 1: coins proven and received: 71dcb8325e0733134ca1e36d
+CopyWritten 1: coins with a parent proven since: df17082ab3f91c0352779acc
+CopyWritten 1: the caller's, as it came: d540bda38d36d0b273e4ed8c
+CopyWritten 1: the caller's, as it came, trusted: d540bda38d36d0b273e4ed8c
+CopyWritten 1: the caller's, one entry more: d540bda38d36d0b273e4ed8c
+CopyWritten 1: the caller's, one entry more, trusted: d540bda38d36d0b273e4ed8c
+CopyWritten 1: the caller's, one by its txid: eda73f96e275de07ea89579c
+CopyWritten 1: the caller's, one by its txid, trusted: eda73f96e275de07ea89579c
+CopyWritten 1: the caller's, last entry first: d540bda38d36d0b273e4ed8c
+CopyWritten 1: the caller's, last entry first, trusted: d540bda38d36d0b273e4ed8c
+CopyWritten 1: the caller's, one by its txid, last entry first: eda73f96e275de07ea89579c
+CopyWritten 1: the caller's, one by its txid, last entry first, trusted: eda73f96e275de07ea89579c
+CopyWritten 1: the caller's, one that spends a coin first: 34111f673c96acf1ebac46a1
+CopyWritten 1: the caller's, one that spends a coin first, trusted: 34111f673c96acf1ebac46a1
+CopyWritten 1: the caller's, one that spends a coin among them: 4652bea2308399e41a02bdd0
+CopyWritten 1: the caller's, one that spends a coin among them, trusted: 4652bea2308399e41a02bdd0
+CopyWritten 2: prune, whole: 875aac3c76790ec1be135499
+CopyWritten 2: split, whole: 92ecc6c65d26dc584d5992a7
+CopyWritten 2: split, whole, every entry a root: 92ecc6c65d26dc584d5992a7
+CopyWritten 2: prune, one entry more: 133237f0f2a4753ca0d2abb0
+CopyWritten 2: split, one entry more: f592c9ae25a5d30785fedf63
+CopyWritten 2: split, one entry more, every entry a root: 3415c2b1cfec304e2afa12ef
+CopyWritten 2: prune, one by its txid: 5a05633607a7e514143e4065
+CopyWritten 2: split, one by its txid: f86f06882e86e611630c1ef7
+CopyWritten 2: split, one by its txid, every entry a root: fa99efc071f5744dc1e3338e
+CopyWritten 2: prune, one by its txid, last entry first: c501e6bc930f41d1b10bdb0f
+CopyWritten 2: split, one by its txid, last entry first: 9e7dd9130387aecd2f4177ee
+CopyWritten 2: split, one by its txid, last entry first, every entry a root: 5d09fba9a4fd42f67e3dec71
+CopyWritten 2: coins received: 5d939f28d6e0f5133d7d55c9
+CopyWritten 2: coins proven and received: 42cddefc31cd1e8aeb533534
+CopyWritten 2: coins with a parent proven since: b846f868249ad3026edfe7ef
+CopyWritten 2: the caller's, as it came: ef8cc0f0f7bdca30079194a9
+CopyWritten 2: the caller's, as it came, trusted: ef8cc0f0f7bdca30079194a9
+CopyWritten 2: the caller's, one entry more: ef8cc0f0f7bdca30079194a9
+CopyWritten 2: the caller's, one entry more, trusted: ef8cc0f0f7bdca30079194a9
+CopyWritten 2: the caller's, one by its txid: d01b00f05cca31e134d4cb31
+CopyWritten 2: the caller's, one by its txid, trusted: d01b00f05cca31e134d4cb31
+CopyWritten 2: the caller's, last entry first: cd7be63d2efb415142573241
+CopyWritten 2: the caller's, last entry first, trusted: cd7be63d2efb415142573241
+CopyWritten 2: the caller's, one by its txid, last entry first: 91eb94865a110a5a2fec98c4
+CopyWritten 2: the caller's, one by its txid, last entry first, trusted: 91eb94865a110a5a2fec98c4
+CopyWritten 2: the caller's, one that spends a coin first: d556517d4fecbfc59e5e9ac4
+CopyWritten 2: the caller's, one that spends a coin first, trusted: d556517d4fecbfc59e5e9ac4
+CopyWritten 2: the caller's, one that spends a coin among them: ba563f118f59123c6876d5a7
+CopyWritten 2: the caller's, one that spends a coin among them, trusted: ba563f118f59123c6876d5a7
+CopyWritten 10: prune, whole: 85b03d9defe2169d48d224e5
+CopyWritten 10: split, whole: de2b2ca53b3382bd2a15e0b5
+CopyWritten 10: split, whole, every entry a root: de2b2ca53b3382bd2a15e0b5
+CopyWritten 10: prune, one entry more: 7ac7f726da95cb916b54e3eb
+CopyWritten 10: split, one entry more: 44d9b12b82905345f28e473d
+CopyWritten 10: split, one entry more, every entry a root: f559e1a85f26f20956122a3b
+CopyWritten 10: prune, one by its txid: 14ef142b505a5dc206790864
+CopyWritten 10: split, one by its txid: 718361de1b0f1bca4258ea56
+CopyWritten 10: split, one by its txid, every entry a root: 4d4185bfd82542984e8ff059
+CopyWritten 10: prune, one by its txid, last entry first: afa776edb587490188830b7c
+CopyWritten 10: split, one by its txid, last entry first: 104169dad4b7da9834bf5b0b
+CopyWritten 10: split, one by its txid, last entry first, every entry a root: c8bbe58f4dbaa8d1ebca8a89
+CopyWritten 10: coins received: a9a6df5a28b21a22316f7a1c
+CopyWritten 10: coins proven and received: e1e207a299cb9d43ba8cceb0
+CopyWritten 10: coins with a parent proven since: d24f37ebaa4f4135787801d7
+CopyWritten 10: the caller's, as it came: 318ea56be6827672a20393a4
+CopyWritten 10: the caller's, as it came, trusted: 318ea56be6827672a20393a4
+CopyWritten 10: the caller's, one entry more: 318ea56be6827672a20393a4
+CopyWritten 10: the caller's, one entry more, trusted: 318ea56be6827672a20393a4
+CopyWritten 10: the caller's, one by its txid: 48f523099ccc67607a90b703
+CopyWritten 10: the caller's, one by its txid, trusted: 48f523099ccc67607a90b703
+CopyWritten 10: the caller's, last entry first: 24e076b7cf054388828bdbcb
+CopyWritten 10: the caller's, last entry first, trusted: 24e076b7cf054388828bdbcb
+CopyWritten 10: the caller's, one by its txid, last entry first: abc239d66b9aa98ac3116cdb
+CopyWritten 10: the caller's, one by its txid, last entry first, trusted: abc239d66b9aa98ac3116cdb
+CopyWritten 10: the caller's, one that spends a coin first: aed5b348b2689f0469432603
+CopyWritten 10: the caller's, one that spends a coin first, trusted: aed5b348b2689f0469432603
+CopyWritten 10: the caller's, one that spends a coin among them: 11243ed36edda253a8ce50c0
+CopyWritten 10: the caller's, one that spends a coin among them, trusted: 11243ed36edda253a8ce50c0
+CopyWritten 40: prune, whole: 42e3ce87d65204eb5bb3d335
+CopyWritten 40: split, whole: 2159cbce3f84960ceadc32ed
+CopyWritten 40: split, whole, every entry a root: 2159cbce3f84960ceadc32ed
+CopyWritten 40: prune, one entry more: 1ce166a20a7aba50fe3cbd27
+CopyWritten 40: split, one entry more: f8807e7091a37d28e573e0e6
+CopyWritten 40: split, one entry more, every entry a root: f858f38fc0963aa641a10478
+CopyWritten 40: prune, one by its txid: 6dee1522a4d4987f7ce819a7
+CopyWritten 40: split, one by its txid: 13e78ded54661334d3385101
+CopyWritten 40: split, one by its txid, every entry a root: e3a1cf822a84a54162bb5038
+CopyWritten 40: prune, one by its txid, last entry first: 4b69c46254682d343722d0b5
+CopyWritten 40: split, one by its txid, last entry first: e4edd9eb4b0c61a3fb840e12
+CopyWritten 40: split, one by its txid, last entry first, every entry a root: 428fa3b211ae222e460f5a42
+CopyWritten 40: coins received: d1733de0e2e8e170eebc24c4
+CopyWritten 40: coins proven and received: 22bf7421221599d2da4a34c5
+CopyWritten 40: coins with a parent proven since: de5872105720b0bb4b85e9f1
+CopyWritten 40: the caller's, as it came: 33e2d36a3652fe6319a13a05
+CopyWritten 40: the caller's, as it came, trusted: 33e2d36a3652fe6319a13a05
+CopyWritten 40: the caller's, one entry more: 33e2d36a3652fe6319a13a05
+CopyWritten 40: the caller's, one entry more, trusted: 33e2d36a3652fe6319a13a05
+CopyWritten 40: the caller's, one by its txid: 872d2628f53c9f4a6dda8b56
+CopyWritten 40: the caller's, one by its txid, trusted: 872d2628f53c9f4a6dda8b56
+CopyWritten 40: the caller's, last entry first: 3d31f2257f9254f2999e0a1c
+CopyWritten 40: the caller's, last entry first, trusted: 3d31f2257f9254f2999e0a1c
+CopyWritten 40: the caller's, one by its txid, last entry first: 91862d65a1811ca30f15c239
+CopyWritten 40: the caller's, one by its txid, last entry first, trusted: 91862d65a1811ca30f15c239
+CopyWritten 40: the caller's, one that spends a coin first: 4d1e9e7a5f35ee94589c5f5c
+CopyWritten 40: the caller's, one that spends a coin first, trusted: 4d1e9e7a5f35ee94589c5f5c
+CopyWritten 40: the caller's, one that spends a coin among them: 75c6b1ca2c5a7350f52304db
+CopyWritten 40: the caller's, one that spends a coin among them, trusted: 75c6b1ca2c5a7350f52304db
+CopyWritten 250: prune, whole: 09b157157eb74c81bf4bf5f0
+CopyWritten 250: split, whole: 53ebc8262cb61d9544c202c0
+CopyWritten 250: split, whole, every entry a root: 53ebc8262cb61d9544c202c0
+CopyWritten 250: prune, one entry more: df910536f91c0a893e89c992
+CopyWritten 250: split, one entry more: 16f1fa3971c928f9018c2d5f
+CopyWritten 250: split, one entry more, every entry a root: c53422df476048cf32694c4a
+CopyWritten 250: prune, one by its txid: 07f00f320e22a7ebd85c9bf2
+CopyWritten 250: split, one by its txid: 858072f0ccbf6a5176740725
+CopyWritten 250: split, one by its txid, every entry a root: 6587883335df68311d150097
+CopyWritten 250: prune, one by its txid, last entry first: 22ebe9cc3136965352a42279
+CopyWritten 250: split, one by its txid, last entry first: 2ad676cc1e76575720b59809
+CopyWritten 250: split, one by its txid, last entry first, every entry a root: 760d451aaf3d6d03a23f419d
+CopyWritten 250: coins received: ca389aa8762211fbd83ec5d4
+CopyWritten 250: coins proven and received: 3d5dba7283975ef62f651610
+CopyWritten 250: coins with a parent proven since: ed0875253a4f94bbf22b0dfe
+CopyWritten 250: the caller's, as it came: 70814bf322c5e81a5acc494f
+CopyWritten 250: the caller's, as it came, trusted: 70814bf322c5e81a5acc494f
+CopyWritten 250: the caller's, one entry more: 70814bf322c5e81a5acc494f
+CopyWritten 250: the caller's, one entry more, trusted: 70814bf322c5e81a5acc494f
+CopyWritten 250: the caller's, one by its txid: 29684cf644091bfa2b64da48
+CopyWritten 250: the caller's, one by its txid, trusted: 29684cf644091bfa2b64da48
+CopyWritten 250: the caller's, last entry first: e8f06453edba2497f8832070
+CopyWritten 250: the caller's, last entry first, trusted: e8f06453edba2497f8832070
+CopyWritten 250: the caller's, one by its txid, last entry first: 97a043e967f2db4bdb732b55
+CopyWritten 250: the caller's, one by its txid, last entry first, trusted: 97a043e967f2db4bdb732b55
+CopyWritten 250: the caller's, one that spends a coin first: 5559090e5a306ed8d113f69d
+CopyWritten 250: the caller's, one that spends a coin first, trusted: 5559090e5a306ed8d113f69d
+CopyWritten 250: the caller's, one that spends a coin among them: e7e35950eb633bcf139be275
+CopyWritten 250: the caller's, one that spends a coin among them, trusted: e7e35950eb633bcf139be275
+OneNoRoot 1: prune, whole: f4b8595f4a8d30d1c268ec77
+OneNoRoot 1: split, whole: 08b47a93771cd8c9d1da4d5d
+OneNoRoot 1: split, whole, every entry a root: 08b47a93771cd8c9d1da4d5d
+OneNoRoot 1: prune, one entry more: f4b8595f4a8d30d1c268ec77
+OneNoRoot 1: split, one entry more: 08b47a93771cd8c9d1da4d5d
+OneNoRoot 1: split, one entry more, every entry a root: 7bdd2a11b34a9779cdaa2dd5
+OneNoRoot 1: prune, one by its txid: 028258162747ce88218ccfca
+OneNoRoot 1: split, one by its txid: 26cf0732facc30cad319e836
+OneNoRoot 1: split, one by its txid, every entry a root: 4abf4cb8730e79bce2d22a83
+OneNoRoot 1: prune, one by its txid, last entry first: cf2a4408dc74c16018ed58bd
+OneNoRoot 1: split, one by its txid, last entry first: b2ff520721b42f3fef70feb0
+OneNoRoot 1: split, one by its txid, last entry first, every entry a root: 17a4de4321effa240cc1b386
+OneNoRoot 1: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 1: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: prune, whole: 1ee3d6bd0b86d8f42dc719d3
+OneNoRoot 2: split, whole: fd0f05821ba6c502b705ce6c
+OneNoRoot 2: split, whole, every entry a root: fd0f05821ba6c502b705ce6c
+OneNoRoot 2: prune, one entry more: 1ee3d6bd0b86d8f42dc719d3
+OneNoRoot 2: split, one entry more: fd0f05821ba6c502b705ce6c
+OneNoRoot 2: split, one entry more, every entry a root: 3b174f240be973f770d287d9
+OneNoRoot 2: prune, one by its txid: e3a6f9827ea2082baa6f727d
+OneNoRoot 2: split, one by its txid: e34364ef09138690c522f7d5
+OneNoRoot 2: split, one by its txid, every entry a root: 2d24699c030f74d1775d874a
+OneNoRoot 2: prune, one by its txid, last entry first: 13b5084714b06eeb2bae03f5
+OneNoRoot 2: split, one by its txid, last entry first: 2aedfd10d56e4ae5291572c4
+OneNoRoot 2: split, one by its txid, last entry first, every entry a root: 2cdb9afc5d250036d335b6a1
+OneNoRoot 2: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 2: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: prune, whole: bd6f266bc3c7981cb30f14a7
+OneNoRoot 10: split, whole: 4212c33638d9d687a34877a1
+OneNoRoot 10: split, whole, every entry a root: 4212c33638d9d687a34877a1
+OneNoRoot 10: prune, one entry more: bd6f266bc3c7981cb30f14a7
+OneNoRoot 10: split, one entry more: 4212c33638d9d687a34877a1
+OneNoRoot 10: split, one entry more, every entry a root: 61e43aa60ace4cc1afd6bc89
+OneNoRoot 10: prune, one by its txid: 296992569a05b599bc21f329
+OneNoRoot 10: split, one by its txid: 87621d353c95b574c822866f
+OneNoRoot 10: split, one by its txid, every entry a root: 96afc839ba96668badef06eb
+OneNoRoot 10: prune, one by its txid, last entry first: 0042ee4aba1c58f18fb85bbc
+OneNoRoot 10: split, one by its txid, last entry first: 751f38e44be666c4d7588ab7
+OneNoRoot 10: split, one by its txid, last entry first, every entry a root: 6b63d41ea0c2f7d0c078bd68
+OneNoRoot 10: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 10: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: prune, whole: c386bfea98ca31e8ecb42b93
+OneNoRoot 40: split, whole: 641f9af4638d3c7d90b38358
+OneNoRoot 40: split, whole, every entry a root: 641f9af4638d3c7d90b38358
+OneNoRoot 40: prune, one entry more: c386bfea98ca31e8ecb42b93
+OneNoRoot 40: split, one entry more: 641f9af4638d3c7d90b38358
+OneNoRoot 40: split, one entry more, every entry a root: 75f1fd340d99c6a4a69da7c2
+OneNoRoot 40: prune, one by its txid: ace5f230ca22b6d2251f109d
+OneNoRoot 40: split, one by its txid: d1d00fe61a3ec30730ad386f
+OneNoRoot 40: split, one by its txid, every entry a root: d05fe0f26483f3b68b534f98
+OneNoRoot 40: prune, one by its txid, last entry first: 4ff0b4c0c50e13dc36e58488
+OneNoRoot 40: split, one by its txid, last entry first: f16785724dbf797238a67eae
+OneNoRoot 40: split, one by its txid, last entry first, every entry a root: 58a79f67aa0868e09cb62923
+OneNoRoot 40: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 40: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: prune, whole: f10fdc75166a9957bfd40a2b
+OneNoRoot 250: split, whole: 17b014f83671430dd4bb2943
+OneNoRoot 250: split, whole, every entry a root: 17b014f83671430dd4bb2943
+OneNoRoot 250: prune, one entry more: f10fdc75166a9957bfd40a2b
+OneNoRoot 250: split, one entry more: 17b014f83671430dd4bb2943
+OneNoRoot 250: split, one entry more, every entry a root: 35c2cbdfa3b93993b41b62d9
+OneNoRoot 250: prune, one by its txid: fe434d729442d4eea4209c26
+OneNoRoot 250: split, one by its txid: a76d6ebc1db3d1d0b2c2d680
+OneNoRoot 250: split, one by its txid, every entry a root: 2924baec63f9145c9419bb4d
+OneNoRoot 250: prune, one by its txid, last entry first: 4fccf5ba63ec3019e76d9c58
+OneNoRoot 250: split, one by its txid, last entry first: 4cd44366b8a83accbbf5aa3a
+OneNoRoot 250: split, one by its txid, last entry first, every entry a root: 6db24377a2fedc762403f49d
+OneNoRoot 250: the caller's, as it came: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, as it came, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one entry more: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one by its txid: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+OneNoRoot 250: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: invalid BEEF format: BEEF error: invalid BEEF at byte 12: MissingSibling { level: 3, offset: 1 }
+Disagree 1: prune, whole: ed9f9dfc689be6b6c945491f
+Disagree 1: split, whole: 53a75892fca252f4dfd954f2
+Disagree 1: split, whole, every entry a root: 53a75892fca252f4dfd954f2
+Disagree 1: prune, one entry more: ed9f9dfc689be6b6c945491f
+Disagree 1: split, one entry more: 53a75892fca252f4dfd954f2
+Disagree 1: split, one entry more, every entry a root: 764abefdcf6b37fae178642e
+Disagree 1: prune, one by its txid: 313447e01f8a180cc717bfbb
+Disagree 1: split, one by its txid: c19f7d0da18686e41bc881e5
+Disagree 1: split, one by its txid, every entry a root: 4d4ce271759d86804285dbe9
+Disagree 1: prune, one by its txid, last entry first: dafad73ae83535f7a658a724
+Disagree 1: split, one by its txid, last entry first: 3e1e153754ae2cec0fb80e06
+Disagree 1: split, one by its txid, last entry first, every entry a root: a4fa45668fe69de16b1197e4
+Disagree 1: the caller's, as it came: d540bda38d36d0b273e4ed8c
+Disagree 1: the caller's, as it came, trusted: d540bda38d36d0b273e4ed8c
+Disagree 1: the caller's, one entry more: d540bda38d36d0b273e4ed8c
+Disagree 1: the caller's, one entry more, trusted: d540bda38d36d0b273e4ed8c
+Disagree 1: the caller's, one by its txid: eda73f96e275de07ea89579c
+Disagree 1: the caller's, one by its txid, trusted: eda73f96e275de07ea89579c
+Disagree 1: the caller's, last entry first: d540bda38d36d0b273e4ed8c
+Disagree 1: the caller's, last entry first, trusted: d540bda38d36d0b273e4ed8c
+Disagree 1: the caller's, one by its txid, last entry first: eda73f96e275de07ea89579c
+Disagree 1: the caller's, one by its txid, last entry first, trusted: eda73f96e275de07ea89579c
+Disagree 1: the caller's, one that spends a coin first: 34111f673c96acf1ebac46a1
+Disagree 1: the caller's, one that spends a coin first, trusted: 34111f673c96acf1ebac46a1
+Disagree 1: the caller's, one that spends a coin among them: 4652bea2308399e41a02bdd0
+Disagree 1: the caller's, one that spends a coin among them, trusted: 4652bea2308399e41a02bdd0
+Disagree 2: prune, whole: bba4e0c530a55db01b1d67a2
+Disagree 2: split, whole: 9c9665da87b1b93d0b0b4746
+Disagree 2: split, whole, every entry a root: 9c9665da87b1b93d0b0b4746
+Disagree 2: prune, one entry more: 85882feab9b238a4b90791fa
+Disagree 2: split, one entry more: a7b8f911edefec9a02cce970
+Disagree 2: split, one entry more, every entry a root: f423574d5cbb4d3d23b622b4
+Disagree 2: prune, one by its txid: 250fcc27d446a0df4e721f77
+Disagree 2: split, one by its txid: b38b862693248a2cc60138ea
+Disagree 2: split, one by its txid, every entry a root: f112b7bf08bdb504c6843f3a
+Disagree 2: prune, one by its txid, last entry first: 7293ba2e5097267dadcf8f34
+Disagree 2: split, one by its txid, last entry first: a209a82cae05a448b584a42d
+Disagree 2: split, one by its txid, last entry first, every entry a root: 851216b04e53e0af56e65af6
+Disagree 2: the caller's, as it came: 045e1ecf975b185920899429
+Disagree 2: the caller's, as it came, trusted: 045e1ecf975b185920899429
+Disagree 2: the caller's, one entry more: 045e1ecf975b185920899429
+Disagree 2: the caller's, one entry more, trusted: 045e1ecf975b185920899429
+Disagree 2: the caller's, one by its txid: 059f42bef1aecfcef8ceefee
+Disagree 2: the caller's, one by its txid, trusted: 059f42bef1aecfcef8ceefee
+Disagree 2: the caller's, last entry first: 75ae91440f40a7fe206e1cdd
+Disagree 2: the caller's, last entry first, trusted: 75ae91440f40a7fe206e1cdd
+Disagree 2: the caller's, one by its txid, last entry first: d87016676c0a711318536786
+Disagree 2: the caller's, one by its txid, last entry first, trusted: d87016676c0a711318536786
+Disagree 2: the caller's, one that spends a coin first: 94faa343e00cec9db1e86ba4
+Disagree 2: the caller's, one that spends a coin first, trusted: 94faa343e00cec9db1e86ba4
+Disagree 2: the caller's, one that spends a coin among them: f9e37cb0a94458838fed09ea
+Disagree 2: the caller's, one that spends a coin among them, trusted: f9e37cb0a94458838fed09ea
+Disagree 10: prune, whole: c87453c582bd36b41439cdc6
+Disagree 10: split, whole: da264eced0db1ce3bdddd964
+Disagree 10: split, whole, every entry a root: da264eced0db1ce3bdddd964
+Disagree 10: prune, one entry more: c7021de2fa628678798fea9a
+Disagree 10: split, one entry more: f1f34823deafcbbaf89b44da
+Disagree 10: split, one entry more, every entry a root: a59279c15cf7bc41710d1415
+Disagree 10: prune, one by its txid: 21c0d01d097e36e30e1321e8
+Disagree 10: split, one by its txid: 91c7ab4f3b1401c9da197bed
+Disagree 10: split, one by its txid, every entry a root: 16f94e8e5e656ed1564a6d1c
+Disagree 10: prune, one by its txid, last entry first: b3466ab3adaa9fa52f015ced
+Disagree 10: split, one by its txid, last entry first: 9af9194695c1f2bbcfad5acd
+Disagree 10: split, one by its txid, last entry first, every entry a root: b14df042e9dfd1ddc6c03224
+Disagree 10: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3649 bytes
+Disagree 10: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3649 bytes
+Disagree 10: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3649 bytes
+Disagree 10: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3649 bytes
+Disagree 10: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3619 bytes
+Disagree 10: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3619 bytes
+Disagree 10: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3649 bytes
+Disagree 10: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3649 bytes
+Disagree 10: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3619 bytes
+Disagree 10: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 11 tx(s), 5 bump(s), 3619 bytes
+Disagree 10: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 6 bump(s), 4234 bytes
+Disagree 10: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 6 bump(s), 4234 bytes
+Disagree 10: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 6 bump(s), 4234 bytes
+Disagree 10: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [8e7c7c25bf82bbfc,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 13 tx(s), 6 bump(s), 4234 bytes
+Disagree 40: prune, whole: f967e90255ab5154688097fe
+Disagree 40: split, whole: f3d9abd0fd6a9da65a036aad
+Disagree 40: split, whole, every entry a root: f3d9abd0fd6a9da65a036aad
+Disagree 40: prune, one entry more: 06bea3bf26564b3d5a64692c
+Disagree 40: split, one entry more: 3debb4663d877ef1f91de88a
+Disagree 40: split, one entry more, every entry a root: 0fcdd80c481e61b4b17441a3
+Disagree 40: prune, one by its txid: 14e8739afb19cbbab496f578
+Disagree 40: split, one by its txid: 8225b98e9d8a3dbd1d851d1a
+Disagree 40: split, one by its txid, every entry a root: 00632e413a38749139a89f15
+Disagree 40: prune, one by its txid, last entry first: bb5f1f90ae6f4438123137f2
+Disagree 40: split, one by its txid, last entry first: d6e99088a02bc3bf20d91ff2
+Disagree 40: split, one by its txid, last entry first, every entry a root: 2b4d302c0c1d06acf4c3df0f
+Disagree 40: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14651 bytes
+Disagree 40: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14651 bytes
+Disagree 40: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14651 bytes
+Disagree 40: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14651 bytes
+Disagree 40: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14621 bytes
+Disagree 40: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14621 bytes
+Disagree 40: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14651 bytes
+Disagree 40: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14651 bytes
+Disagree 40: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14621 bytes
+Disagree 40: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 41 tx(s), 20 bump(s), 14621 bytes
+Disagree 40: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 21 bump(s), 15236 bytes
+Disagree 40: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 21 bump(s), 15236 bytes
+Disagree 40: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 21 bump(s), 15236 bytes
+Disagree 40: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [f84077271e047402,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 43 tx(s), 21 bump(s), 15236 bytes
+Disagree 250: prune, whole: 1147a4092a3a289568583657
+Disagree 250: split, whole: 98068975d1c6cce84f6e7658
+Disagree 250: split, whole, every entry a root: 98068975d1c6cce84f6e7658
+Disagree 250: prune, one entry more: 97ecefcf2ab09cff13c02f6f
+Disagree 250: split, one entry more: d9c20de1ad1fb1a70e4717de
+Disagree 250: split, one entry more, every entry a root: 6a0df08b0487e9a57f12f9d6
+Disagree 250: prune, one by its txid: 4fe4a24d1ee7639a9c6a08c1
+Disagree 250: split, one by its txid: 0d9d95f625028c740b57691a
+Disagree 250: split, one by its txid, every entry a root: a1206a97b40d83c601143b43
+Disagree 250: prune, one by its txid, last entry first: 676968f54d971a15ac79d15e
+Disagree 250: split, one by its txid, last entry first: bfc27b40c0752c138f0b42b6
+Disagree 250: split, one by its txid, last entry first, every entry a root: 401922d6085aa653535723f1
+Disagree 250: the caller's, as it came: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92567 bytes
+Disagree 250: the caller's, as it came, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92567 bytes
+Disagree 250: the caller's, one entry more: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92567 bytes
+Disagree 250: the caller's, one entry more, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92567 bytes
+Disagree 250: the caller's, one by its txid: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92537 bytes
+Disagree 250: the caller's, one by its txid, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92537 bytes
+Disagree 250: the caller's, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92567 bytes
+Disagree 250: the caller's, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92567 bytes
+Disagree 250: the caller's, one by its txid, last entry first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92537 bytes
+Disagree 250: the caller's, one by its txid, last entry first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 251 tx(s), 125 bump(s), 92537 bytes
+Disagree 250: the caller's, one that spends a coin first: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 126 bump(s), 93154 bytes
+Disagree 250: the caller's, one that spends a coin first, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 126 bump(s), 93154 bytes
+Disagree 250: the caller's, one that spends a coin among them: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 126 bump(s), 93154 bytes
+Disagree 250: the caller's, one that spends a coin among them, trusted: refused: Validation error: inputBEEF: BEEF structure is invalid: roots [e6448f7381cccb70,462e83ad0badc03c,8eeff8c1dcdfb6b2]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 253 tx(s), 126 bump(s), 93154 bytes
