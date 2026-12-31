@@ -58,7 +58,7 @@ use bsv_rs::transaction::{ChainTracker, MerklePath};
 
 use super::super::super::abort_recovery::note_request_on;
 use super::super::super::monitor_state::{read_review_cursor_on, write_review_cursor_on};
-use super::super::super::proof_completion::{complete_on_proof, CheckedProof};
+use super::super::super::proof_completion::{complete_on_proof, CheckedProof, Completion};
 use super::super::super::proof_root_checks::{
     check_unchecked_stored_proof_on, confirm_held_root_on, ReadCheck,
 };
@@ -293,7 +293,10 @@ impl StorageSqlx {
         let Some(proof) = CheckedProof::read_on(&mut tx, txid, read.proven_tx_id).await? else {
             return Ok(());
         };
-        complete_on_proof(&mut tx, &proof, now).await?;
+        if complete_on_proof(&mut tx, &proof, now).await? == Completion::NoBytes {
+            // That its root was checked stands.
+            return commit(tx).await;
+        }
         complete_request_on(&mut tx, &read, now).await?;
         commit(tx).await?;
         done.completed = done

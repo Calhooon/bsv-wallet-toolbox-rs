@@ -5,6 +5,7 @@ use super::{
     commit, MerklePath, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor, ProvenTxReqStatus,
     Result, StorageSqlx, TxSynchronizedStatus,
 };
+use crate::storage::sqlx::proof_completion::{complete_stored_on, Completion};
 use crate::storage::sqlx::recovery_records;
 use crate::storage::sqlx::stored_rows::{get, readable, whole};
 use bsv_rs::transaction::ChainTracker;
@@ -632,30 +633,14 @@ impl StorageSqlx {
         };
         let now = chrono::Utc::now();
 
-        // Update proven_tx_req to completed
-        sqlx::query(
-            r#"
-            UPDATE proven_tx_reqs
-            SET status = 'completed', proven_tx_id = ?, updated_at = ?
-            WHERE txid = ?
-            "#,
-        )
-        .bind(proven_tx_id)
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
-
-        // Every row of the txid completed and linked, a `failed` one
-        // included: its inputs marked spent by it, its outputs counted
-        // (`proof_completion`).
+        // The request and every row of the txid completed and linked, a
+        // `failed` one included: its inputs marked spent by it, its outputs
+        // counted (`proof_completion`).
         // The root was checked above and recorded by the funnel in this
         // write; a stored row whose own path is not the one checked (an
         // unchanged anchor over another path) completes nothing.
-        let Some(proof) =
-            super::super::proof_completion::CheckedProof::read_on(&mut tx, txid, proven_tx_id)
-                .await?
-        else {
+        let completion = complete_stored_on(&mut tx, txid, proven_tx_id, now).await?;
+        if completion == Completion::NotTheOneChecked {
             tx.rollback().await?;
             tracing::warn!(
                 txid = %txid,
@@ -666,8 +651,7 @@ impl StorageSqlx {
             return Ok(ProofIngestOutcome::InvalidProof(format!(
                 "the stored proof of {txid} is not the one checked"
             )));
-        };
-        super::super::proof_completion::complete_on_proof(&mut tx, &proof, now).await?;
+        }
         let checked_root = computed_root.to_string();
         if let Some(roots) = pass {
             for owed in roots.owed_with(txid, &checked_root, block_height) {
@@ -677,6 +661,11 @@ impl StorageSqlx {
         commit(tx).await?;
         if let Some(roots) = pass {
             roots.wrote(txid, &checked_root, block_height);
+        }
+        if completion == Completion::NoBytes {
+            return Ok(ProofIngestOutcome::InvalidProof(format!(
+                "the proof of {txid} is kept and nothing is completed: no stored copy of the transaction hashes to its txid"
+            )));
         }
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {

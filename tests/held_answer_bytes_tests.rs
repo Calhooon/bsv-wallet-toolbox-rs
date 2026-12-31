@@ -3,7 +3,7 @@
 //! Three readers take the store's copy of a transaction by its txid and
 //! act on the outpoints it names: the take's recovery of a `failed` row
 //! (its inputs marked spent by it again), a checked proof's completion of
-//! a `failed` row (its inputs marked, the losers queued) and the competitor
+//! a `failed` row (none, with no copy that hashes) and the competitor
 //! check (a stored competitor's bytes). Each reads bytes only when they
 //! hash to the txid. Here every copy held for the txid names another coin
 //! of the wallet's, under a txid it does not hash to: that coin is
@@ -135,8 +135,8 @@ async fn a_take_reads_no_outpoint_from_bytes_that_do_not_hash() {
     assert!(notes.contains("takeNotRecovered") && notes.contains("noHeldBytesHashToTxid"));
 }
 
-/// A checked proof's completion over the `failed` row: the rows completed,
-/// no input marked from the bytes, the note says so.
+/// A checked proof over the `failed` row is kept and completes nothing: no
+/// input is marked from the bytes.
 #[tokio::test]
 async fn a_proofs_completion_marks_nothing_from_bytes_that_do_not_hash() {
     let (f, _parts, other) = aborted().await;
@@ -166,8 +166,8 @@ async fn a_proofs_completion_marks_nothing_from_bytes_that_do_not_hash() {
         coin(&f, z).await
     );
     assert_eq!(coin(&f, z).await, (true, None), "the other coin untouched");
-    assert_eq!(got.row.as_deref(), Some("completed"));
-    assert!(notes.contains("\"inputsMarked\":false"), "{notes}");
+    assert_eq!(got.row.as_deref(), Some("failed"), "nothing is completed");
+    assert!(!notes.contains("provenOverFailed"), "{notes}");
 }
 
 /// A checked proof's completion queues no loser named by bytes that do not

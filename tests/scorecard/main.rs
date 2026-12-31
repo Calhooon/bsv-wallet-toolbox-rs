@@ -1,4 +1,4 @@
-//! The scorecard: ten things that go wrong for a payment, each a row that runs
+//! The scorecard: eleven things that go wrong for a payment, each a row that runs
 //! a real wallet and its monitor for a simulated week and answers from which
 //! minute on the balance and the statuses were the truth again.
 //!
@@ -545,6 +545,31 @@ async fn s10(name: &str, coins: &[u64]) -> Row {
     row
 }
 
+/// Row 11. A `noSend` payment is aborted, as an earlier version left it: its
+/// request reads `nosend` still. Whoever was handed its bytes sends them, and it
+/// is mined.
+async fn s11(name: &str, coins: &[u64]) -> Row {
+    let (mut w, h) = ready(name, coins).await;
+    let (txid, word) = w.pay(&h, 5_000, How::NoSend).await.unwrap();
+    println!("NOTE {name} | createAction answered {word}");
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(h.storage.pool())
+        .await
+        .expect("the bytes");
+    println!("NOTE {name} | abortAction: {}", abort(&h, &txid).await);
+    sqlx::query("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?")
+        .bind(&txid)
+        .execute(h.storage.writer())
+        .await
+        .expect("the request's word");
+    if happens() {
+        let sent = w.net.with(|s| s.admit(&raw));
+        assert!(sent.is_ok_and(|held| held == txid), "the network takes it");
+    }
+    Watch::new(name, vec![txid]).run(&mut w, &h).await
+}
+
 /// The clock is the process's: one row at a time, whatever the test threads.
 static CLOCK: Mutex<()> = Mutex::new(());
 
@@ -758,4 +783,25 @@ fn row_10_no_send_never_sent() {
 #[ignore = "a simulated week, about a minute"]
 fn row_10_onecoin() {
     needs_a_person(&run(s10("10-onecoin", &ONE)));
+}
+
+/// Wrong until the first run of the daily task, and right from there.
+#[track_caller]
+fn right_by_the_daily_task(row: &Row) {
+    let Heal::RightFromMinute(at) = row.all else {
+        panic!("healed by the daily task: {row:?}");
+    };
+    assert!((60..=1_450).contains(&at), "{row:?}");
+}
+
+#[test]
+#[ignore = "a simulated week, about a minute"]
+fn row_11_mined_after_it_was_aborted() {
+    right_by_the_daily_task(&run(s11("11", &COINS)));
+}
+
+#[test]
+#[ignore = "a simulated week, about a minute"]
+fn row_11_onecoin() {
+    right_by_the_daily_task(&run(s11("11-onecoin", &ONE)));
 }
