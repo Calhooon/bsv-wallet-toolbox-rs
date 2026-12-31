@@ -422,9 +422,11 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 
 **Workflow:**
 1. Query proven_tx_reqs with 'nosend' status
-2. For each transaction, check if it has been mined externally
-3. If proof found, update status accordingly
-4. Continue on errors, collecting them in result
+2. Ask the services for one merkle path of each
+3. Hand a path found to `MonitorStorage::ingest_push_proof`, which checks it and completes the request and every row of the txid, a `failed` one included. A payment aborted here whose request reads `nosend` heals by this alone (#942)
+4. A proof of a block that has not aged is asked for again at the next run; one the store does not take, and an error, go in the result
+
+The first run comes 24 hours after `start()`: a host that starts the monitor again more often than that never reaches it, and may run a `CheckNoSendsTask` of its own.
 
 #### ReorgTask
 

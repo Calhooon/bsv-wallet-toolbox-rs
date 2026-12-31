@@ -1,0 +1,5 @@
+### Fixed
+
+- A checked proof completes every transaction of its txid in the store, whatever its status (#942). A payment that had failed in this wallet, signed with `noSend` and mined all the same, stayed `failed` with its change hidden: the daily task found its proof each day and kept nothing. The task now hands what it finds to the store, which checks it as every proof; the payment reads `completed`, its inputs spent by it and its change spendable, at the first daily run after its block has aged. It asks one proof a payment a day, as before.
+  - A payment that reads `failed` is completed only where the store holds bytes that hash to its txid: the coins it spends are read from them. With none, the proof is kept, nothing is completed, and `ingest_push_proof` answers `InvalidProof` with that reason; the next proof after a right copy is stored completes it.
+  - A later payment that spent a coin the failure had given back ends as beside any checked proof of a rival, and its other inputs come back. One signed with `noSend` stays until its caller aborts it; its change is given to no action meanwhile.

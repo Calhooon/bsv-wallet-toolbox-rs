@@ -1,16 +1,19 @@
 //! A CHECKED PROOF COMPLETES EVERY ROW OF ITS TXID IN THE STORE, A
 //! `failed` ONE INCLUDED (the keeper's readings 19 and 20 of section 30).
 //!
-//! The proof is evidence; no word stands against it. Every writer of a
-//! proof's completion (the proof path's `ingest_merkle_proof`, the create
-//! door's broadcast with a proof in hand, the status review's check 3)
-//! writes it through [`complete_on_proof`], on its own write transaction,
-//! and only with a [`CheckedProof`]: the one value that names a stored
-//! proof whose root this store checked, made by reading the root-check
+//! The proof is evidence; no word stands against it. A proof its caller has
+//! checked and stored completes through one function,
+//! [`complete_stored_on`]: the proof path (`ingest_merkle_proof`, which the
+//! daily task of `nosend` requests, the stream and a host's push reach),
+//! `internalizeAction` naming a transaction the store holds, and the create
+//! door's broadcast with a proof in hand. It writes the request and calls
+//! [`complete_on_proof`], which the status review's check 3 calls itself.
+//! That is written only with a [`CheckedProof`]: the one value that names a
+//! stored proof whose root this store checked, made by reading the root-check
 //! record in that write ([`CheckedProof::read_on`]), so a completion on a
 //! proof this store has not checked cannot be written. It writes every row
-//! of the txid `completed` with the proof linked, and for each row that
-//! read `failed` before the proof:
+//! of the txid `completed` with the proof linked, and for each row that read
+//! `failed` before the proof:
 //!
 //! - its inputs marked spent by it (they are, on chain), through the one
 //!   recovery of a failed transaction's inputs
@@ -29,10 +32,12 @@
 //! (`record_standing_on`): the change of whatever shares a coin with it is
 //! withheld, and what it is built on is shown to be in the chain.
 //!
-//! The inputs and the losers are read from the store's own copy of the
+//! A `failed` row's coins are read from the store's own copy of the
 //! transaction that hashes to the txid (`abort_recovery::
-//! held_transaction_on`); with no such copy the completion marks no input
-//! and queues no loser, and its note says so (`inputsMarked: false`).
+//! held_transaction_on`). With no such copy the row stays `failed` and the
+//! proof is kept ([`Completion::NoBytes`]: no row, no coin and no request
+//! moves). A row that did not fail holds its coins already: the proof alone
+//! completes it, whatever bytes are held.
 
 use sqlx::SqliteConnection;
 
@@ -89,14 +94,51 @@ impl CheckedProof {
     }
 }
 
+/// What a checked proof made of its transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completion {
+    /// Its rows are completed.
+    Completed,
+    /// Every row of it reads `failed` and the store holds no copy of it that
+    /// hashes to its txid: the proof is kept, and nothing else is written.
+    NoBytes,
+    /// The stored row is not the proof that was checked; nothing written.
+    NotTheOneChecked,
+}
+
+/// THE ONE COMPLETION OF A PROOF A CALLER HAS CHECKED AND STORED, on its
+/// write: every row of `txid` and its request, whatever they read.
+pub(crate) async fn complete_stored_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    proven_tx_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Completion> {
+    let Some(proof) = CheckedProof::read_on(conn, txid, proven_tx_id).await? else {
+        return Ok(Completion::NotTheOneChecked);
+    };
+    let completion = complete_on_proof(conn, &proof, now).await?;
+    if completion == Completion::Completed {
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
+        )
+        .bind(proven_tx_id)
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(completion)
+}
+
 /// THE COMPLETION OF A CHECKED PROOF, on the caller's write (see the
 /// module): every row of the proof's txid `completed` with the proof
-/// linked. Returns the rows that read `failed` before it.
+/// linked, a `failed` one where the store holds the transaction's own bytes.
 pub(crate) async fn complete_on_proof(
     conn: &mut SqliteConnection,
     proof: &CheckedProof,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<i64>> {
+) -> Result<Completion> {
     let txid = proof.txid.as_str();
     let proven_tx_id = proof.proven_tx_id;
     // In the read of the rows, whether anything else touches the coins it
@@ -119,13 +161,34 @@ pub(crate) async fn complete_on_proof(
     .fetch_all(&mut *conn)
     .await?;
     let touched = rows.iter().any(|(_, _, touched)| *touched);
-    let failed: Vec<i64> = rows
+    let live = rows.iter().any(|(_, ended, _)| !ended);
+    let mut failed: Vec<i64> = rows
         .into_iter()
         .filter_map(|(id, ended, _)| ended.then_some(id))
         .collect();
-    sqlx::query(
-        "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
-    )
+    // What a `failed` row spends and pays is read from the transaction's own
+    // bytes, and from no others.
+    let mut rows = "WHERE txid = ?";
+    if !failed.is_empty()
+        && super::abort_recovery::held_transaction_on(conn, txid)
+            .await?
+            .is_none()
+    {
+        tracing::warn!(
+            txid = %txid,
+            rows = ?failed,
+            marker = "proof_kept_without_bytes",
+            "a checked proof is kept and completes no failed row: the store holds no copy of the transaction that hashes to its txid"
+        );
+        if !live {
+            return Ok(Completion::NoBytes);
+        }
+        failed.clear();
+        rows = "WHERE txid = ? AND status <> 'failed'";
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? {rows}"
+    )))
     .bind(proven_tx_id)
     .bind(now)
     .bind(txid)
@@ -135,11 +198,9 @@ pub(crate) async fn complete_on_proof(
         if touched {
             super::contested_change::record_standing_on(conn, txid, now).await?;
         }
-        return Ok(failed);
+        return Ok(Completion::Completed);
     }
     super::end_record::brought_back_on(conn, &failed, now).await?;
-    // The inputs and the losers are read from the store's own copy of the
-    // transaction that hashes to the txid; without one neither is read.
     let marked = super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     let losers = if marked {
         losers_of(conn, txid).await?
@@ -172,7 +233,7 @@ pub(crate) async fn complete_on_proof(
         marker = "proven_over_failed",
         "a checked proof completes a failed row: its inputs marked spent by it, its outputs counted"
     );
-    Ok(failed)
+    Ok(Completion::Completed)
 }
 
 /// Every other transaction the store records as spending one of `txid`'s
