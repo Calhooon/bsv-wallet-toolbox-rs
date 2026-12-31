@@ -34,7 +34,7 @@ use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 
 use super::kept_script::KeptScripts;
-use super::received_rule::{ReceivedRule, RECEIVED_RULE};
+use super::received_rule::{Named, ReceivedRule};
 use super::stored_rows::counted;
 use super::{amounts, beef_verification, proof_root_checks, StorageSqlx};
 #[cfg(test)]
@@ -210,6 +210,7 @@ pub async fn create_action_at_door_internal(
         answers: &answers,
         user_id,
         args: &args,
+        named: Named::of(args.labels.as_deref().unwrap_or_default()),
         change_basket: &change_basket,
         then: door_with.sign_and_process.as_ref(),
         offer: door_with.offer,
@@ -292,6 +293,9 @@ struct Door<'a> {
     answers: &'a TrackerAnswers,
     user_id: i64,
     args: &'a bsv_rs::wallet::CreateActionArgs,
+    /// What its labels name of the received rule (R1 (d)), read as every label
+    /// is stored (#437).
+    named: Named,
     change_basket: &'a TableOutputBasket,
     /// Sign and process in the step's own transaction.
     then: Option<&'a SignAndProcess<'a>>,
@@ -342,15 +346,6 @@ impl std::fmt::Display for Again {
 }
 
 impl Door<'_> {
-    /// The received-coin rule (R1 (d)) this action is read under: the store's
-    /// setting, and whether the action names the rule, its label read as every
-    /// label is stored (#437).
-    async fn received_rule(&self, conn: &mut sqlx::SqliteConnection) -> Result<ReceivedRule> {
-        let mut labels = self.args.labels.iter().flatten();
-        let named = labels.any(|label| super::label::normalize_label(label) == RECEIVED_RULE);
-        ReceivedRule::read_on(conn, named).await
-    }
-
     fn options(&self) -> Option<&bsv_rs::wallet::CreateActionOptions> {
         self.args.options.as_ref()
     }
@@ -411,7 +406,7 @@ impl Door<'_> {
         let extended_outputs = validate_and_extend_outputs(args)?;
 
         // Step 4: Process caller-provided inputs
-        let rule = self.received_rule(&mut tx).await?;
+        let rule = ReceivedRule::read_on(&mut tx, &self.named).await?;
         let extended_inputs = validate_and_extend_inputs(
             self.storage,
             &mut tx,

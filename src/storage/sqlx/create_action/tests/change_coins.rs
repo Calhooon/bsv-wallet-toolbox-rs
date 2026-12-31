@@ -3,6 +3,7 @@
 use super::super::allocation::{ChangePick, PickReservation};
 use super::super::test_support::seed_tagged_change_output;
 use super::*;
+use crate::storage::sqlx::received_rule::Named;
 use crate::storage::WalletStorageWriter;
 use crate::{ReceivedTake, StorageSqlx};
 
@@ -99,7 +100,11 @@ async fn coins_read_once_are_picked_as_a_query_for_each_picks_them() {
     for round in 0..60 {
         let rule = ReceivedRule {
             least: [ReceivedTake::Node, ReceivedTake::NodeCounted][round % 2],
-            named: round % 3 == 0,
+            named: if round % 3 == 0 {
+                &Named::Whole
+            } else {
+                &Named::Nothing
+            },
             ..ReceivedRule::default()
         };
         let targets: Vec<(u64, bool)> = (0..42)

@@ -23,7 +23,7 @@ use bsv_wallet_toolbox_rs::{
     WalletStorageWriter,
 };
 use common::{held, paying_out, taken, Payment, Post, World, ORIGIN, RULE, WORTH};
-use roads::{insertion, Did, Road, ROADS};
+use roads::{insertion, Did, Road, NAMED, ROADS};
 use ReceivedWord::{CheckedProof, NoBroadcaster, Node};
 
 /// The block of the payment's proof.
@@ -218,7 +218,7 @@ async fn an_unproven_payment_of_the_form_is_refused_and_taken_with_its_proof() {
 }
 
 /// Its proof taken back, no road reaches the coin at any setting, on the word
-/// of the block that held it and on a node's own, with the label too; and the
+/// of the block that held it and on a node's own, with the label too, in each of its forms; and the
 /// read says that it waits for its proof. Proven again, every road does.
 #[tokio::test]
 async fn no_road_reaches_the_coin_before_its_proof_and_the_read_says_that_it_waits() {
@@ -229,8 +229,8 @@ async fn no_road_reaches_the_coin_before_its_proof_and_the_read_says_that_it_wai
         ReceivedTake::CheckedProof,
     ] {
         for road in ROADS {
-            for labels in [&[][..], &[RULE]] {
-                let name = format!("{least:?} {road:?} named={}", !labels.is_empty());
+            for named in NAMED {
+                let name = format!("{least:?} {road:?} named={named:?}");
                 let mut w = asking(HEIGHT + 6, least).await;
                 if road == Road::Inputs {
                     let mut kept = insertion();
@@ -248,7 +248,7 @@ async fn no_road_reaches_the_coin_before_its_proof_and_the_read_says_that_it_wai
                         let why = Some(ReceivedWait::OverUnproven);
                         assert_eq!(spend.waits, why, "{name}, {word}");
                     }
-                    let did = w.does(road, labels).await;
+                    let did = w.does_naming(road, named).await;
                     let refused = if road.picks() {
                         Did::NotOffered
                     } else {
@@ -260,10 +260,10 @@ async fn no_road_reaches_the_coin_before_its_proof_and_the_read_says_that_it_wai
                 }
                 assert_eq!(w.presented_mined().await, "accepted", "{name}");
                 assert_eq!(w.standing().await.plain.waits, None, "{name}");
-                let did = w.does(road, labels).await;
+                let did = w.does_naming(road, named).await;
                 assert!(matches!(did, Did::Spent { .. }), "{name}: {did:?}");
             }
         }
     }
-    assert_eq!(cells, 60);
+    assert_eq!(cells, 120);
 }

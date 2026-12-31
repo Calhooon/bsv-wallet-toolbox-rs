@@ -1,9 +1,9 @@
 use crate::error::Result;
 use crate::rng::RandomSource;
 use crate::storage::entities::{TableOutputBasket, TableOutputTag, TableTxLabel};
-use crate::storage::sqlx::received_rule::RECEIVED_RULE;
 use crate::storage::sqlx::stored_rows::{self, get, DESIRED_UTXOS, LEAST_UTXO};
 use crate::storage::traits::StorageProvidedBy;
+use crate::wallet::label::RECEIVED_RULE;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 
