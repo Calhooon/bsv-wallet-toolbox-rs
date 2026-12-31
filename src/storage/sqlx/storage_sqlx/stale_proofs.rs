@@ -5,6 +5,7 @@ use crate::storage::sqlx::held_receipts::{keep_block_word_on, settle_received_on
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
+use crate::storage::sqlx::unread_bytes::bytes_of_on;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
 /// condition on `transactions` that [`live_rows_on`] counts, the demotion
@@ -20,7 +21,9 @@ pub(super) use may_be_taken;
 /// A stored proof about to go.
 struct ProofRow {
     proven_tx_id: i64,
-    raw_tx: Vec<u8>,
+    /// Its transaction's own bytes, from this row or another of the txid, and
+    /// none where no row holds them: what the rows left behind are given.
+    raw_tx: Option<Vec<u8>>,
     height: Option<i64>,
     merkle_root: Option<String>,
 }
@@ -35,11 +38,14 @@ impl ProofRow {
              FROM proven_txs WHERE txid = ?",
         )
         .bind(txid)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?;
-        Ok(row.map(|(proven_tx_id, raw_tx, height, merkle_root)| Self {
+        let Some((proven_tx_id, raw_tx, height, merkle_root)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             proven_tx_id,
-            raw_tx,
+            raw_tx: bytes_of_on(conn, txid, Some(raw_tx)).await?,
             height,
             merkle_root,
         }))
@@ -51,7 +57,7 @@ impl ProofRow {
     /// of it checked again takes the row's place
     /// (`proof_root_checks::record_root_checked_on`).
     async fn keep_last_copy_on(&self, conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
-        let last = crate::proof_leaf::hashes_to(&self.raw_tx, txid)
+        let last = self.raw_tx.is_some()
             && super::proven_txs::hashing_copy_on(&mut *conn, txid, None)
                 .await?
                 .is_none();
@@ -139,7 +145,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     } = &proof;
     let proven_tx_id = *proven_tx_id;
     // 1. the request: back to unmined with its bytes.
-    let updated = ask_again_on(&mut *conn, txid, raw_tx, now).await?;
+    let updated = ask_again_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
     // transaction of this store's to ask after.
@@ -152,7 +158,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     .await?;
     let mut created = updated == 0 && rows > 0;
     if created {
-        make_request_on(&mut *conn, txid, raw_tx, now).await?;
+        make_request_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     }
     // 2. the transactions: back to unproven, bytes restored.
     sqlx::query(concat!(
@@ -207,7 +213,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
 async fn ask_again_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
-    raw_tx: &[u8],
+    raw_tx: Option<&[u8]>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
     Ok(sqlx::query(
@@ -222,11 +228,12 @@ async fn ask_again_on(
     .rows_affected())
 }
 
-/// A new `unmined` request for `txid`, with the proof row's bytes.
+/// A new `unmined` request for `txid`, with its bytes, or empty ones (the
+/// column takes no NULL).
 async fn make_request_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
-    raw_tx: &[u8],
+    raw_tx: Option<&[u8]>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     sqlx::query(
@@ -234,7 +241,7 @@ async fn make_request_on(
          VALUES (?, 'unmined', 0, 0, '{}', '{}', ?, NULL, ?, ?)",
     )
     .bind(txid)
-    .bind(raw_tx)
+    .bind(raw_tx.unwrap_or_default())
     .bind(now)
     .bind(now)
     .execute(&mut *conn)
@@ -373,10 +380,10 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         .is_none_or(|w| gives_way_to_unfail(request_words::read(w)));
     if word.is_none() {
         // Made ahead of the question, which is written on it.
-        make_request_on(&mut *conn, txid, raw_tx, now).await?;
+        make_request_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     } else if gives_way && live {
         // The live row's: only a request that asks can complete it.
-        ask_again_on(&mut *conn, txid, raw_tx, now).await?;
+        ask_again_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     }
     let asked = gives_way
         && crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(
@@ -539,7 +546,7 @@ mod tests {
         .await
         .unwrap();
         if let Some(word) = word {
-            make_request_on(&mut tx, &txid, &raw, chrono::Utc::now())
+            make_request_on(&mut tx, &txid, Some(&raw), chrono::Utc::now())
                 .await
                 .unwrap();
             sqlx::query("UPDATE proven_tx_reqs SET status = ?")

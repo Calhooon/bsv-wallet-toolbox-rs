@@ -390,12 +390,12 @@ async fn a_refusal_of_the_walk_stands_ahead_of_one_of_the_build_for_one_coin() {
         seed_proven_tx(&store.storage, &text(&id), &raw, &path).await;
         parents.push(id);
     }
-    let unreadable = tx(&[sha256d(b"behind")], COIN);
+    // Held under their own hash.
+    let unreadable = b"no transaction".to_vec();
     let whole = tx(&parents, COIN);
     parents.push(sha256d(&unreadable));
     let lacking = tx(&parents, COIN);
     store.receive(&[(unreadable, Vec::new())]).await;
-    store.garble().await;
     let coins = [(whole, Vec::new()), (lacking, Vec::new())];
     let coins = store.receive(&coins).await;
     let (whole, lacking) = (&coins[0].txid, &coins[1].txid);

@@ -8,8 +8,9 @@ async fn test_get_tx_with_proof_from_proven_txs() {
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
 
-    let txid = "3333333333333333333333333333333333333333333333333333333333333333";
     let raw_tx = vec![1, 2, 3, 4, 5];
+    let txid = crate::proof_leaf::txid_of(&raw_tx);
+    let txid = txid.as_str();
     let merkle_path = vec![6, 7, 8, 9, 10];
 
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
@@ -32,8 +33,9 @@ async fn test_get_tx_with_proof_from_transactions() {
     let (user, _) = storage.find_or_insert_user("02abcd").await.unwrap();
 
     let now = Utc::now();
-    let txid = "4444444444444444444444444444444444444444444444444444444444444444";
     let raw_tx = vec![11, 12, 13, 14, 15];
+    let txid = crate::proof_leaf::txid_of(&raw_tx);
+    let txid = txid.as_str();
 
     sqlx::query(
             r#"

@@ -7,8 +7,9 @@ use crate::error::Result;
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::storage_sqlx::RAW_TX_REQ_STATUSES;
 use crate::storage::sqlx::stored_rows::get;
+use crate::storage::sqlx::unread_bytes::bytes_of_on;
 use crate::txid_text::BeefText;
-use bsv_rs::transaction::{Beef, BeefTx, MerklePath, Transaction};
+use bsv_rs::transaction::{Beef, BeefTx, MerklePath};
 use bsv_rs::wallet::{CreateActionArgs, ReviewActionsRefusal};
 use sqlx::SqliteConnection;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
@@ -177,8 +178,11 @@ async fn stored_fragment(conn: &mut SqliteConnection, txid: &str) -> Result<Opti
     let Some(row) = row else {
         return Ok(None);
     };
-    let raw: Vec<u8> = get(&row, "raw_tx")?;
-    Transaction::from_binary(&raw)?;
+    // Another transaction's bytes in that row are none of it: its own, from
+    // any row that holds them, or it is not stored.
+    let Some(raw) = bytes_of_on(&mut *conn, txid, Some(get(&row, "raw_tx")?)).await? else {
+        return Ok(None);
+    };
     let proof: Option<Vec<u8>> = get(&row, "merkle_path")?;
     let ancestry: Option<Vec<u8>> = get(&row, "input_beef")?;
     let mut beef = Beef::new();

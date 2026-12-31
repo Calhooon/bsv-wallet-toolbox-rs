@@ -24,10 +24,10 @@ async fn test_beef_bfs_walk_discards_corrupt_stored_beef_and_falls_through() {
 
     // The child transaction that spends the parent
     // (simple tx spending output 0 of parent)
-    let child_txid = format!("{:0>64}", "child01");
+    let (child_raw_tx, child_txid) = child_of(parent_txid, 1);
 
     // Seed the corrupt stored BEEF on the child transaction
-    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &parent_raw_tx).await;
+    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &child_raw_tx).await;
 
     // Also seed the parent in proven_txs with a VALID proof
     // (this is the fallback path — individual tx lookup should find it)
@@ -332,17 +332,14 @@ async fn test_beef_bfs_walk_merges_valid_stored_beef() {
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
 
-    let parent_raw_tx = hex::decode(
-            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000"
-        ).unwrap();
     let parent_txid = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
 
     // Build valid stored BEEF
     let (valid_beef_bytes, _) = build_test_beef_with_bump(100, "");
 
-    let child_txid = format!("{:0>64}", "child02");
+    let (child_raw_tx, child_txid) = child_of(parent_txid, 2);
 
-    seed_tx_with_input_beef(&storage, &child_txid, &valid_beef_bytes, &parent_raw_tx).await;
+    seed_tx_with_input_beef(&storage, &child_txid, &valid_beef_bytes, &child_raw_tx).await;
 
     // AlwaysValidChainTracker accepts any root
     let tracker = AlwaysValidChainTracker::new(950000);
@@ -378,17 +375,14 @@ async fn test_beef_bfs_walk_no_tracker_skips_validation() {
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
 
-    let parent_raw_tx = hex::decode(
-            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000"
-        ).unwrap();
     let parent_txid = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
 
     // Corrupt BEEF — but no tracker, so it should still be merged
     let (corrupt_beef_bytes, _) = build_test_beef_with_bump(942926, "");
 
-    let child_txid = format!("{:0>64}", "child03");
+    let (child_raw_tx, child_txid) = child_of(parent_txid, 3);
 
-    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &parent_raw_tx).await;
+    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &child_raw_tx).await;
 
     let mut beef = Beef::new();
     let mut pending_txids = vec![(child_txid.clone(), 0)];

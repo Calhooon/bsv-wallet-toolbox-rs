@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use crate::storage::sqlx::stored_rows::get;
+use crate::storage::sqlx::unread_bytes::bytes_of_on;
 use crate::txid_text::BeefText;
 use bsv_rs::primitives::encoding::Reader;
 use bsv_rs::transaction::{Beef, Transaction};
@@ -44,21 +45,14 @@ pub(in crate::storage::sqlx) fn parse_input_txids(raw_tx: &[u8]) -> Result<Vec<S
     Ok(txids)
 }
 
-/// Fetches transaction raw bytes and merkle proof from storage.
+/// The bytes the store holds for `txid`, and its merkle path where it has one.
 ///
-/// Checks multiple sources in priority order:
-/// 1. `proven_txs` table - transactions with confirmed merkle proofs
-/// 2. `transactions` table - may have raw_tx and/or input_beef with ancestor data
-/// 3. `proven_tx_reqs` table - may have input_beef for pending proof requests
-///
-/// The key insight is that even without merkle proofs, we can construct valid
-/// BEEFs for spending by chaining raw transactions. The `input_beef` column
-/// stores the complete BEEF that was provided during internalize_action,
-/// which contains all ancestor transactions needed for SPV validation.
-///
-/// # Arguments
-/// * `storage` - The storage backend to query
-/// * `txid` - The transaction ID (hex string)
+/// Read in this order: the proof's row (`proven_txs`), the action's row
+/// (`transactions`: the bundle kept with it, then its bytes), the request's row
+/// (`proven_tx_reqs`, the same). An entry of a bundle is named by the hash of
+/// its own bytes; a row's bytes are taken only where they hash to `txid`, else
+/// a right copy from any other row (`unread_bytes::bytes_of_on`). With no right
+/// copy the transaction is not stored, whatever its rows hold.
 ///
 /// A transaction this wallet holds as `failed` with no proof is refused
 /// (`Error::FailedAncestor`): its bytes never enter a BEEF, so nothing
@@ -67,161 +61,113 @@ pub(in crate::storage::sqlx) fn parse_input_txids(raw_tx: &[u8]) -> Result<Vec<S
 /// of a 64-byte transaction, which no path proves.
 ///
 /// # Returns
-/// * `Ok(Some(BeefTxData))` - Transaction data if found
-/// * `Ok(None)` - If transaction not found in any table
-/// * `Err(Error::FailedAncestor)` - If the transaction is `failed` here
+/// * `Ok(Some(BeefTxData))` - the transaction is stored
+/// * `Ok(None)` - it is not
+/// * `Err(Error::FailedAncestor)` - it is `failed` here
 pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<Option<BeefTxData>> {
-    // First try proven_txs table - these have merkle proofs
-    let proven_row = sqlx::query(
-        r#"
-        SELECT raw_tx, merkle_path
-        FROM proven_txs
-        WHERE txid = ?
-        "#,
-    )
-    .bind(txid)
-    .fetch_optional(&mut *conn)
-    .await?;
-
+    let failed_ancestor = || Error::FailedAncestor {
+        txid: txid.to_string(),
+    };
+    let proven_row = sqlx::query("SELECT raw_tx, merkle_path FROM proven_txs WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+    // The path of a proof whose transaction no row holds the bytes of: a bundle
+    // kept with one of them still may.
+    let mut proof = None;
     if let Some(row) = proven_row {
-        let raw_tx: Vec<u8> = get(&row, "raw_tx")?;
         let merkle_path: Vec<u8> = get(&row, "merkle_path")?;
-
-        // A held row of a 64-byte transaction is no proof (BRC-237,
-        // `crate::proof_leaf`): it does not outrank the word `failed`.
-        if !crate::proof_leaf::path_can_prove(&raw_tx) && reads_failed(&mut *conn, txid).await? {
-            return Err(Error::FailedAncestor {
-                txid: txid.to_string(),
-            });
+        if let Some(raw_tx) = bytes_of_on(&mut *conn, txid, Some(get(&row, "raw_tx")?)).await? {
+            // A held row of a 64-byte transaction is no proof (BRC-237,
+            // `crate::proof_leaf`): it does not outrank the word `failed`.
+            if !crate::proof_leaf::path_can_prove(&raw_tx) && reads_failed(&mut *conn, txid).await?
+            {
+                return Err(failed_ancestor());
+            }
+            return Ok(Some(BeefTxData {
+                raw_tx,
+                merkle_path: Some(merkle_path),
+            }));
         }
-        return Ok(Some(BeefTxData {
-            raw_tx,
-            merkle_path: Some(merkle_path),
-        }));
+        proof = Some(merkle_path);
     }
 
-    // Try transactions table - check both raw_tx and input_beef. A row
-    // that is not failed is read before a failed one (the same txid under
-    // two users).
+    // A row that is not failed is read before a failed one (the same txid
+    // under two users).
     let tx_row = sqlx::query(
-        r#"
-        SELECT raw_tx, input_beef, status
-        FROM transactions
-        WHERE txid = ?
-        ORDER BY status = 'failed'
-        LIMIT 1
-        "#,
+        "SELECT raw_tx, input_beef, status FROM transactions WHERE txid = ? \
+         ORDER BY status = 'failed' LIMIT 1",
     )
     .bind(txid)
     .fetch_optional(&mut *conn)
     .await?;
-
-    if let Some(row) = tx_row {
-        let status: String = get(&row, "status")?;
-        if status == "failed" {
-            return Err(Error::FailedAncestor {
-                txid: txid.to_string(),
-            });
+    if let Some(row) = &tx_row {
+        let failed = get::<String>(row, "status")? == "failed";
+        if failed && proof.is_none() {
+            return Err(failed_ancestor());
         }
-        let raw_tx: Option<Vec<u8>> = get(&row, "raw_tx")?;
-        let input_beef: Option<Vec<u8>> = get(&row, "input_beef")?;
-
-        // If we have input_beef, try to extract the transaction and any proof from it
-        if let Some(beef_bytes) = input_beef {
-            if let Ok(beef) = Beef::from_binary(&beef_bytes) {
-                // Check if BEEF contains a merkle proof for this txid
-                if let Some(bump) = beef.find_bump_text(txid) {
-                    // Found merkle proof in stored BEEF!
-                    if let Some(beef_tx) = beef.find_txid_text(txid) {
-                        // Use raw_tx() to preserve original bytes — do NOT
-                        // re-serialize via tx().to_binary() as it can produce
-                        // different bytes for non-standard scripts (PushDrop etc.)
-                        if let Some(raw) = beef_tx.raw_tx() {
-                            return Ok(Some(BeefTxData {
-                                raw_tx: raw.to_vec(),
-                                merkle_path: Some(bump.to_binary()?),
-                            }));
-                        }
-                    }
-                }
-
-                // No proof in BEEF, but we can still get the raw transaction
-                if let Some(beef_tx) = beef.find_txid_text(txid) {
-                    if let Some(raw) = beef_tx.raw_tx() {
-                        return Ok(Some(BeefTxData {
-                            raw_tx: raw.to_vec(),
-                            merkle_path: None,
-                        }));
-                    }
-                }
+        if let Some(held) = carried(get(row, "input_beef")?, txid, &proof)? {
+            if failed && !crate::proof_leaf::path_can_prove(&held.raw_tx) {
+                return Err(failed_ancestor());
             }
+            return Ok(Some(held));
         }
-
-        // Fall back to raw_tx if input_beef didn't have what we need
-        if let Some(raw_tx) = raw_tx {
+        let raw_tx: Option<Vec<u8>> = get(row, "raw_tx")?;
+        if let Some(raw_tx) = raw_tx.filter(|raw| crate::proof_leaf::hashes_to(raw, txid)) {
             return Ok(Some(BeefTxData {
                 raw_tx,
-                merkle_path: None, // Unproven transaction
+                merkle_path: proof,
             }));
         }
     }
 
-    // Also check proven_tx_reqs table - may have input_beef for pending requests
-    let req_row = sqlx::query(
-        r#"
-        SELECT raw_tx, input_beef
-        FROM proven_tx_reqs
-        WHERE txid = ?
-        "#,
-    )
-    .bind(txid)
-    .fetch_optional(&mut *conn)
-    .await?;
-
-    if let Some(row) = req_row {
-        let raw_tx: Option<Vec<u8>> = get(&row, "raw_tx")?;
-        let input_beef: Option<Vec<u8>> = get(&row, "input_beef")?;
-
-        // Try input_beef first
-        if let Some(beef_bytes) = input_beef {
-            if let Ok(beef) = Beef::from_binary(&beef_bytes) {
-                // Check if BEEF contains a merkle proof for this txid
-                if let Some(bump) = beef.find_bump_text(txid) {
-                    if let Some(beef_tx) = beef.find_txid_text(txid) {
-                        if let Some(raw) = beef_tx.raw_tx() {
-                            return Ok(Some(BeefTxData {
-                                raw_tx: raw.to_vec(),
-                                merkle_path: Some(bump.to_binary()?),
-                            }));
-                        }
-                    }
-                }
-
-                // No proof, but try to get raw tx from BEEF
-                if let Some(beef_tx) = beef.find_txid_text(txid) {
-                    if let Some(raw) = beef_tx.raw_tx() {
-                        return Ok(Some(BeefTxData {
-                            raw_tx: raw.to_vec(),
-                            merkle_path: None,
-                        }));
-                    }
-                }
-            }
+    let req_row = sqlx::query("SELECT raw_tx, input_beef FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let mut read = None;
+    if let Some(row) = &req_row {
+        if let Some(held) = carried(get(row, "input_beef")?, txid, &proof)? {
+            return Ok(Some(held));
         }
-
-        // Fall back to raw_tx
-        if let Some(raw_tx) = raw_tx {
-            return Ok(Some(BeefTxData {
-                raw_tx,
-                merkle_path: None,
-            }));
-        }
+        read = get(row, "raw_tx")?;
     }
+    if tx_row.is_none() && req_row.is_none() {
+        return Ok(None);
+    }
+    let held = bytes_of_on(&mut *conn, txid, read).await?;
+    Ok(held.map(|raw_tx| BeefTxData {
+        raw_tx,
+        merkle_path: proof,
+    }))
+}
 
-    Ok(None)
+/// `txid` as the bundle kept with a row of it carries it: its bytes, and
+/// `proof` or the bundle's own path of it. Its bytes are answered as they came:
+/// writing the parsed transaction again can change a script's.
+fn carried(
+    bundle: Option<Vec<u8>>,
+    txid: &str,
+    proof: &Option<Vec<u8>>,
+) -> Result<Option<BeefTxData>> {
+    let Some(beef) = bundle.and_then(|bytes| Beef::from_binary(&bytes).ok()) else {
+        return Ok(None);
+    };
+    let Some(raw) = beef.find_txid_text(txid).and_then(|tx| tx.raw_tx()) else {
+        return Ok(None);
+    };
+    let merkle_path = match (proof, beef.find_bump_text(txid)) {
+        (Some(path), _) => Some(path.clone()),
+        (None, Some(bump)) => Some(bump.to_binary()?),
+        (None, None) => None,
+    };
+    Ok(Some(BeefTxData {
+        raw_tx: raw.to_vec(),
+        merkle_path,
+    }))
 }
 
 /// Does this store hold `txid` as `failed`, with no row of it that is not?
