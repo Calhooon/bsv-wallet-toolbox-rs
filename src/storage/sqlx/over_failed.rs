@@ -311,8 +311,8 @@ impl StorageSqlx {
     /// `completed` is built on. The coins it held are asked after as every
     /// ended action's are (`ended_line`). One whose rows do not read is left,
     /// named in one warning, and the others have their turn. So they have where
-    /// an end cannot be written: that action stays whole, and the fault is
-    /// answered once the pass is over. A busy store ends the pass at once. The
+    /// an end cannot be written: that action stays whole, with what is built on
+    /// it, and the fault is answered once the pass is over. A busy store ends the pass at once. The
     /// next pass begins again.
     pub(super) async fn end_unsent_over_failed(
         &self,
@@ -322,8 +322,11 @@ impl StorageSqlx {
             .fetch_all(self.pool())
             .await?;
         let (mut count, mut left) = (0usize, Unreadable::default());
-        let mut fault = None;
+        let (mut fault, mut with_it) = (None, HashSet::new());
         for id in waiting {
+            if with_it.contains(&id) {
+                continue;
+            }
             let read = self.waits_over_failed(id).await;
             let Some(failed) = or_left(&mut left, id, read)? else {
                 continue;
@@ -331,7 +334,13 @@ impl StorageSqlx {
             match self.end_unsent(services, id, &failed, &mut left).await {
                 Ok(ended) => count = count.saturating_add(ended),
                 Err(busy @ Error::StoreBusy { .. }) => return Err(busy),
-                Err(why) => fault = fault.or(Some(why)),
+                Err(why) => {
+                    // What is built on it ends in its write, or not at all.
+                    let mut conn = self.pool().acquire().await?;
+                    let line = super::spends::built_on(&mut conn, &[id]).await?;
+                    with_it.extend(line.members.into_keys());
+                    fault = fault.or(Some(why));
+                }
             }
         }
         if let Some((actions, why)) = left.told() {
