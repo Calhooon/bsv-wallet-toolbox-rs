@@ -45,7 +45,7 @@ This module defines the monitor task system that runs periodic background operat
 |------|-------|---------|
 | `mod.rs` | 186 | Module root with `MonitorTask` trait, `TaskResult`, and `TaskType` enum (12 variants) |
 | `check_for_proofs.rs` | 165 | `CheckForProofsTask` - fetches merkle proofs for unconfirmed transactions |
-| `check_no_sends.rs` | 203 | `CheckNoSendsTask` - retrieves proofs for 'nosend' transactions |
+| `check_no_sends.rs` | 242 | `CheckNoSendsTask` - retrieves proofs for 'nosend' transactions |
 | `clock.rs` | 113 | `ClockTask` - tracks minute-level clock events |
 | `fail_abandoned.rs` | 91 | `FailAbandonedTask` - marks abandoned transactions as failed |
 | `monitor_call_history.rs` | 181 | `MonitorCallHistoryTask<V>` - generic service call statistics logger |
@@ -291,6 +291,7 @@ CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 3. For each transaction, checks for merkle proof via `get_merkle_path(txid, false)`
 4. If a proof is found: hands it to `storage.ingest_push_proof()`, which checks it and completes every row of the transaction whatever its status; counted only where it was taken
 5. If not found: logs debug, will retry on next daily cycle
+6. Keeps its turn (`storage.keep_task_run()`) at the first answer of a provider, or with nothing to ask; a run nobody answered is due again in an hour
 
 #### SendWaitingTask (send_waiting.rs)
 

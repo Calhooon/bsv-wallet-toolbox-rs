@@ -129,7 +129,7 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 | `purge_data()` | Monitor-level purge (no AuthId required), by the same rule |
 | `try_acquire_task_lock()` | Acquire distributed lock for multi-instance support (default: always acquires) |
 | `release_task_lock()` | Release a previously acquired task lock (default: no-op) |
-| `claim_task_run()` | Take the next run of a task that runs once in an interval however often its host restarts (`TaskTurn`; the daily `nosend` task alone asks). `StorageSqlx` keeps the last run in `monitor_state`, the manager asks its active store; the default and a remote store keep none |
+| `claim_task_run()`, `keep_task_run()` | Take the next run of a task that runs once in an interval however often its host restarts (`TaskTurn`; the daily `nosend` task alone asks): due again after `again`, an hour, unless the run is then kept, which it is at the first answer of a provider. `StorageSqlx` keeps the last run in `monitor_state`, the manager asks its active store; the default and a remote store keep none |
 | `update_proven_tx_req_status()` | Update proven_tx_req status (used by reorg task; default: logs warning) |
 
 This trait mirrors Go's `MonitoredStorage` interface and encapsulates the full logic for each operation: querying, calling external services, and updating records. Note that `review_status()` and `purge_data()` here are monitor-level variants that operate without an `AuthId`, unlike the per-user versions on `WalletStorageWriter`. The `try_acquire_task_lock` / `release_task_lock` methods enable multi-instance monitor support where only one daemon executes each task at a time; they default to single-instance mode (always acquire, no-op release).
