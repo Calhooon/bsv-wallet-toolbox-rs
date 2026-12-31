@@ -13,8 +13,21 @@ use super::super::abort_recovery::records_a_post;
 use super::super::competitor_proof::TakeRows;
 use super::super::post_record::PostStart;
 use super::super::recovery_records::carried_whole;
+use super::super::unread_bytes::{right_on, stored_on, Stored};
 use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
 use super::proof_requests::NOTE_PATH_PROVES_NOTHING;
+use crate::proof_leaf::hashes_to;
+
+/// Why a request is not sent, and the `what` of its note: its rows hold no
+/// transaction, or only another one's bytes.
+const NOT_ONE: (&str, &str) = (
+    "the stored bytes are not a transaction",
+    "storedBytesNotATransaction",
+);
+const ANOTHERS: (&str, &str) = (
+    "the stored bytes are another transaction's",
+    "storedBytesAnotherTransactions",
+);
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -475,45 +488,33 @@ impl StorageSqlx {
                     continue;
                 }
             };
-            // Get raw_tx for this proven_tx_req
-            let raw_tx = match &req.raw_tx {
-                Some(tx) if !tx.is_empty() => tx.clone(),
-                _ => {
-                    // Try to get from transaction table
-                    let row: Option<(Vec<u8>,)> = sqlx::query_as(
-                        "SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL",
-                    )
-                    .bind(&req.txid)
-                    .fetch_optional(self.pool())
-                    .await?;
-                    match row {
-                        Some((tx,)) => tx,
-                        None => {
-                            tracing::warn!("No raw_tx found for txid {}", req.txid);
-                            continue;
-                        }
-                    }
+            // Its own bytes are sent, from whichever row holds them. Where the
+            // rows hold only others it can never be sent, and ends here; where
+            // they hold none it waits.
+            let in_request = req.raw_tx.clone();
+            let held = match in_request.filter(|raw| hashes_to(raw, &req.txid)) {
+                Some(own) => Stored::Own(own),
+                None => {
+                    let mut conn = self.pool().acquire().await?;
+                    stored_on(&mut conn, &req.txid, None).await?
                 }
             };
-
-            // Bytes that are not a transaction can never be sent: another
-            // copy the store holds that hashes to the txid is sent in their
-            // place, and with none the request ends here.
-            let raw_tx = if Transaction::from_binary(&raw_tx).is_ok() {
-                raw_tx
-            } else {
-                let held = {
-                    let mut conn = self.pool().acquire().await?;
-                    super::super::abort_recovery::held_transaction_on(&mut conn, &req.txid).await?
-                };
-                match held {
-                    Some(tx) => tx.to_binary(),
-                    None => {
-                        let (result, line) = self.end_unreadable(&*services, req, now).await?;
-                        send_with_results.push(result);
-                        told.push(line);
-                        continue;
-                    }
+            let own = match held {
+                Stored::Own(raw_tx) if Transaction::from_binary(&raw_tx).is_ok() => Ok(raw_tx),
+                Stored::Anothers => Err(ANOTHERS),
+                Stored::Own(_) | Stored::NotOne => Err(NOT_ONE),
+                Stored::Nothing => {
+                    tracing::warn!("No raw_tx found for txid {}", req.txid);
+                    continue;
+                }
+            };
+            let raw_tx = match own {
+                Ok(raw_tx) => raw_tx,
+                Err(why) => {
+                    let (result, line) = self.end_unreadable(&*services, req, why, now).await?;
+                    send_with_results.push(result);
+                    told.push(line);
+                    continue;
                 }
             };
 
@@ -671,6 +672,9 @@ impl StorageSqlx {
                 .bind(req.proven_tx_req_id)
                 .execute(&mut *tx)
                 .await?;
+                if req.raw_tx.as_deref() != Some(raw_tx.as_slice()) {
+                    right_on(&mut tx, &req.txid, &raw_tx).await?;
+                }
                 commit(tx).await?;
             } else if let Some((PostStart::Refused(ended), _)) = start {
                 // No start is written.
@@ -959,8 +963,8 @@ impl StorageSqlx {
         }))
     }
 
-    /// `req` holds bytes that are not a transaction, and the store no other
-    /// copy: it can never be sent. It ends by the rule of a transaction that
+    /// `req`'s rows hold bytes that are not its transaction's (`why`), and the
+    /// store no other copy: it can never be sent. It ends by the rule of a transaction that
     /// never reached the network (`retire_undeliverable_tx`): one a status
     /// source holds is promoted; otherwise the request reads `invalid`, its
     /// transaction `failed`, and the inputs stay locked for the re-check.
@@ -971,13 +975,13 @@ impl StorageSqlx {
         &self,
         services: &dyn crate::services::WalletServices,
         req: &TableProvenTxReq,
+        (why, note): (&str, &str),
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(SendWithResult, String)> {
         use super::RetireOutcome;
         let retired = self
             .retire_undeliverable_txid(services, &req.txid, "invalid")
             .await;
-        let why = "the stored bytes are not a transaction";
         let (status, line) = match retired {
             Ok(Some(RetireOutcome::Alive)) => {
                 let line = format!("{}: {why}; a status source holds it", req.txid);
@@ -988,7 +992,7 @@ impl StorageSqlx {
                     &req.txid,
                     serde_json::json!({
                         "when": now.to_rfc3339(),
-                        "what": "storedBytesNotATransaction",
+                        "what": note,
                     }),
                 )
                 .await?;

@@ -328,3 +328,67 @@ fn path_of_two(first: &str, second: &str) -> MerklePath {
     )
     .unwrap()
 }
+
+/// Bytes just fetched for a transaction of 64 bytes whose proof row holds
+/// none, and that the store could not keep: its path proves nothing by the
+/// bytes in hand, so its parent is carried, and it carries no path.
+#[tokio::test]
+async fn bytes_in_hand_that_the_store_did_not_keep_judge_the_held_path() {
+    use crate::services::mock::{MockResponse, MockWalletServices};
+    for (len, proven) in [(64, false), (65, true)] {
+        for kept in [true, false] {
+            let (s, child, parent, raw) = store(len).await;
+            let mut statements = vec![
+                "UPDATE proven_txs SET raw_tx = x'' WHERE height = 850001",
+                "INSERT INTO proof_root_checks (txid, height, merkle_root, checked_at) \
+                 SELECT txid, height, merkle_root, datetime('now') FROM proven_txs",
+            ];
+            if !kept {
+                statements.push(
+                    "CREATE TRIGGER no_request BEFORE INSERT ON proven_tx_reqs \
+                     BEGIN SELECT RAISE(ABORT, 'not kept'); END",
+                );
+                statements.push(
+                    "CREATE TRIGGER no_bytes BEFORE UPDATE ON proven_txs \
+                     BEGIN SELECT RAISE(ABORT, 'not kept'); END",
+                );
+            }
+            for statement in statements {
+                sqlx::query(statement).execute(s.writer()).await.unwrap();
+            }
+            let answer = crate::services::GetRawTxResult {
+                name: "one".into(),
+                txid: child.clone(),
+                raw_tx: Some(raw),
+                error: None,
+                could_not_look: false,
+            };
+            let services = MockWalletServices::builder()
+                .get_raw_tx_response(MockResponse::Success(answer))
+                .build();
+            crate::storage::WalletStorageProvider::set_services(&s, std::sync::Arc::new(services));
+            let tracker = MockChainTracker::always_valid(HEIGHT + 100);
+            let mut beef = Beef::new();
+            let mut conn = s.pool().acquire().await.unwrap();
+            beef_bfs_walk(
+                &mut conn,
+                Some(s.writer()),
+                &mut beef,
+                &mut vec![(child.clone(), 0)],
+                &mut HashSet::new(),
+                Some(&s),
+                Some(&tracker as &dyn ChainTracker),
+            )
+            .await
+            .unwrap();
+            let entry = beef.find_txid(tid(&child)).unwrap();
+            assert_eq!(
+                entry.bump_index().is_some(),
+                proven,
+                "{len} bytes, kept {kept}"
+            );
+            let above = beef.find_txid(tid(&parent)).is_some();
+            assert_eq!(above, !proven, "{len} bytes, kept {kept}: its parent");
+        }
+    }
+}

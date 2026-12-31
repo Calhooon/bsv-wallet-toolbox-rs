@@ -64,13 +64,14 @@ async fn process_batch(seed: Option<[u8; 32]>, new_transaction: bool) -> Vec<Str
     let (storage, auth) = setup(seed).await;
     let mut handles = Vec::new();
     for index in 1..=2 {
-        let txid = format!("{index:064x}");
+        let raw = crate::proof_leaf::tx_of_len(65, index);
+        let txid = txid_of(&raw);
         let reference = format!("stored-{index}");
         sqlx::query("INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, txid, description) VALUES (?, 'nosend', ?, 1, 1, ?, 'seeded request')")
             .bind(auth.user_id).bind(&reference).bind(&txid)
             .execute(storage.writer()).await.unwrap();
         sqlx::query("INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef) VALUES (?, 'nosend', ?, ?)")
-            .bind(&txid).bind(vec![1u8]).bind(vec![1u8])
+            .bind(&txid).bind(raw).bind(vec![1u8])
             .execute(storage.writer()).await.unwrap();
         handles.push(txid);
     }

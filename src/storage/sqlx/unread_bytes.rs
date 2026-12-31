@@ -117,8 +117,32 @@ pub(crate) async fn bytes_of_on(
     txid: &str,
     read: Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>> {
+    Ok(match stored_on(conn, txid, read).await? {
+        Stored::Own(raw) => Some(raw),
+        Stored::Anothers | Stored::NotOne | Stored::Nothing => None,
+    })
+}
+
+/// What the rows of a txid hold where its bytes belong.
+pub(crate) enum Stored {
+    /// Its own bytes, in one row at least.
+    Own(Vec<u8>),
+    /// Not its own, and another transaction's in one row at least.
+    Anothers,
+    /// Bytes, and no transaction's.
+    NotOne,
+    /// No bytes in any row.
+    Nothing,
+}
+
+/// The same read ([`bytes_of_on`]), for a caller that must say why it has none.
+pub(crate) async fn stored_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    read: Option<Vec<u8>>,
+) -> Result<Stored> {
     if let Some(read) = read.filter(|raw| hashes_to(raw, txid)) {
-        return Ok(Some(read));
+        return Ok(Stored::Own(read));
     }
     let copies: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT raw_tx FROM proven_tx_reqs \
@@ -131,7 +155,35 @@ pub(crate) async fn bytes_of_on(
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(copies.into_iter().find(|raw| hashes_to(raw, txid)))
+    let mut others = Stored::Nothing;
+    for raw in copies {
+        if hashes_to(&raw, txid) {
+            return Ok(Stored::Own(raw));
+        }
+        if Transaction::from_binary(&raw).is_ok() {
+            others = Stored::Anothers;
+        } else if matches!(others, Stored::Nothing) {
+            others = Stored::NotOne;
+        }
+    }
+    Ok(others)
+}
+
+/// [`bytes_of_on`] in the caller's write, `read` the copy its row holds: where
+/// that is not the one answered, the wrong copies are written over.
+pub(crate) async fn bytes_righted_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    read: Vec<u8>,
+) -> Result<Option<Vec<u8>>> {
+    if hashes_to(&read, txid) {
+        return Ok(Some(read));
+    }
+    let own = bytes_of_on(conn, txid, None).await?;
+    if let Some(own) = &own {
+        right_on(conn, txid, own).await?;
+    }
+    Ok(own)
 }
 
 /// The transaction those bytes are ([`bytes_of_on`]).
