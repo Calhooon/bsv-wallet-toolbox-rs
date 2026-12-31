@@ -83,8 +83,9 @@ pub(crate) struct Settled {
 /// them (`spends::built_on`), and says afterwards that they have ended.
 ///
 /// Of a root: its row `failed`, its request stamped where that reads ended
-/// already, the record that it ended and `why` (`end_record`), and the mark of
-/// each coin it holds that a proof shows lost. Of each one ended
+/// already, the record that it ended and `why` (`end_record`), the mark of
+/// each coin it holds that a proof shows lost, and the end of the words by
+/// which services had it. Of each one ended
 /// with it: also its free outputs closed and its request `invalid`, one that
 /// reads `doubleSpend` or `completed` as it is. One that had ended before is
 /// written the same, but one a checked double spend ended: that proof's marks
@@ -198,6 +199,7 @@ pub(crate) async fn end_rows_on(
         }
     }
     super::contested_change::record_ended_with(conn, line, &all, now).await?;
+    end_words_of(conn, &all).await?;
 
     let txid_of = |id: &i64| line.members.get(id).and_then(|m| m.txid.clone());
     let txids = ended.dead.iter().filter_map(txid_of);
@@ -235,6 +237,25 @@ async fn stamp_ended_requests_on(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The words by which services had each of `ids`, ended, go with it
+/// (`broadcast_seen::end_words_on`), once no row of its txid stands.
+async fn end_words_of(conn: &mut SqliteConnection, ids: &[i64]) -> Result<()> {
+    let txids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT t.txid FROM json_each(?) j \
+         CROSS JOIN transactions t ON t.transaction_id = j.value \
+         WHERE t.txid <> '' AND NOT EXISTS (SELECT 1 FROM transactions s \
+           WHERE s.txid = t.txid AND s.status <> 'failed')",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    if txids.is_empty() {
+        return Ok(());
+    }
+    let txids: Vec<&str> = txids.iter().map(String::as_str).collect();
+    super::broadcast_seen::end_words_on(conn, &txids).await
 }
 
 /// The free outputs of `ids` closed and their requests ended, one while no row

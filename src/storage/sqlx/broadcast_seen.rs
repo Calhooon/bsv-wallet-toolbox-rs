@@ -38,7 +38,7 @@ pub const MIGRATION_002_BROADCAST_SEEN_NAME: &str = "002_broadcast_seen";
 /// `held`) reads every row, so a kept word counts as it did. What asks for the
 /// latest word of a service does not see it: [`BroadcastMemory`]'s records, by
 /// which a send leaves bytes out, and the re-ask schedule. The payment's end
-/// takes it away ([`SqlxBroadcastMemory::mark_rejected`]).
+/// takes it away, in the write that ends it ([`end_words_on`]).
 pub(crate) const KEPT_WORD: &str = "kept:";
 
 /// The SQL condition that `provider_expr` names no kept word ([`KEPT_WORD`]).
@@ -290,6 +290,33 @@ pub(crate) async fn record_broadcast_status_on(
     Ok(())
 }
 
+/// THE PAYMENTS `txids` HAVE ENDED, on the write that ends them: no row says any
+/// more that a service or a node has one. The words kept ([`KEPT_WORD`]) go,
+/// and every other row reads `rejected`, but for a `mined` one, which the
+/// ladder never lowers. A row that stays says that the payment was once out
+/// (`abort_recovery::never_posted_on`). One that is brought back starts with
+/// the words it then hears.
+pub(crate) async fn end_words_on(conn: &mut SqliteConnection, txids: &[&str]) -> Result<()> {
+    let txids = serde_json::to_string(txids)?;
+    sqlx::query(
+        "DELETE FROM broadcast_seen WHERE txid IN (SELECT value FROM json_each(?)) \
+         AND provider GLOB ? || '*'",
+    )
+    .bind(&txids)
+    .bind(KEPT_WORD)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
+         WHERE txid IN (SELECT value FROM json_each(?)) AND status NOT IN ('mined', 'rejected')",
+    )
+    .bind(BROADCAST_STATUS_REJECTED)
+    .bind(&txids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Forget the terminal `mined` rows of `txid`, on an open connection: THE
 /// ONE SANCTIONED DOWNGRADE of the ladder ([`ladder_step`] treats `mined` as
 /// terminal; a `seen` or `accepted` that a later word replaces is kept beside
@@ -429,26 +456,13 @@ impl SqlxBroadcastMemory {
         Ok(out)
     }
 
-    /// Every row for `txid` turns `rejected` (except `mined`), and the
-    /// network pseudo-provider gets a `rejected` row of its own so no
-    /// provider ever skips the txid again. The payment has ended: no word is
-    /// kept of it either (`KEPT_WORD`). The retire paths call this.
+    /// `end_words_on` of `txid`, and the network pseudo-provider gets a
+    /// `rejected` row of its own, so no provider ever skips the txid again.
+    /// The retire paths call this once the end is committed.
     pub async fn mark_rejected(&self, txid: &str) -> Result<()> {
         self.ensure_schema().await?;
         let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
-        sqlx::query("DELETE FROM broadcast_seen WHERE txid = ? AND provider GLOB ? || '*'")
-            .bind(txid)
-            .bind(KEPT_WORD)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
-             WHERE txid = ? AND status NOT IN ('mined', 'rejected')",
-        )
-        .bind(BROADCAST_STATUS_REJECTED)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
+        end_words_on(&mut tx, &[txid]).await?;
         record_broadcast_status_on(
             &mut tx,
             txid,
