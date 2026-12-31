@@ -801,8 +801,8 @@ host's retire are `failed` with `invalid`. The transitions, with who writes each
 | `failed` / `invalid`, `doubleSpend` | `unproven` / `unmined` | `un_fail` | the network knows the transaction |
 | (none) | `completed`; `unproven` / `unmined`; `sending` / `unsent` | `internalize_action` | a received transaction: its BUMP checked and stored; checked and deferred by the proof gate; no proof, held until a broadcaster takes it or a proof arrives (DECISIONS 29.1) |
 | `unproven` / any word but `unmined`, `callback`, `unconfirmed`, `completed` (a received transaction, `is_outgoing = 0`, no proof row, no `accepted`, `seen` or `mined` in `broadcast_seen`) | `sending` | migration 006 on `migrate()` and `make_available()` | a held receipt a store from 0.14.0-beta.8 or 0.14.0-beta.8.1 wrote `unproven` |
-| any / any | `completed` / `completed` | the funnel, `check_no_sends`, an Arcade MINED frame | a proof checked against the tracker, inside the gate; for a `failed` one, where the store holds bytes of it that hash to its txid (`proof_completion::complete_stored_on`, #942) |
-| `completed`, `unproven`, `nosend` | merged | `internalize_action` | a known txid: outputs not yet held added |
+| any / any | `completed` / `completed` | the funnel, `check_no_sends`, an Arcade MINED frame, `internalize_action` naming it | a proof checked against the tracker, inside the gate; for a `failed` one, where the store holds bytes of it that hash to its txid (`proof_completion::complete_stored_on`, #942) |
+| `completed`, `unproven`, `sending`, `nosend` | merged | `internalize_action` | a known txid with no such proof: outputs not yet held added; any other word is refused |
 
 | invariant | charter | test |
 |---|---|---|

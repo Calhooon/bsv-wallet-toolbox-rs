@@ -39,8 +39,8 @@
 //! - an action signed later is posted with the bytes of the transactions its
 //!   caller knows, and `signAction` answers what its own `returnTXIDOnly`
 //!   asks (#1025);
-//! - a received payment presented again with its checked proof is proven by
-//!   that call (without its proof stored, where the proof gate defers it: that
+//! - a payment the store holds, presented again with its checked proof, is
+//!   proven by that call whatever its status (without its proof stored, where the proof gate defers it: that
 //!   its root was checked is on record), and without its proof the status
 //!   sources are asked about it while no node's word of it is on record;
 //! - a received payment is taken on the word of a node, and on a broadcaster's
@@ -1400,7 +1400,8 @@ const NAMED: &[(&str, &str)] = &[
     (": a refusal", "the store holds no transaction of the txid"),
     (
         ": received proven",
-        "a received payment presented again with its checked proof is proven by that call",
+        "a payment the store holds, presented again with its checked proof, is proven by that \
+         call, whatever its status",
     ),
     (": received", NODE_WORD),
     (": its proof's block gone", PROOF_GONE),

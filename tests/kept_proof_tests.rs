@@ -271,3 +271,78 @@ async fn a_later_payment_kept_by_its_caller_is_aborted_by_them() {
     assert_ne!(s.holder(&s.a).await, "free");
     assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]));
 }
+
+/// `internalizeAction` naming T, which failed: with a proof this store has
+/// checked it is taken; with no proof, or one of a block that has not aged, it is
+/// refused by its status and no row changes.
+#[tokio::test]
+async fn internalize_action_takes_a_failed_payment_on_a_checked_proof_alone() {
+    for request in ["nosend", "invalid", "none"] {
+        let s = scene().await;
+        s.reads("failed", request).await;
+        let before = rows(&s).await;
+
+        let mut bare = Beef::new();
+        let mined = bare.merge_bump(mined_net::path(&s.a, HEIGHT + 1));
+        let a: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
+            .bind(&s.a)
+            .fetch_one(s.store.pool())
+            .await
+            .unwrap();
+        bare.merge_raw_tx(a, Some(mined)).unwrap();
+        bare.merge_raw_tx(s.raw.clone(), None).unwrap();
+        assert_eq!(s.internalized_by(bare).await, "refused by its status");
+        assert_eq!(rows(&s).await, before);
+
+        let gate = |height| MonitorStorage::set_max_acceptable_proof_height(&s.store, height);
+        gate(HEIGHT - 1).await.unwrap();
+        assert_eq!(s.internalized().await, "refused by its status");
+        assert_eq!(rows(&s).await, before);
+
+        gate(HEIGHT).await.unwrap();
+        assert_eq!(s.internalized().await, "accepted");
+        assert_eq!(word(&s.store, &s.t).await, "completed");
+        assert_eq!(coin(&s.store, &s.a).await, (false, Some(s.t.clone())));
+        assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]));
+        let once = rows(&s).await;
+        assert_eq!(s.internalized().await, "accepted");
+        assert_eq!(rows(&s).await, once, "a second time changes nothing");
+    }
+}
+
+/// A received payment that failed here, presented again with its checked proof,
+/// is counted once.
+#[tokio::test]
+async fn internalize_action_takes_a_received_payment_that_failed_here() {
+    let s = scene().await;
+    let spent = "UPDATE outputs SET spendable = 0 WHERE txid = ?";
+    sql(&s.store, spent, &s.b).await;
+    let unlinked = "UPDATE transactions SET status = 'failed', proven_tx_id = NULL WHERE txid = ?";
+    sql(&s.store, unlinked, &s.b).await;
+    let (sender, raw): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT o.sender_identity_key, p.raw_tx FROM outputs o \
+         JOIN proven_txs p ON p.txid = o.txid WHERE o.txid = ?",
+    )
+    .bind(&s.b)
+    .fetch_one(s.store.pool())
+    .await
+    .unwrap();
+    assert!(!listed(&s.w).await.contains(&s.b));
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(mined_net::path(&s.b, HEIGHT + 2));
+    beef.merge_raw_tx(raw, Some(bump)).unwrap();
+    let args = InternalizeActionArgs {
+        tx: beef
+            .to_binary_atomic(bsv_rs::Txid::from_hex(&s.b).unwrap())
+            .unwrap(),
+        outputs: vec![common::payment(0, PREFIX, SUFFIXES[1], &sender)],
+        description: "a payment in".into(),
+        labels: None,
+        seek_permission: None,
+    };
+    let balance = s.w.balance().await.unwrap().total;
+    assert!(s.w.internalize_action(args, APP).await.unwrap().accepted);
+    assert_eq!(word(&s.store, &s.b).await, "completed");
+    assert_eq!(s.holder(&s.b).await, "free");
+    assert_eq!(s.w.balance().await.unwrap().total, balance + 9500);
+}

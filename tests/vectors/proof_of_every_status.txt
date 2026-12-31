@@ -164,103 +164,39 @@ L unproven [nosend invalid doubleSpend unfail unmined]: T completed/completed, c
 L unproven [none]: T completed/none, change counted, A L | L unproven/unmined, change open and not counted, B L
     then T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free
 ## internalize
-failed [nosend]: refused by its status; T failed/nosend, change open and not counted, A free
-failed [invalid]: refused by its status; T failed/invalid, change open and not counted, A free
-failed [doubleSpend]: refused by its status; T failed/doubleSpend, change open and not counted, A free
-failed [unfail]: refused by its status; T failed/unfail, change open and not counted, A free
-failed [unmined]: refused by its status; T failed/unmined, change open and not counted, A free
-failed [none]: refused by its status; T failed/none, change open and not counted, A free
-nosend [nosend]: accepted; T completed/completed, change counted, A T, offered
-nosend [invalid]: accepted; T completed/invalid, change counted, A T, offered
-nosend [doubleSpend]: accepted; T completed/doubleSpend, change counted, A T, offered
-nosend [unfail]: accepted; T completed/unfail, change counted, A T, offered
-nosend [unmined]: accepted; T completed/unmined, change counted, A T, offered
+failed [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+failed [none]: accepted; T completed/none, change counted, A T, offered
+nosend [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
 nosend [none]: accepted; T completed/none, change counted, A T, offered
-unsigned [nosend]: refused by its status; T unsigned/nosend, change open and not counted, A T
-unsigned [invalid]: refused by its status; T unsigned/invalid, change open and not counted, A T
-unsigned [doubleSpend]: refused by its status; T unsigned/doubleSpend, change open and not counted, A T
-unsigned [unfail]: refused by its status; T unsigned/unfail, change open and not counted, A T
-unsigned [unmined]: refused by its status; T unsigned/unmined, change open and not counted, A T
-unsigned [none]: refused by its status; T unsigned/none, change open and not counted, A T
-unprocessed [nosend]: refused by its status; T unprocessed/nosend, change open and not counted, A T
-unprocessed [invalid]: refused by its status; T unprocessed/invalid, change open and not counted, A T
-unprocessed [doubleSpend]: refused by its status; T unprocessed/doubleSpend, change open and not counted, A T
-unprocessed [unfail]: refused by its status; T unprocessed/unfail, change open and not counted, A T
-unprocessed [unmined]: refused by its status; T unprocessed/unmined, change open and not counted, A T
-unprocessed [none]: refused by its status; T unprocessed/none, change open and not counted, A T
-sending [nosend]: accepted; T sending/nosend, change counted, A T
-sending [invalid]: accepted; T sending/invalid, change counted, A T
-sending [doubleSpend]: accepted; T sending/doubleSpend, change counted, A T
-sending [unfail]: accepted; T sending/unfail, change counted, A T
-sending [unmined]: accepted; T sending/unmined, change counted, A T
-sending [none]: accepted; T sending/none, change counted, A T
-unproven [nosend]: accepted; T unproven/nosend, change counted, A T, offered
-unproven [invalid]: accepted; T unproven/invalid, change counted, A T, offered
-unproven [doubleSpend]: accepted; T unproven/doubleSpend, change counted, A T, offered
-unproven [unfail]: accepted; T unproven/unfail, change counted, A T, offered
-unproven [unmined]: accepted; T unproven/unmined, change counted, A T, offered
-unproven [none]: accepted; T unproven/none, change counted, A T, offered
-nonfinal [nosend]: refused by its status; T nonfinal/nosend, change open and not counted, A T
-nonfinal [invalid]: refused by its status; T nonfinal/invalid, change open and not counted, A T
-nonfinal [doubleSpend]: refused by its status; T nonfinal/doubleSpend, change open and not counted, A T
-nonfinal [unfail]: refused by its status; T nonfinal/unfail, change open and not counted, A T
-nonfinal [unmined]: refused by its status; T nonfinal/unmined, change open and not counted, A T
-nonfinal [none]: refused by its status; T nonfinal/none, change open and not counted, A T
-unfail [nosend]: refused by its status; T unfail/nosend, change open and not counted, A T
-unfail [invalid]: refused by its status; T unfail/invalid, change open and not counted, A T
-unfail [doubleSpend]: refused by its status; T unfail/doubleSpend, change open and not counted, A T
-unfail [unfail]: refused by its status; T unfail/unfail, change open and not counted, A T
-unfail [unmined]: refused by its status; T unfail/unmined, change open and not counted, A T
-unfail [none]: refused by its status; T unfail/none, change open and not counted, A T
+unsigned [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+unsigned [none]: accepted; T completed/none, change counted, A T, offered
+unprocessed [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+unprocessed [none]: accepted; T completed/none, change counted, A T, offered
+sending [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+sending [none]: accepted; T completed/none, change counted, A T, offered
+unproven [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+unproven [none]: accepted; T completed/none, change counted, A T, offered
+nonfinal [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+nonfinal [none]: accepted; T completed/none, change counted, A T, offered
+unfail [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A T, offered
+unfail [none]: accepted; T completed/none, change counted, A T, offered
 ## internalize, a later payment
-L unsigned [nosend]: refused by its status; T failed/nosend, change open and not counted, A L | L unsigned/none, change none, B L
-    then T failed/nosend, change open and not counted, A free | L failed/none, change none, B free
-L unsigned [invalid]: refused by its status; T failed/invalid, change open and not counted, A L | L unsigned/none, change none, B L
+L unsigned [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A L | L unsigned/none, change none, B L
     then T completed/completed, change counted, A T | L failed/none, change none, B free
-L unsigned [doubleSpend]: refused by its status; T failed/doubleSpend, change open and not counted, A L | L unsigned/none, change none, B L
-    then T failed/doubleSpend, change closed, A T | L failed/none, change none, B free
-L unsigned [unfail]: refused by its status; T failed/unfail, change open and not counted, A L | L unsigned/none, change none, B L
-    then T completed/completed, change counted, A T | L failed/none, change none, B free
-L unsigned [unmined]: refused by its status; T failed/unmined, change open and not counted, A L | L unsigned/none, change none, B L
-    then T completed/completed, change counted, A T | L failed/none, change none, B free
-L unsigned [none]: refused by its status; T failed/none, change open and not counted, A L | L unsigned/none, change none, B L
-    then T failed/none, change closed, A free | L failed/none, change none, B free
-L nosend [nosend]: refused by its status; T failed/nosend, change open and not counted, A L | L nosend/nosend, change counted, B L
-    then T failed/nosend, change open and not counted, A L | L nosend/nosend, change counted, B L
-L nosend [invalid]: refused by its status; T failed/invalid, change open and not counted, A L | L nosend/nosend, change counted, B L
+L unsigned [none]: accepted; T completed/none, change counted, A L | L unsigned/none, change none, B L
+    then T completed/none, change counted, A T | L failed/none, change none, B free
+L nosend [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A L | L nosend/nosend, change open and not counted, B L
     then T completed/completed, change counted, A L | L nosend/nosend, change open and not counted, B L
-L nosend [doubleSpend]: refused by its status; T failed/doubleSpend, change open and not counted, A L | L nosend/nosend, change counted, B L
-    then T completed/completed, change counted, A L | L nosend/nosend, change open and not counted, B L
-L nosend [unfail]: refused by its status; T failed/unfail, change open and not counted, A L | L nosend/nosend, change counted, B L
-    then T completed/completed, change counted, A L | L nosend/nosend, change open and not counted, B L
-L nosend [unmined]: refused by its status; T failed/unmined, change open and not counted, A L | L nosend/nosend, change counted, B L
-    then T completed/completed, change counted, A L | L nosend/nosend, change open and not counted, B L
-L nosend [none]: refused by its status; T failed/none, change open and not counted, A L | L nosend/nosend, change counted, B L
-    then T failed/none, change closed, A L | L nosend/nosend, change counted, B L
-L sending [nosend]: refused by its status; T failed/nosend, change open and not counted, A L | L sending/unsent, change counted, B L
-    then T failed/nosend, change open and not counted, A L | L failed/doubleSpend, change closed, B free
-L sending [invalid]: refused by its status; T failed/invalid, change open and not counted, A L | L sending/unsent, change counted, B L
+L nosend [none]: accepted; T completed/none, change counted, A L | L nosend/nosend, change open and not counted, B L
+    then T completed/none, change counted, A L | L nosend/nosend, change open and not counted, B L
+L sending [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A L | L sending/unsent, change open and not counted, B L
     then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L sending [doubleSpend]: refused by its status; T failed/doubleSpend, change open and not counted, A L | L sending/unsent, change counted, B L
+L sending [none]: accepted; T completed/none, change counted, A L | L sending/unsent, change open and not counted, B L
+    then T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free
+L unproven [nosend invalid doubleSpend unfail unmined]: accepted; T completed/completed, change counted, A L | L unproven/unmined, change open and not counted, B L
     then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L sending [unfail]: refused by its status; T failed/unfail, change open and not counted, A L | L sending/unsent, change counted, B L
-    then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L sending [unmined]: refused by its status; T failed/unmined, change open and not counted, A L | L sending/unsent, change counted, B L
-    then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L sending [none]: refused by its status; T failed/none, change open and not counted, A L | L sending/unsent, change counted, B L
-    then T failed/none, change closed, A L | L failed/doubleSpend, change closed, B free
-L unproven [nosend]: refused by its status; T failed/nosend, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T failed/nosend, change open and not counted, A L | L failed/doubleSpend, change closed, B free
-L unproven [invalid]: refused by its status; T failed/invalid, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L unproven [doubleSpend]: refused by its status; T failed/doubleSpend, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L unproven [unfail]: refused by its status; T failed/unfail, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L unproven [unmined]: refused by its status; T failed/unmined, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L unproven [none]: refused by its status; T failed/none, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T failed/none, change closed, A L | L failed/doubleSpend, change closed, B free
+L unproven [none]: accepted; T completed/none, change counted, A L | L unproven/unmined, change open and not counted, B L
+    then T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free
 ## two days
 failed [nosend invalid doubleSpend unfail unmined]: T completed/completed, change counted, A T, offered
 failed [none]: T failed/none, change closed, A free
