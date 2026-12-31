@@ -47,6 +47,8 @@
 //!   receipt of its bytes it is held, and answered so;
 //! - a received payment whose proof is taken back is counted or held on what
 //!   else is known of it;
+//! - a payment of the wallet's own whose checked proof is taken back keeps a
+//!   node's word of it, that a block held it;
 //! - the purge leaves the request of a failed payment that the unfail pass asks
 //!   about (#1097);
 //! - a proof taken back leaves the bytes of its transaction in `spenders`,
@@ -1403,7 +1405,7 @@ const KEPT_TO_ASK: &str =
     "the purge leaves the request of a failed payment the unfail pass asks about";
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
 const PROOF_GONE: &str =
-    "a received payment whose proof is taken back reads what else is known of it";
+    "a payment whose checked proof is taken back keeps that a block held it, a received one reads by it";
 const LAST_COPY: &str =
     "the bytes of a transaction whose proof is taken back are kept where no other copy is";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";

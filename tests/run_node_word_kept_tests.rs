@@ -968,55 +968,57 @@ async fn a_block_leaves(kind: Kind) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn scene_4_own_posted_a_block_that_leaves_takes_the_mined_words_and_keeps_none() {
+async fn scene_4_own_posted_a_block_that_leaves_is_kept_as_a_word_and_the_payment_is_offered_again()
+{
     told(&a_block_leaves(OwnPosted).await, &[
         "Seen: proven: [ArcadeV2=seen chain=mined] node 1 taken 1, completed/completed; balance 8477, offered",
         "  abort refused, coin held",
-        "  the block left: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  the block left: [ArcadeV2=seen replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
-        "  reviewed: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
-        "  a pass (asked 1, posts 1): [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  reviewed: [ArcadeV2=seen replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  a pass (asked 1, posts 1): [ArcadeV2=seen replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
         "Seen, then MINED pushed by A: proven: [ArcadeV2=mined chain=mined] node 1 taken 1, completed/completed; balance 8477, offered",
         "  abort refused, coin held",
-        "  the block left: [] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  the block left: [replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
-        "  reviewed: [] node 0 taken 0, unproven/unmined; balance 8477, offered",
-        "  a pass (asked 1, posts 1): [] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  reviewed: [replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  a pass (asked 1, posts 1): [replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
         "Accepted: proven: [ArcadeV2=accepted chain=mined] node 1 taken 1, completed/completed; balance 8477, offered",
         "  abort refused, coin held",
-        "  the block left: [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  the block left: [ArcadeV2=accepted replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
-        "  reviewed: [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; balance 8477, offered",
-        "  a pass (asked 1, posts 1): [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  reviewed: [ArcadeV2=accepted replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  a pass (asked 1, posts 1): [ArcadeV2=accepted replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
     ]);
 }
 
 #[tokio::test]
-async fn scene_4_own_memory_alone_a_block_that_leaves_takes_the_mined_words_and_keeps_none() {
+async fn scene_4_own_memory_alone_a_block_that_leaves_is_kept_as_a_word_and_the_payment_is_offered_again(
+) {
     told(&a_block_leaves(OwnMemoryAlone).await, &[
         "Seen: proven: [ArcadeV2=seen chain=mined] node 1 taken 1, completed/completed; balance 8477, offered",
         "  abort refused, coin held",
-        "  the block left: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  the block left: [ArcadeV2=seen replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
-        "  reviewed: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
-        "  a pass (asked 1, posts 1): [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  reviewed: [ArcadeV2=seen replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  a pass (asked 1, posts 1): [ArcadeV2=seen replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
         "Seen, then MINED pushed by A: proven: [ArcadeV2=mined chain=mined] node 1 taken 1, completed/completed; balance 8477, offered",
         "  abort refused, coin held",
-        "  the block left: [] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  the block left: [replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
-        "  reviewed: [] node 0 taken 0, unproven/unmined; balance 8477, offered",
-        "  a pass (asked 1, posts 1): [] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  reviewed: [replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  a pass (asked 1, posts 1): [replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
         "Accepted: proven: [ArcadeV2=accepted chain=mined] node 1 taken 1, completed/completed; balance 8477, offered",
         "  abort refused, coin held",
-        "  the block left: [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  the block left: [ArcadeV2=accepted replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
-        "  reviewed: [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; balance 8477, offered",
-        "  a pass (asked 1, posts 1): [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; balance 8477, offered",
+        "  reviewed: [ArcadeV2=accepted replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
+        "  a pass (asked 1, posts 1): [ArcadeV2=accepted replaced-block=seen] node 1 taken 1, unproven/unmined; balance 8477, offered",
         "  abort refused, coin held",
     ]);
 }

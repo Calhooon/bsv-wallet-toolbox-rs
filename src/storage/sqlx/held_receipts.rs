@@ -437,8 +437,9 @@ pub(crate) async fn refuse_unreachable(
 
 /// THE PROOF OF `txid` IS TAKEN BACK. A block that held a payment and then
 /// stopped standing is a node's word of it still: a reorganisation takes no
-/// honest payment out of a balance. So where the proof had been checked and
-/// the store holds a received row of the txid, that word is kept: `seen`, by
+/// honest payment out of a balance, and gives back no coin of one the wallet
+/// sent. So where the proof had been checked and the store holds a row of the
+/// txid, received or its own, that word is kept: `seen`, by
 /// [`REPLACED_BLOCK`]. From a proof nobody checked nothing is known, and
 /// nothing is kept. Called ahead of the write that removes the proof and its
 /// check; [`settle_received_on`] follows it. The word keeps the time of the
@@ -453,7 +454,7 @@ pub(crate) async fn keep_block_word_on(conn: &mut SqliteConnection, txid: &str) 
         note_confiscation_on(conn, txid).await?;
     }
     let sql = format!(
-        "SELECT {} AND EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND is_outgoing = 0)",
+        "SELECT {} AND EXISTS (SELECT 1 FROM transactions WHERE txid = ?1)",
         checked_proof_condition("?1")
     );
     let held_by_a_block: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))

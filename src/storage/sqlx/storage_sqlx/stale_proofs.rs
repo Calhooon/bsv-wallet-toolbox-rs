@@ -99,8 +99,8 @@ impl ProofRow {
 /// 3. `broadcast_seen`: the terminal `mined` rows are forgotten
 ///    ([`super::broadcast_seen::forget_mined_on`], the one sanctioned
 ///    downgrade), so reduced sends carry the transaction again. Of a checked
-///    proof of a received payment the store keeps that a block held it, under
-///    a name no send reads (`held_receipts::keep_block_word_on`).
+///    proof the store keeps that a block held the payment, received or the
+///    wallet's own, a node's word of it under a name no send reads (`held_receipts::keep_block_word_on`).
 /// 4. the `proven_txs` row is deleted, and the received rows of the txid read
 ///    `unproven` or, held, `sending`, by the one definition
 ///    (`held_receipts::settle_received_on`).
@@ -253,7 +253,7 @@ async fn remove_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Res
 
 /// Forget the mined memory of `txid` (the one sanctioned downgrade), then
 /// delete its proof row, whose links are cleared, and its root-check record.
-/// What the proof said of a post, and that a block held a received payment,
+/// What the proof said of a post, and that a block held the payment,
 /// is recorded first; the received rows are then written by what is left
 /// ([`settle_received_on`]). The one step of every demotion that ends a proof.
 /// Returns how many memory rows were forgotten.
