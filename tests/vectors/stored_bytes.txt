@@ -32,19 +32,17 @@ Nothing Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is in
 Nothing Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
 Nothing Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
 Nothing MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
-Nothing Named: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input N — BEEF will be incomplete
+Nothing Named: InvalidParameter, Validation error: inputs[0]: the bytes of transaction N are not stored: inputBEEF may carry them
 Nothing Brought: built of N
-Nothing ByTxid, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released
-Nothing ByTxid, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released LEFT [1, 1, 0] rows
+Nothing ByTxid: InvalidParameter, Validation error: inputs[0]: the bytes of transaction N are not stored: inputBEEF may carry them
 Anothers Pick: built of G
 Anothers Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
 Anothers Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
 Anothers Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
 Anothers MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
-Anothers Named: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input N — BEEF will be incomplete
+Anothers Named: InvalidParameter, Validation error: inputs[0]: the bytes of transaction N are not stored: inputBEEF may carry them
 Anothers Brought: built of N
-Anothers ByTxid, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released
-Anothers ByTxid, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released LEFT [1, 1, 0] rows
+Anothers ByTxid: InvalidParameter, Validation error: inputs[0]: the bytes of transaction N are not stored: inputBEEF may carry them
 OwnInOneRow Pick: built of X+G
 OwnInOneRow Only: built of X
 OwnInOneRow Both: built of X+G
