@@ -190,6 +190,28 @@ async fn a_host_that_restarts_each_hour_loses_no_turn_to_providers_that_are_down
     assert_eq!(down_for(51, true).await, (vec![51], Some(51)));
 }
 
+/// A monitor stopped while its daily run waits for an answer, and another
+/// started over the same open store: the run is taken up within the hour, not
+/// when the lock of the one that was stopped is over, two days on.
+#[tokio::test]
+async fn a_monitor_stopped_in_its_daily_run_leaves_the_next_one_its_turn() {
+    let s = failed(true).await;
+    let clock = Clock::stopped();
+    s.net.answers_nothing(true);
+    let host = started(&s).await;
+    clock.later(&s, 6 * MINUTE).await;
+    assert_eq!(s.net.waiting(), 1, "in the middle of its run");
+    host.stop().await.unwrap();
+    s.net.answers_nothing(false);
+    let next = started(&s).await;
+    for _ in 0..5 {
+        clock.later(&s, 15 * MINUTE).await;
+    }
+    assert_eq!(s.net.asked(&s.t), 1);
+    assert_eq!(word(&s.store, &s.t).await, "completed");
+    next.stop().await.unwrap();
+}
+
 /// The hours of the next 50 in which `host`, never stopped, asked for T's
 /// proof; no run of its task failed or told of an error.
 async fn left_up<S: MonitorStorage + 'static>(

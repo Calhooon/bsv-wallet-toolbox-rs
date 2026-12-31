@@ -455,15 +455,26 @@ where
 
     /// Stop the monitor daemon.
     ///
-    /// This cancels all running background tasks.
+    /// This cancels all running background tasks, waits until each is over and
+    /// lets go of the locks they held, so a monitor started over the same store
+    /// after it takes up a run that was cut short.
     pub async fn stop(&self) -> Result<()> {
         if !self.running.swap(false, Ordering::SeqCst) {
             return Ok(()); // Already stopped
         }
 
         let mut handles = self.task_handles.write().await;
-        for (_, handle) in handles.drain() {
+        for handle in handles.values() {
             handle.abort();
+        }
+        for (task, handle) in handles.drain() {
+            // Cancelled, which is what was asked of it.
+            let _ = handle.await;
+            let task = task.as_str();
+            let released = self.storage.release_task_lock(task, &self.instance_id);
+            if let Err(e) = released.await {
+                tracing::warn!(task, error = %e, "Failed to release task lock");
+            }
         }
 
         Ok(())
