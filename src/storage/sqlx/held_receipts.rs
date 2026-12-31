@@ -45,6 +45,11 @@ use bsv_rs::transaction::Transaction;
 /// holds it, or a block does.
 const NODE_WORDS: &str = "'seen', 'mined'";
 
+/// The `broadcast_seen` words that say a service has the transaction
+/// (`BroadcastStatus::says_it_is_held`): [`NODE_WORDS`], and a broadcaster's
+/// take. Read of every row, a kept word's too (`broadcast_seen::KEPT_WORD`).
+pub(crate) const HELD_WORDS: &str = "'accepted', 'seen', 'mined'";
+
 /// Who said, in `broadcast_seen`, that a block held a payment and left the
 /// chain since ([`keep_block_word_on`]). No broadcaster has this name and it
 /// is none of the network's: a send reads the rows of the provider it goes to

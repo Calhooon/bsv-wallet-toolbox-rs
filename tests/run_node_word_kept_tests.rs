@@ -545,47 +545,49 @@ async fn same_service(kind: Kind) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn scene_1_own_posted_a_later_word_replaces_the_first_and_the_abort_stays_refused() {
+async fn scene_1_own_posted_the_first_word_is_kept_beside_a_later_one_and_the_abort_stays_refused()
+{
     told(&same_service(OwnPosted).await, &[
         "Seen: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
-        "Seen, Refusal: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Seen, RefusalPushed: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Seen, DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Seen, DoubleSpendPushed: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Seen, Unknown: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; abort refused, coin held",
+        "Seen, Refusal: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
+        "Seen, RefusalPushed: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
+        "Seen, DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
+        "Seen, DoubleSpendPushed: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
+        "Seen, Unknown: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
         "Seen, UnknownPushed: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; abort refused, coin held",
         "Accepted: [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Accepted, Refusal: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Accepted, RefusalPushed: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Accepted, DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Accepted, DoubleSpendPushed: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; abort refused, coin held",
-        "Accepted, Unknown: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; abort refused, coin held",
+        "Accepted, Refusal: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
+        "Accepted, RefusalPushed: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
+        "Accepted, DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
+        "Accepted, DoubleSpendPushed: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
+        "Accepted, Unknown: [ArcadeV2=unknown kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
         "Accepted, UnknownPushed: [ArcadeV2=accepted] node 0 taken 0, unproven/unmined; abort refused, coin held",
     ]);
 }
 
 #[tokio::test]
-async fn scene_1_own_memory_alone_a_later_word_replaces_the_first_and_the_abort_is_granted() {
+async fn scene_1_own_memory_alone_the_first_word_is_kept_beside_a_later_one_and_the_abort_stays_refused(
+) {
     told(&same_service(OwnMemoryAlone).await, &[
         "Seen: [ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
-        "Seen, Refusal: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Seen, RefusalPushed: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Seen, DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Seen, DoubleSpendPushed: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Seen, Unknown: [ArcadeV2=unknown] node 0 taken 0, sending/unsent; abort granted, coin free",
+        "Seen, Refusal: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
+        "Seen, RefusalPushed: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
+        "Seen, DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
+        "Seen, DoubleSpendPushed: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
+        "Seen, Unknown: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
         "Seen, UnknownPushed: [ArcadeV2=seen] node 1 taken 1, sending/unsent; abort refused, coin held",
         "Accepted: [ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
-        "Accepted, Refusal: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Accepted, RefusalPushed: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Accepted, DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Accepted, DoubleSpendPushed: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; abort granted, coin free",
-        "Accepted, Unknown: [ArcadeV2=unknown] node 0 taken 0, sending/unsent; abort granted, coin free",
+        "Accepted, Refusal: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
+        "Accepted, RefusalPushed: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
+        "Accepted, DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
+        "Accepted, DoubleSpendPushed: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
+        "Accepted, Unknown: [ArcadeV2=unknown kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
         "Accepted, UnknownPushed: [ArcadeV2=accepted] node 0 taken 0, sending/unsent; abort refused, coin held",
     ]);
 }
 
 #[tokio::test]
-async fn scene_1_received_a_later_word_replaces_seen_and_the_coin_is_counted_and_not_offered() {
+async fn scene_1_received_seen_is_kept_beside_a_later_word_and_the_coin_stays_offered() {
     let mut read = Vec::new();
     for first in [Seen, Accepted] {
         let scene = Scene::new(Received, first).await;
@@ -607,51 +609,51 @@ async fn scene_1_received_a_later_word_replaces_seen_and_the_coin_is_counted_and
     }
     told(&read, &[
         "Seen: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Seen, Refusal: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  reviewed: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Seen, RefusalPushed: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  reviewed: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Seen, DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  reviewed: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Seen, DoubleSpendPushed: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  reviewed: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Seen, Unknown: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  reviewed: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; balance 4500, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=unknown chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Seen, Refusal: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  reviewed: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Seen, RefusalPushed: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  reviewed: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Seen, DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  reviewed: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Seen, DoubleSpendPushed: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  reviewed: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Seen, Unknown: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  reviewed: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "Seen, UnknownPushed: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "  reviewed: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "  a pass, sources say unknown (asked 1, posts 0): [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "Accepted: [ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "Accepted, Refusal: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  reviewed: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=rejected] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Accepted, RefusalPushed: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  reviewed: [ArcadeV2=rejected] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=rejected] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Accepted, DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  reviewed: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Accepted, DoubleSpendPushed: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  reviewed: [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=doubleSpend] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
-        "Accepted, Unknown: [ArcadeV2=unknown] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  reviewed: [ArcadeV2=unknown] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=unknown] node 0 taken 0, sending/unsent; balance 0, not offered",
-        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=unknown chain=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Accepted, Refusal: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  reviewed: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected chain=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Accepted, RefusalPushed: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  reviewed: [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=rejected chain=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Accepted, DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  reviewed: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend chain=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Accepted, DoubleSpendPushed: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  reviewed: [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=doubleSpend kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=doubleSpend chain=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined; balance 4500, offered",
+        "Accepted, Unknown: [ArcadeV2=unknown kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  reviewed: [ArcadeV2=unknown kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=unknown kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
+        "  a pass, sources say known (asked 1, posts 0): [ArcadeV2=unknown chain=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "Accepted, UnknownPushed: [ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
         "  reviewed: [ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
         "  a pass, sources say unknown (asked 1, posts 1): [ArcadeV2=accepted] node 0 taken 0, sending/unsent; balance 0, not offered",
@@ -660,7 +662,7 @@ async fn scene_1_received_a_later_word_replaces_seen_and_the_coin_is_counted_and
 }
 
 #[tokio::test]
-async fn scene_1_received_a_coin_already_spent_stays_as_it_is_when_the_word_is_replaced() {
+async fn scene_1_received_a_coin_already_spent_stays_as_it_is_when_a_later_word_comes() {
     let mut read = Vec::new();
     for later in [Later::Refusal, Later::DoubleSpend, Later::Unknown] {
         let scene = Scene::new(Received, Seen).await;
@@ -695,17 +697,17 @@ async fn scene_1_received_a_coin_already_spent_stays_as_it_is_when_the_word_is_r
     }
     told(&read, &[
         "spent: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477",
-        "Refusal: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
-        "  reviewed: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
-        "  a pass (asked 1, posts 0): [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "Refusal: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "  reviewed: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "  a pass (asked 1, posts 0): [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
         "spent: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477",
-        "DoubleSpend: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
-        "  reviewed: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
-        "  a pass (asked 1, posts 0): [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "DoubleSpend: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "  reviewed: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "  a pass (asked 1, posts 0): [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
         "spent: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477",
-        "Unknown: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
-        "  reviewed: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
-        "  a pass (asked 1, posts 0): [ArcadeV2=unknown] node 0 taken 0, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "Unknown: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "  reviewed: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
+        "  a pass (asked 1, posts 0): [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; coin spent by the action, spendable 0, action unproven; balance 3477; change offered",
     ]);
 }
 
@@ -814,12 +816,12 @@ async fn scene_2_the_read_of_a_payment_by_its_id_before_a_child_is_posted_replac
         }
     }
     told(&read, &[
-        "OwnPosted, 404: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined",
-        "OwnPosted, REJECTED: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined",
-        "OwnPosted, DOUBLE_SPEND_ATTEMPTED: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined",
-        "Received, 404: [ArcadeV2=unknown] node 0 taken 0, unproven/unmined",
-        "Received, REJECTED: [ArcadeV2=rejected] node 0 taken 0, unproven/unmined",
-        "Received, DOUBLE_SPEND_ATTEMPTED: [ArcadeV2=doubleSpend] node 0 taken 0, unproven/unmined",
+        "OwnPosted, 404: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+        "OwnPosted, REJECTED: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+        "OwnPosted, DOUBLE_SPEND_ATTEMPTED: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+        "Received, 404: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+        "Received, REJECTED: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+        "Received, DOUBLE_SPEND_ATTEMPTED: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
     ]);
 }
 

@@ -25,8 +25,9 @@ use sqlx::SqliteConnection;
 
 use super::abort_action::stored_accepting_word;
 use super::amounts::IS_INDEX;
+use super::broadcast_seen::service_of;
 use super::contested_change::shown_mined_txid_on;
-use super::held_receipts::REPLACED_BLOCK;
+use super::held_receipts::{HELD_WORDS, REPLACED_BLOCK};
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
@@ -233,10 +234,10 @@ impl StorageSqlx {
         let holding = answers.clone().filter(|answer| !answer.keeps_nothing);
         let mut by: BTreeSet<String> = holding.map(|answer| shown(&answer.broadcaster)).collect();
         if taken {
-            let took: Vec<String> = sqlx::query_scalar(
+            let took: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT provider FROM broadcast_seen WHERE txid = ? \
-                 AND status IN ('accepted', 'handed', 'seen', 'mined')",
-            )
+                 AND status IN ({HELD_WORDS}, 'handed')"
+            )))
             .bind(txid)
             .fetch_all(&mut *conn)
             .await?;
@@ -246,8 +247,9 @@ impl StorageSqlx {
                 BROADCAST_PROVIDER_CHAIN,
                 REPLACED_BLOCK,
             ];
-            let took = took.iter().filter(|name| !nobody.contains(&name.as_str()));
-            by.extend(took.map(|name| shown(name)));
+            let took = took.iter().map(|name| service_of(name));
+            let took = took.filter(|name| !nobody.contains(name));
+            by.extend(took.map(shown));
             let took = said.iter().filter(|service| service.last_take.is_some());
             by.extend(took.map(|service| service.service.clone()));
         }

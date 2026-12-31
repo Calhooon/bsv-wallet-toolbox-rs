@@ -305,7 +305,8 @@ const WRITE_SQL: &str = "\
         COALESCE(value ->> 4, (SELECT b.other_txid FROM action_relations b \
            WHERE b.transaction_id = value ->> 0 AND b.kind = 'beatenBy' LIMIT 1)) AS rival, \
         (SELECT json_group_array(json_object('by', s.provider, 'said', s.status, \
-           'at', s.seen_at)) FROM broadcast_seen s WHERE s.txid = value ->> 1) AS words \
+           'at', s.seen_at)) FROM broadcast_seen s WHERE s.txid = value ->> 1 \
+             AND s.provider NOT GLOB 'kept:*') AS words \
       FROM json_each(?1)) \
     INSERT INTO action_records (transaction_id, txid, ended, ended_from, end_cause, \
       end_detail, ended_by_txid, ended_height, ended_at) \
