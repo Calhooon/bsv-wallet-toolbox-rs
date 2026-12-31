@@ -37,8 +37,9 @@ pub const MIGRATION_002_BROADCAST_SEEN_NAME: &str = "002_broadcast_seen";
 /// TWO KINDS OF READER. What holds a payment (`held_receipts`, `abort_action`,
 /// `held`) reads every row, so a kept word counts as it did. What asks for the
 /// latest word of a service does not see it: [`BroadcastMemory`]'s records, by
-/// which a send leaves bytes out, and the re-ask schedule. The payment's end
-/// takes it away, in the write that ends it ([`end_words_on`]).
+/// which a send leaves bytes out, the re-ask schedule, and the record of why a
+/// payment ended (`end_record`), which keeps each service's last word. The
+/// payment's end takes it away, in the write that ends it ([`end_words_on`]).
 pub(crate) const KEPT_WORD: &str = "kept:";
 
 /// The SQL condition that `provider_expr` names no kept word ([`KEPT_WORD`]).
