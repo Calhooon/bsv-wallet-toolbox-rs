@@ -58,7 +58,8 @@
 //!   holds its own is read from that row, a listing of actions among what
 //!   reads it (#977);
 //! - bytes the services give that do not hash to the txid asked for, as this
-//!   file's do, are not written, and no proof of them is (#977).
+//!   file's do, are not written, and no proof of them is (#977);
+//! - the end of a payment ends the words by which services had it (#1111).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1394,6 +1395,7 @@ const NAMED: &[(&str, &str)] = &[
     (": its parent refused", KEEPS_THE_WORD),
     (": its parent retired", KEEPS_THE_WORD),
     ("its named payment given up: ", "an abort ends the request"),
+    ("its ancestor's coin lost, then ", WORDS_END),
     (": a take", "the store holds no transaction of the txid"),
     (
         ": a bare success",
@@ -1415,6 +1417,7 @@ const NAMED: &[(&str, &str)] = &[
     ("SignAgain, returnTXIDOnly", OWN_OPTION),
 ];
 
+const WORDS_END: &str = "the end of a payment ends the words by which services had it";
 const KEPT_TO_ASK: &str =
     "the purge leaves the request of a failed payment the unfail pass asks about";
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
