@@ -148,3 +148,93 @@ the proof's row another's: ["its own", "its own"] then ["its own", "its own"]
 Nothing: bytes none, input with no script
 Anothers: bytes none, input with no script
 OwnInOneRow: bytes its own, input with its own script
+
+## a coin whose parent only a path names
+neighbour None, X Nothing, Pick: built of G
+neighbour None, X Nothing, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Nothing, Both: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Nothing, Must: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Nothing, MustAndMore: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Anothers, Pick: built of G
+neighbour None, X Anothers, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Anothers, Both: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Anothers, Must: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X Anothers, MustAndMore: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour None, X OwnInOneRow, Pick: built of G+C
+neighbour None, X OwnInOneRow, Only: built of C
+neighbour None, X OwnInOneRow, Both: built of G+C
+neighbour None, X OwnInOneRow, Must: built of G+C
+neighbour None, X OwnInOneRow, MustAndMore: built of G+C
+neighbour Beside, X Nothing, Pick: built of G
+neighbour Beside, X Nothing, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Nothing, Both: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Nothing, Must: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Nothing, MustAndMore: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Anothers, Pick: built of G
+neighbour Beside, X Anothers, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Anothers, Both: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Anothers, Must: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X Anothers, MustAndMore: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour Beside, X OwnInOneRow, Pick: built of G+C
+neighbour Beside, X OwnInOneRow, Only: built of C
+neighbour Beside, X OwnInOneRow, Both: built of G+C
+neighbour Beside, X OwnInOneRow, Must: built of G+C
+neighbour Beside, X OwnInOneRow, MustAndMore: built of G+C
+neighbour OtherParent, X Nothing, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour OtherParent, X Anothers, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour OtherParent, X OwnInOneRow, Only: built of C
+neighbour FirstParent, X Nothing, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour FirstParent, X Anothers, Only: InvalidOperation, Unspendable coin: C.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+neighbour FirstParent, X OwnInOneRow, Only: built of C
+
+## a listing of a coin whose parent only a path names
+neighbour None, X Nothing, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour None, X Nothing, the services have it: true: C+G+X, NOT WHOLE, X asked for 1
+neighbour None, X Anothers, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour None, X Anothers, the services have it: true: C+G+X, NOT WHOLE, X asked for 1
+neighbour None, X OwnInOneRow, the services have it: false: C+G+X, whole, X asked for 0
+neighbour None, X OwnInOneRow, the services have it: true: C+G+X, whole, X asked for 0
+neighbour Beside, X Nothing, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour Beside, X Nothing, the services have it: true: C+G+X, whole, X asked for 1
+neighbour Beside, X Anothers, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour Beside, X Anothers, the services have it: true: C+G+X, whole, X asked for 1
+neighbour Beside, X OwnInOneRow, the services have it: false: C+G+X, whole, X asked for 0
+neighbour Beside, X OwnInOneRow, the services have it: true: C+G+X, whole, X asked for 0
+neighbour OtherParent, X Nothing, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour OtherParent, X Nothing, the services have it: true: C+G+X, whole, X asked for 1
+neighbour OtherParent, X Anothers, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour OtherParent, X Anothers, the services have it: true: C+G+X, whole, X asked for 1
+neighbour OtherParent, X OwnInOneRow, the services have it: false: C+G+X, whole, X asked for 0
+neighbour OtherParent, X OwnInOneRow, the services have it: true: C+G+X, whole, X asked for 0
+neighbour FirstParent, X Nothing, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour FirstParent, X Nothing, the services have it: true: C+G+X, whole, X asked for 1
+neighbour FirstParent, X Anothers, the services have it: false: C+G, NOT WHOLE, X asked for 1
+neighbour FirstParent, X Anothers, the services have it: true: C+G+X, whole, X asked for 1
+neighbour FirstParent, X OwnInOneRow, the services have it: false: C+G+X, whole, X asked for 0
+neighbour FirstParent, X OwnInOneRow, the services have it: true: C+G+X, whole, X asked for 0
+
+## a queued payment over a coin whose parent only a path names
+neighbour None, X Nothing, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour None, X Nothing, the services have it: true: C+G+X+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour None, X Anothers, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour None, X Anothers, the services have it: true: C+G+X+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour None, X OwnInOneRow, the services have it: false: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour None, X OwnInOneRow, the services have it: true: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour Beside, X Nothing, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour Beside, X Nothing, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
+neighbour Beside, X Anothers, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour Beside, X Anothers, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
+neighbour Beside, X OwnInOneRow, the services have it: false: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour Beside, X OwnInOneRow, the services have it: true: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour OtherParent, X Nothing, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour OtherParent, X Nothing, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
+neighbour OtherParent, X Anothers, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour OtherParent, X Anothers, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
+neighbour OtherParent, X OwnInOneRow, the services have it: false: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour OtherParent, X OwnInOneRow, the services have it: true: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour FirstParent, X Nothing, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour FirstParent, X Nothing, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
+neighbour FirstParent, X Anothers, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour FirstParent, X Anothers, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
+neighbour FirstParent, X OwnInOneRow, the services have it: false: C+G+X+the payment, whole, X asked for 0, then unmined
+neighbour FirstParent, X OwnInOneRow, the services have it: true: C+G+X+the payment, whole, X asked for 0, then unmined

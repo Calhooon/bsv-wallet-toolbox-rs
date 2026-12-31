@@ -220,21 +220,23 @@ pub(super) async fn walk_noting_unread(
                 .find(id)
                 .map(|held| (held.proven, held.raw.map(<[u8]>::to_vec)));
             let whole_already = matches!(existing, Some((true, Some(_))));
+            // An ancestor the bundle itself names by its txid is proven so.
+            let named = depth > 0 && matches!(existing, Some((_, None)));
             let raw = match existing {
                 Some((_, Some(raw))) => Some(raw),
-                // An ancestor the bundle names by its txid is proven so.
-                Some((_, None)) if depth > 0 => None,
+                _ if named => None,
                 _ => get_tx_with_proof(&mut *conn, &txid)
                     .await?
                     .map(|data| data.raw_tx),
             };
-            // A direct input is spent by its bytes, and the path of a
-            // transaction beside it in its block is no copy of them: with none
-            // it takes the legs below, as one not stored.
+            // What is walked is spent by its bytes, a direct input or an
+            // unproven transaction's parent, and the path of a transaction
+            // beside it in its block is no copy of them: with none it takes
+            // the legs below, as one not stored.
             path_in_hand = Some(bump_idx);
             let ends_here = match raw.as_deref() {
                 Some(raw) => crate::proof_leaf::path_can_prove(raw),
-                None => depth > 0,
+                None => named,
             };
             if ends_here {
                 gathered.flag(bump_idx, id);

@@ -9,6 +9,10 @@
 
 #[path = "common/received_spend.rs"]
 mod common;
+#[path = "common/kept_net.rs"]
+mod kept_net;
+#[path = "common/offer_clock.rs"]
+mod offer_clock;
 #[path = "common/standing.rs"]
 mod standing;
 
@@ -21,6 +25,7 @@ use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::GetRawTxResult;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageProvider};
 use common::{anyone_lock, anyone_unlock};
+use kept_net::Net;
 use standing::*;
 
 /// What the store's rows of a txid hold where its bytes were.
@@ -100,6 +105,9 @@ struct Coins {
     n: String,
     /// N's transaction with its path, as a caller holds it.
     bundle: Beef,
+    /// The parent of `x`, where a test puts the change of an unproven payment
+    /// there: it is X by name then, and the payment C.
+    parent: Option<String>,
 }
 
 impl Coins {
@@ -136,6 +144,7 @@ impl Coins {
             g,
             n,
             bundle: Beef::new(),
+            parent: None,
         };
         coins.bundle_n().await;
         coins
@@ -206,7 +215,11 @@ impl Coins {
     /// `text` with the names of the coins for their txids.
     fn named(&self, text: &str) -> String {
         let mut text = text.to_string();
-        for (txid, name) in [(&self.x, "X"), (&self.g, "G"), (&self.n, "N")] {
+        let (x, parent) = match &self.parent {
+            Some(parent) => ("C", parent),
+            None => (X, &self.x),
+        };
+        for (txid, name) in [(&self.x, x), (parent, X), (&self.g, G), (&self.n, "N")] {
             text = text.replace(txid.as_str(), name).replace(&txid[..16], name);
         }
         text
@@ -286,6 +299,11 @@ fn said(why: bsv_rs::Error) -> String {
 /// The answer of `road` in one line, and what the call left. What it built is
 /// aborted, so the coins are there for the next.
 async fn answer(coins: &Coins, road: Road, sign: bool) -> String {
+    answer_to(coins, road, sign, sign).await
+}
+
+/// The same, where one signed at once may be queued to be sent too.
+async fn answer_to(coins: &Coins, road: Road, no_send: bool, sign: bool) -> String {
     let (x, g) = (coins.id(&coins.x).await, coins.id(&coins.g).await);
     let (both, only) = ([x, g], [x]);
     let needs = match road {
@@ -305,7 +323,7 @@ async fn answer(coins: &Coins, road: Road, sign: bool) -> String {
         Road::Must | Road::MustAndMore => &only[..],
         _ => &[],
     };
-    let mut args = payment_of(needs, sign, sign);
+    let mut args = payment_of(needs, no_send, sign);
     if matches!(road, Road::Named | Road::Brought | Road::ByTxid) || road.beside() {
         args.inputs = Some(vec![CreateActionInput {
             outpoint: Outpoint::new(coins.n.parse().unwrap(), 0),
@@ -778,4 +796,205 @@ async fn bytes_fetched_for_a_listing_are_kept_over_a_wrong_copy() {
         with_bytes_of_x(&coins, None);
         assert_eq!(listing(&coins).await, "G+X", "{held:?}: kept");
     }
+}
+
+/// Where the transaction mined in X's block stands, as seen from C, a payment
+/// with no proof that spends X.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Neighbour {
+    /// There is none.
+    None,
+    /// It made G, the coin beside C.
+    Beside,
+    /// It is C's other parent, X the first of the two.
+    OtherParent,
+    /// The same, X the second: the neighbour is walked ahead of it.
+    FirstParent,
+}
+
+impl Neighbour {
+    fn is_a_parent(self) -> bool {
+        matches!(self, Self::OtherParent | Self::FirstParent)
+    }
+}
+
+const NEIGHBOURS: [Neighbour; 4] = [
+    Neighbour::None,
+    Neighbour::Beside,
+    Neighbour::OtherParent,
+    Neighbour::FirstParent,
+];
+
+/// A coin C, the change of a payment that waits for its proof and spends X,
+/// and a good coin G beside it. The rows of C hold its own bytes and no bundle.
+async fn below(neighbour: Neighbour) -> Coins {
+    let first = if neighbour == Neighbour::FirstParent {
+        G
+    } else {
+        X
+    };
+    let mut coins = Coins::first(first).await;
+    let mut offer = vec![coins.id(&coins.x).await];
+    if neighbour.is_a_parent() {
+        offer.push(coins.id(&coins.g).await);
+    }
+    if neighbour == Neighbour::FirstParent {
+        offer.reverse();
+    }
+    if neighbour != Neighbour::None {
+        coins.in_one_block(&coins.g.clone()).await;
+    }
+    let needs = if offer.len() == 1 { 1_000 } else { 10_000 };
+    let args = payment_of(needs, true, true);
+    let paid = coins
+        .w
+        .create_action_offering(args, APP, &offer, &offer)
+        .await;
+    let paid = paid.unwrap().txid.unwrap().to_string();
+    coins.parent = Some(std::mem::replace(&mut coins.x, paid));
+    seen(&coins.store, &coins.x).await;
+    for statement in [
+        "UPDATE transactions SET input_beef = NULL WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET input_beef = NULL WHERE txid = ?",
+    ] {
+        sql(&coins.store, statement, &coins.x).await;
+    }
+    coins
+}
+
+/// `createAction` over C, whose parent X is stored with no right bytes, by each
+/// road: signed at once and queued, signed and kept, and to be signed later.
+#[tokio::test]
+async fn an_action_over_a_coin_whose_parent_only_a_path_names() {
+    let mut heard = String::new();
+    for neighbour in NEIGHBOURS {
+        for held in HELD {
+            let coins = below(neighbour).await;
+            hold(&coins.store, coins.parent.as_ref().unwrap(), held).await;
+            let roads: &[Road] = match neighbour {
+                _ if neighbour.is_a_parent() => &[Road::Only],
+                _ => &[
+                    Road::Pick,
+                    Road::Only,
+                    Road::Both,
+                    Road::Must,
+                    Road::MustAndMore,
+                ],
+            };
+            for &road in roads {
+                let mut said = Vec::new();
+                for (no_send, sign) in [(false, true), (true, true), (false, false)] {
+                    said.push(answer_to(&coins, road, no_send, sign).await);
+                }
+                said.dedup();
+                heard += &format!(
+                    "neighbour {neighbour:?}, X {held:?}, {road:?}: {}\n",
+                    said.join(" | ")
+                );
+            }
+        }
+    }
+    recorded("a coin whose parent only a path names", &heard);
+}
+
+/// What a bundle carries, whether the key library takes its structure, and how
+/// often the services were asked for X.
+fn judged(coins: &Coins, bundle: &[u8], net: &Net) -> String {
+    let mut beef = Beef::from_binary(bundle).unwrap();
+    let carried = carried(coins, &beef);
+    beef.sort_txs();
+    let whole = if beef.verify_valid(true).valid {
+        "whole"
+    } else {
+        "NOT WHOLE"
+    };
+    let asked = net.asked(coins.parent.as_ref().unwrap());
+    format!("{carried}, {whole}, X asked for {asked}")
+}
+
+/// Services that have the bytes of X, or not.
+async fn net_of_x(coins: &Coins, found: bool) -> Arc<Net> {
+    let x = coins.parent.clone().unwrap();
+    let own = raw_of(&coins.store, "proven_txs", &x).await.unwrap();
+    let net = Arc::new(Net::with(found.then_some((x, own))));
+    coins.store.set_services(net.clone());
+    net
+}
+
+/// The same coins listed with their transactions.
+#[tokio::test]
+async fn a_listing_of_a_coin_whose_parent_only_a_path_names() {
+    let mut heard = String::new();
+    for neighbour in NEIGHBOURS {
+        for held in HELD {
+            for found in [false, true] {
+                let coins = below(neighbour).await;
+                let net = net_of_x(&coins, found).await;
+                hold(&coins.store, coins.parent.as_ref().unwrap(), held).await;
+                let mut args: ListOutputsArgs =
+                    serde_json::from_str(r#"{"basket":"default"}"#).unwrap();
+                args.include = Some(OutputInclude::EntireTransactions);
+                let answer = match coins.w.list_outputs(args, APP).await {
+                    Ok(listed) => judged(&coins, &listed.beef.unwrap(), &net),
+                    Err(why) => coins.named(&said(why)),
+                };
+                heard += &format!(
+                    "neighbour {neighbour:?}, X {held:?}, the services have it: {found}: {answer}\n"
+                );
+            }
+        }
+    }
+    recorded("a listing of a coin whose parent only a path names", &heard);
+}
+
+/// A payment queued over C while X was held whole, sent when it no longer is.
+#[tokio::test]
+async fn a_queued_payment_over_a_coin_whose_parent_only_a_path_names() {
+    let mut heard = String::new();
+    for neighbour in NEIGHBOURS {
+        for held in HELD {
+            for found in [false, true] {
+                let coins = below(neighbour).await;
+                let net = net_of_x(&coins, found).await;
+                let mut offer = vec![coins.id(&coins.x).await];
+                if !neighbour.is_a_parent() {
+                    offer.push(coins.id(&coins.g).await);
+                }
+                let args = payment_of(1_000, false, true);
+                let paid = coins
+                    .w
+                    .create_action_offering(args, APP, &offer, &offer)
+                    .await;
+                let paid = paid.unwrap().txid.unwrap().to_string();
+                hold(&coins.store, coins.parent.as_ref().unwrap(), held).await;
+                let long_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+                offer_clock::last_post_at(&coins.store, &paid, long_ago).await;
+                let sent = MonitorStorage::send_waiting_transactions(
+                    &coins.store,
+                    std::time::Duration::ZERO,
+                )
+                .await;
+                sent.unwrap();
+                let posts = net
+                    .posted()
+                    .iter()
+                    .map(|bundle| judged(&coins, bundle, &net))
+                    .collect::<Vec<_>>();
+                let posts = if posts.is_empty() {
+                    "no post".into()
+                } else {
+                    posts.join(" | ")
+                };
+                let word = request(&coins.store, &paid).await.unwrap();
+                heard += &format!(
+                    "neighbour {neighbour:?}, X {held:?}, the services have it: {found}: {posts}, then {word}\n",
+                    posts = posts.replace("ancestor", "the payment")
+                );
+            }
+        }
+    }
+    recorded(
+        "a queued payment over a coin whose parent only a path names",
+        &heard,
+    );
 }
