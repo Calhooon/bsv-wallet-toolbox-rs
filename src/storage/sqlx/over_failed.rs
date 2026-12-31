@@ -315,8 +315,12 @@ impl StorageSqlx {
     /// ended action's are (`ended_line`). One whose rows do not read is left,
     /// named in one warning, and the others have their turn. So they have where
     /// an end cannot be written: that action stays whole, with what is built on
-    /// it, and the fault is answered once the pass is over. A busy store ends the pass at once. The
-    /// next pass begins again.
+    /// it, and the fault is answered once the pass is over. A busy store ends
+    /// the pass at once. The next pass begins again.
+    ///
+    /// An action is seen here by the rows of what it is built on: one over a
+    /// payment that its caller's `inputBEEF` alone brought, with no row of its
+    /// own (`spends::built_on`), is left with its coins to its host.
     pub(super) async fn end_unsent_over_failed(
         &self,
         services: Option<&dyn WalletServices>,

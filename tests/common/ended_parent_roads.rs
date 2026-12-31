@@ -170,13 +170,15 @@ impl Run {
         self.told(&text).await
     }
 
-    /// The transactions the bundle `beef` carries whole.
+    /// The transactions the bundle `beef` carries whole, one the store holds no
+    /// row of as such.
     pub async fn carried(&self, beef: &[u8]) -> String {
         let beef = Beef::from_binary(beef).unwrap();
         let names = self.names().await;
         let whole = beef.txs().iter().filter(|tx| !tx.is_txid_only());
         let whole = whole.map(|tx| tx.txid().to_string());
-        let whole: BTreeSet<String> = whole.map(|txid| names[&txid].clone()).collect();
+        let name = |txid: String| names.get(&txid).map_or("one not held", String::as_str);
+        let whole: BTreeSet<&str> = whole.map(name).collect();
         whole.into_iter().collect::<Vec<_>>().join("+")
     }
 

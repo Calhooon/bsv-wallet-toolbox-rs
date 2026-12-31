@@ -380,3 +380,68 @@ async fn a_queued_send_reads_no_bundle_where_no_payment_failed() {
         close(run.store).await;
     }
 }
+
+/// C is nobody's row here: the action's caller alone brought it, in the bundle
+/// of the call. The review comes to an action by the rows of what it is built
+/// on, so it leaves this one and names it in no warning, and the action holds
+/// its other coin, G. Nothing signs or posts it. Its host's abort frees G, and
+/// so does the age-out where it is not signed.
+#[tokio::test]
+async fn one_over_a_payment_the_calls_bundle_alone_brought_is_left_to_its_host() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    for (sign, by_age) in [(true, false), (false, false), (false, true)] {
+        let (file, run) =
+            scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+        let (input, script) = run.kept(sign).await;
+        let mut args = args(9_000, false, sign, true);
+        args.inputs = Some(vec![input]);
+        args.input_beef = Some(run.unproven_bundle().await);
+        // No row of C, of its request or of its coins; P's are spent as they were.
+        let forgotten = "DELETE FROM proven_tx_reqs WHERE txid = {C}; \
+                         DELETE FROM broadcast_seen WHERE txid = {C}; \
+                         DELETE FROM tx_inputs WHERE txid = {C}; \
+                         DELETE FROM action_records WHERE transaction_id = 3; \
+                         DELETE FROM outputs WHERE transaction_id = 3; \
+                         UPDATE outputs SET spendable = 0, spent_by = NULL WHERE spent_by = 3; \
+                         DELETE FROM transactions WHERE transaction_id = 3;";
+        write_in(&file, &of(forgotten)).await;
+        let made = run.create(args).await;
+        let was = if sign {
+            "sending/unsent"
+        } else {
+            "unsigned/none"
+        };
+        let left = format!("T1 {was} holds G.0");
+        assert_eq!(run.stands().await, left, "{}", made.answer);
+        let over = of("DELETE FROM proven_tx_reqs WHERE txid = {P}; \
+                       UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;");
+        write_in(&file, &over).await;
+        run.calls();
+        for _ in 0..2 {
+            assert_eq!(run.review().await, "reviewed");
+            let pass = if sign { "sent []" } else { "nothing due" };
+            assert_eq!(run.send_pass().await, pass);
+            assert_eq!(run.stands().await, left);
+        }
+        if !sign {
+            assert_eq!(run.sign(&made, None, None, Some(script)).await, ENDED);
+            assert_eq!(run.stands().await, left);
+        }
+        assert_eq!(run.w.services().call_count("post_beef"), 0);
+        if by_age {
+            assert_eq!(run.age_out().await, "aged out");
+        } else {
+            assert_eq!(run.abort_last().await, "granted");
+        }
+        let is = if sign {
+            "failed/invalid"
+        } else {
+            "failed/none"
+        };
+        assert_eq!(run.stands().await, format!("T1 {is} holds nothing"));
+        close(run.store).await;
+    }
+    for marker in ["unsent_over_failed_left_unread", "unsent_over_failed_ended"] {
+        assert_eq!(heard.with(marker), Vec::<String>::new());
+    }
+}
