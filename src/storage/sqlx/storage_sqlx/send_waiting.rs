@@ -955,6 +955,7 @@ impl StorageSqlx {
             send_with_results: Some(send_with_results),
             not_delayed_results: None,
             log: (!told.is_empty()).then(|| told.join("\n")),
+            input_beef: None,
         }))
     }
 

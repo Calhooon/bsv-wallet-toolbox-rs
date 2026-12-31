@@ -74,7 +74,7 @@ fn beef_source(beef: &Beef, txid: &str) -> Option<SourceTx> {
 /// that do not parse are left to processAction's own checks.
 pub(in crate::storage::sqlx) async fn judge_own_tx(
     conn: &mut SqliteConnection,
-    input_beef: Option<&[u8]>,
+    beef: Option<&Beef>,
     raw_tx: &[u8],
     OwnTip(tip): OwnTip,
     network: &str,
@@ -85,7 +85,6 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
         let Ok(tx) = Transaction::from_binary(raw_tx) else {
             return Ok(());
         };
-        let beef = input_beef.and_then(|bytes| Beef::from_binary(bytes).ok());
         let mut sources = HashMap::new();
         let mut stored = Vec::new();
         for input in tx.inputs() {
@@ -93,7 +92,7 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
             if sources.contains_key(&txid) || stored.contains(&txid) {
                 continue;
             }
-            match beef.as_ref().and_then(|beef| beef_source(beef, &txid)) {
+            match beef.and_then(|beef| beef_source(beef, &txid)) {
                 Some(source) => {
                     sources.insert(txid, source);
                 }

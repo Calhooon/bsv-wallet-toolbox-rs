@@ -7,6 +7,7 @@ use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
 use crate::storage::sqlx::held_receipts::unproven_confiscation_condition;
+use crate::storage::sqlx::over_failed::{cut_what_is_named, failed_in, Proofs};
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
@@ -125,6 +126,8 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 /// * `ValidationError` - If BEEF structure is invalid or merkle roots don't match chain
 /// * `ServiceError`, or the tracker's own transport fault - If the tracker could not answer for a root
 /// * `TransactionError` - If a direct input (depth 0) cannot be found in any source
+/// * `FailedAncestor` - If an input stands on a payment `failed` in this wallet
+///   (`over_failed`)
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assemble_input_beef(
     conn: &mut SqliteConnection,
@@ -141,6 +144,10 @@ pub(super) async fn assemble_input_beef(
         read_check: read_check_tracker,
         roots: roots_tracker,
     } = trackers;
+    let proofs = Proofs {
+        writer,
+        tracker: chain_tracker.or(read_check_tracker),
+    };
     // Collect unique input txids with their chain depth.
     // Depth tracks how far each txid is from the direct inputs (depth 0).
     // This matches the TypeScript reference which uses actual recursion depth,
@@ -182,6 +189,7 @@ pub(super) async fn assemble_input_beef(
                     if trust_self {
                         let roots: Vec<String> =
                             pending_txids.iter().map(|(t, _)| t.clone()).collect();
+                        cut_what_is_named(&mut *conn, proofs, &mut user_beef, &roots).await?;
                         let (kept, from_storage) =
                             resolve_known_txid_only_entries(&mut *conn, user_beef, &roots).await?;
                         user_beef = kept;
@@ -247,6 +255,15 @@ pub(super) async fn assemble_input_beef(
     // everything a merged BEEF dragged along that no root reaches through an
     // unproven transaction.
     prune_beef_to_roots(&mut beef, &root_txids)?;
+
+    // Nothing is assembled over a payment that failed here. The walk refuses
+    // one it reads by itself; one that came in a stored bundle, or in the
+    // caller's, it does not read, so all that is left is asked once.
+    // One proven since that bundle was written ends what it needs.
+    if let Some(txid) = failed_in(&mut *conn, proofs, &mut beef, &root_txids).await? {
+        let refusal = Error::FailedAncestor { txid };
+        return Err(fault_for_refusal(refusal, &beef, &unread, &root_txids));
+    }
 
     // Validate every assembly before trimming known txids, including bodies
     // without BUMPs and calls with no tracker. Missing ancestry is an error,
@@ -647,6 +664,8 @@ pub(super) struct CoinGap {
     missing: Vec<String>,
     /// The tracker's fault, where its answer is all the coin lacks (#1091).
     fault: Option<Error>,
+    /// The payment `failed` in this wallet it stands on.
+    failed: Option<String>,
 }
 
 impl CoinGap {
@@ -659,8 +678,16 @@ impl CoinGap {
         self.fault.is_some()
     }
 
+    /// The failed payment the coin stands on, where that is its gap.
+    pub(super) fn failed(&self) -> Option<&String> {
+        self.failed.as_ref()
+    }
+
     /// The call's error where `coin` alone covers the action.
     pub(super) fn into_error(self, coin: &AllocatedChangeInput) -> Error {
+        if let Some(txid) = self.failed {
+            return Error::FailedAncestor { txid };
+        }
         self.fault.unwrap_or_else(|| Error::UnspendableCoin {
             outpoint: format!("{}.{}", coin.txid, coin.vout),
             missing: self.missing,
@@ -672,8 +699,8 @@ impl CoinGap {
 /// walked from stored bytes as `build_input_beef` walks it, is invalid.
 /// Returns the ancestors it lacks (the coin's own txid when its bytes are
 /// not stored, or when the walk reaches no proof with no input missing), with
-/// the tracker's fault where that is all it lacks, or `None` when the coin's
-/// BEEF is complete.
+/// the tracker's fault where that is all it lacks, the failed payment it stands
+/// on (`over_failed`), or `None` when the coin's BEEF is complete.
 pub(super) async fn change_coin_gap(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
@@ -681,7 +708,21 @@ pub(super) async fn change_coin_gap(
     txid: &str,
 ) -> Result<Option<CoinGap>> {
     let roots = [txid.to_string()];
-    let gap = |missing, fault| Ok(Some(CoinGap { missing, fault }));
+    let gap = |missing, fault| {
+        let failed = None;
+        Ok(Some(CoinGap {
+            missing,
+            fault,
+            failed,
+        }))
+    };
+    let stands_on = |failed| {
+        Ok(Some(CoinGap {
+            missing: Vec::new(),
+            fault: None,
+            failed: Some(failed),
+        }))
+    };
     let mut unread = Unread::new();
     let mut gathered = Gathered::of(Beef::new());
     let mut pending = vec![(txid.to_string(), 0)];
@@ -706,10 +747,27 @@ pub(super) async fn change_coin_gap(
                 .and_then(|b| fault_for_unread(&b, &unread, &roots));
             return gap(roots.to_vec(), fault);
         }
-        (Err(e), Ok(beef)) => return Err(fault_for_refusal(e, &beef, &unread, &roots)),
-        (Err(e), Err(_)) => return Err(e),
+        // Over a failed payment, or come to its row only for want of the
+        // tracker's answer: another coin may pay either way.
+        (Err(Error::FailedAncestor { txid }), built) => {
+            let fault = built
+                .ok()
+                .and_then(|b| fault_for_unread(&b, &unread, &roots));
+            return match fault {
+                Some(fault) => gap(roots.to_vec(), Some(fault)),
+                None => stands_on(txid),
+            };
+        }
+        (Err(e), _) => return Err(e),
     };
     prune_beef_to_roots(&mut beef, &roots)?;
+    let proofs = Proofs { writer, tracker };
+    if let Some(txid) = failed_in(&mut *conn, proofs, &mut beef, &roots).await? {
+        return match fault_for_unread(&beef, &unread, &roots) {
+            Some(fault) => gap(roots.to_vec(), Some(fault)),
+            None => stands_on(txid),
+        };
+    }
     // Judged in the order `to_binary` writes, as the assembly above is.
     beef.sort_txs();
     if beef.verify_valid(true).valid {

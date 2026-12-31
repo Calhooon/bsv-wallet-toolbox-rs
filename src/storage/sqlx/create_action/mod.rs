@@ -377,7 +377,7 @@ impl Door<'_> {
     /// nothing written.
     async fn step(
         &self,
-        prechecked: &[i64],
+        prechecked: &Prechecked,
         seen: u64,
         scripts: &mut KeptScripts,
     ) -> std::result::Result<Step, DoorRefusal> {
@@ -388,6 +388,7 @@ impl Door<'_> {
         // The coins the allocation may take: the pre-checked ones, within
         // the host's offer.
         let allowed: Vec<i64> = prechecked
+            .coins
             .iter()
             .copied()
             .filter(|id| self.offer.is_none_or(|offer| offer.contains(id)))
@@ -425,6 +426,7 @@ impl Door<'_> {
             change_basket.basket_id,
             rule,
             &mut withheld,
+            &prechecked.over_failed,
         )
         .await?;
 
@@ -784,9 +786,12 @@ impl Door<'_> {
                 // store. That its inputs are the action's is asked first.
                 if let Some(tip) = self.own_tip {
                     inputs.check_bytes(&raw_tx).map_err(DoorRefusal::Process)?;
+                    let read = assembled
+                        .as_deref()
+                        .map(bsv_rs::transaction::Beef::from_binary);
                     judge_own_tx(
                         &mut tx,
-                        assembled.as_deref(),
+                        read.and_then(|read| read.ok()).as_ref(),
                         &raw_tx,
                         tip,
                         self.word.network,
