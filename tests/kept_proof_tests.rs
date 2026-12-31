@@ -609,3 +609,32 @@ async fn the_proof_task_settles_two_payments_of_one_coin_that_each_hold_a_proof(
         assert_eq!((first.as_str(), then.as_str()), expected, "T {word_of_t}");
     }
 }
+
+/// T failed, and its coin A is marked spent on chain with nobody named. Where a
+/// block holds T the spend is its own: its proof completes it, whatever its
+/// request reads. Where none does T stays failed and A closed.
+#[tokio::test]
+async fn a_coin_marked_spent_with_nobody_named_is_settled_by_the_proof_of_the_failed_one() {
+    for request in ["doubleSpend", "invalid", "unfail"] {
+        for mined in [true, false] {
+            let mut s = scene().await;
+            s.reads("failed", request).await;
+            let marked = "INSERT INTO locked_input_checks (output_id, last_verdict) \
+                          SELECT output_id, 'spent-proven' FROM outputs WHERE txid = ?";
+            sql(&s.store, marked, &s.a).await;
+            let closed = "UPDATE outputs SET spendable = 0 WHERE txid = ?";
+            sql(&s.store, closed, &s.a).await;
+            if !mined {
+                s.net = Arc::new(Mined::default());
+            }
+            s.store.set_services(s.net.clone());
+            s.two_days().await;
+            let expected = match mined {
+                true => ("completed", "T"),
+                false => ("failed", "closed"),
+            };
+            let read = word(&s.store, &s.t).await;
+            assert_eq!((read.as_str(), s.holder(&s.a).await), expected, "{request}");
+        }
+    }
+}
