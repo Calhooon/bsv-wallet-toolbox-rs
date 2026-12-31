@@ -314,6 +314,41 @@ async fn a_coin_a_proof_shows_lost_is_not_given_back_by_an_abort() {
     assert_eq!(checks, ["spent-proven"]);
 }
 
+/// A service's `seen` kept beside its later word ends as any take does: at the
+/// depth of another's checked proof, by either door, with what is built on it,
+/// and with the same coins given back; short of it, by neither.
+#[tokio::test]
+async fn a_word_kept_beside_a_later_one_keeps_no_beaten_payment() {
+    let stands = r#"P unproven/unmined H unproven/unmined coins ["P", "H"]"#;
+    let both = r#"P failed/invalid H failed/invalid coins ["P", "H"]"#;
+    let h_alone = r#"P unproven/unmined H failed/invalid coins ["P", "free,nobody"]"#;
+    for later in [None, Some("rejected"), Some("doubleSpend"), Some("unknown")] {
+        for (road, of_h, ended) in [
+            ("abort", false, both),
+            ("retire", false, both),
+            ("abort", true, h_alone),
+        ] {
+            for gate in [HEIGHT - 1, HEIGHT] {
+                let line = beaten("unproven").await;
+                let words = later.map(|later| ["seen", later]).into_iter().flatten();
+                for word in words {
+                    for txid in [&line.p, &line.h] {
+                        let told = line.store.record_broadcast_status(txid, "a node", word);
+                        told.await.unwrap();
+                    }
+                }
+                at_the_gate(&line.store, gate).await;
+                let txid = if of_h { &line.h } else { &line.p };
+                let said = aborted_or_retired(&line, road, txid).await;
+                let case = format!("{later:?} {road} {of_h} {gate}: {said:?}");
+                assert_eq!(said.is_ok(), gate == HEIGHT, "{case}");
+                let want = if gate == HEIGHT { ended } else { stands };
+                assert_eq!(read(&line).await, want, "{case}");
+            }
+        }
+    }
+}
+
 /// A fault in what ends H leaves P as it was: one write, by either door.
 #[tokio::test]
 async fn a_beaten_payment_ends_with_what_is_built_on_it_in_one_write() {
@@ -990,6 +1025,7 @@ fn the_abort_answers_the_same_with_and_without_the_record() {
             a_payment_a_completed_one_is_built_on_is_not_aborted,
             a_taken_payment_another_proof_has_beaten_ends_by_the_abort_and_the_retire,
             a_coin_a_proof_shows_lost_is_not_given_back_by_an_abort,
+            a_word_kept_beside_a_later_one_keeps_no_beaten_payment,
             a_beaten_payment_ends_with_what_is_built_on_it_in_one_write,
             a_taken_request_beside_an_ended_row_is_not_retired,
             a_coin_is_not_given_back_once_a_mined_grandchild_shows_it_spent,

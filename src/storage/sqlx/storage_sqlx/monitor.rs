@@ -8,7 +8,7 @@ use crate::services::broadcast_memory::{
 use crate::services::post_answer::{Pushed, Said, StatusWord};
 use crate::storage::sent::HeardWord;
 use crate::storage::sqlx::heard;
-use crate::storage::sqlx::post_record::hear_on;
+use crate::storage::sqlx::post_record::{self, hear_on};
 
 use super::send_waiting::append_req_history_note;
 use super::{
@@ -347,7 +347,8 @@ impl StorageSqlx {
         // and `conflicted` a mined competitor's checked proof, neither of
         // which this word is. The refusing broadcaster is remembered (it
         // never skips this txid as an ancestor again), the word goes on the
-        // request's history, and the transaction keeps its word: the re-ask
+        // request's history (a double spend on the post record too, as one in
+        // a post's answer is), and the transaction keeps its word: the re-ask
         // and the proof task decide. A competitor the word names is queued
         // by `queue_competitor_proof_asks`. Until 0.7.4 the refusal was
         // final when no other source held the transaction (#357).
@@ -361,7 +362,11 @@ impl StorageSqlx {
         });
         self.rewrite_req_history(txid, |history| {
             let heard = word.and_then(|word| heard::pushed(history, provider, word));
-            append_req_history_note(heard.as_deref().unwrap_or(history), txid, note)
+            let mut history = heard.unwrap_or_else(|| history.to_string());
+            if memory == BROADCAST_STATUS_DOUBLE_SPEND {
+                history = post_record::double_spend_pushed(&history, provider);
+            }
+            append_req_history_note(&history, txid, note)
         })
         .await?;
         tracing::warn!(

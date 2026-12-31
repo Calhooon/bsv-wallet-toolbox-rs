@@ -29,6 +29,28 @@ pub const MIGRATION_002_BROADCAST_SEEN_SQL: &str =
 /// Name of migration 002, as `StorageSqlx::migrate` reports it.
 pub const MIGRATION_002_BROADCAST_SEEN_NAME: &str = "002_broadcast_seen";
 
+/// Ahead of a service's name in `broadcast_seen.provider`: the row is a word by
+/// which that service said it has the transaction, kept when a later word of
+/// its own (a refusal, a double spend, "unknown") took the place of it in the
+/// service's own row ([`keep_word_on`]).
+///
+/// TWO KINDS OF READER. What holds a payment (`held_receipts`, `abort_action`,
+/// `held`) reads every row, so a kept word counts as it did. What asks for the
+/// latest word of a service does not see it: [`BroadcastMemory`]'s records, by
+/// which a send leaves bytes out, and the re-ask schedule. The payment's end
+/// takes it away ([`SqlxBroadcastMemory::mark_rejected`]).
+pub(crate) const KEPT_WORD: &str = "kept:";
+
+/// The SQL condition that `provider_expr` names no kept word ([`KEPT_WORD`]).
+pub(crate) fn latest_word_condition(provider_expr: &str) -> String {
+    format!("{provider_expr} NOT GLOB '{KEPT_WORD}*'")
+}
+
+/// The service whose word the row under `provider` is.
+pub(crate) fn service_of(provider: &str) -> &str {
+    provider.strip_prefix(KEPT_WORD).unwrap_or(provider)
+}
+
 /// SQLite's default host-parameter cap is 32766 (999 before 3.32); `IN`
 /// lists are chunked well under either.
 const IN_CHUNK: usize = 500;
@@ -178,6 +200,27 @@ pub(crate) fn migration_error(name: &str, err: &sqlx::Error, statement: &str) ->
     }
 }
 
+/// Keep the word that the row of `(txid, provider)` holds, which says that the
+/// service has the transaction and is about to be written over, with the time
+/// it was heard. Of two kept in turn the one that says more stands, and of two
+/// that say the same the first.
+async fn keep_word_on(conn: &mut SqliteConnection, txid: &str, provider: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+         SELECT txid, ?3 || provider, status, seen_at FROM broadcast_seen \
+         WHERE txid = ?1 AND provider = ?2 \
+         ON CONFLICT(txid, provider) DO UPDATE SET \
+         status = excluded.status, seen_at = excluded.seen_at \
+         WHERE broadcast_seen.status = 'accepted' AND excluded.status = 'seen'",
+    )
+    .bind(txid)
+    .bind(provider)
+    .bind(KEPT_WORD)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Apply one ladder record on an open connection (inside the caller's
 /// transaction). The internalize path records a mined proof through it.
 pub(crate) async fn record_broadcast_status_on(
@@ -228,6 +271,9 @@ pub(crate) async fn record_broadcast_status_on(
             .await?;
         }
         LadderStep::Set(status) => {
+            if status.is_negative() && existing.is_some_and(BroadcastStatus::says_it_is_held) {
+                keep_word_on(conn, txid, provider).await?;
+            }
             sqlx::query(
                 "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
                  VALUES (?, ?, ?, CURRENT_TIMESTAMP) \
@@ -245,8 +291,9 @@ pub(crate) async fn record_broadcast_status_on(
 }
 
 /// Forget the terminal `mined` rows of `txid`, on an open connection: THE
-/// ONE SANCTIONED DOWNGRADE of the ladder ([`ladder_step`] never lowers a
-/// positive and treats `mined` as terminal). It exists for exactly one
+/// ONE SANCTIONED DOWNGRADE of the ladder ([`ladder_step`] treats `mined` as
+/// terminal; a `seen` or `accepted` that a later word replaces is kept beside
+/// it, [`KEPT_WORD`]). It exists for exactly one
 /// caller, the stale-proof demotion in `storage_sqlx.rs`: a proof the chain
 /// positively refutes was never a `mined` fact, and a `mined` row left
 /// behind would make every reduced send omit the transaction as txid-only
@@ -327,7 +374,8 @@ impl SqlxBroadcastMemory {
     }
 
     /// Every row of `txids` recorded under `provider` (plus the network
-    /// rows), or under anyone when `provider` is `None`.
+    /// rows), or under anyone when `provider` is `None`: the latest word of
+    /// each, never a kept one ([`KEPT_WORD`]).
     pub(super) async fn records_on(
         &self,
         conn: &mut SqliteConnection,
@@ -342,6 +390,7 @@ impl SqlxBroadcastMemory {
             return Ok(out);
         }
 
+        let latest = latest_word_condition("provider");
         for chunk in txids.chunks(IN_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = match provider {
@@ -352,7 +401,7 @@ impl SqlxBroadcastMemory {
                 ),
                 None => format!(
                     "SELECT txid, provider, status, CAST(seen_at AS TEXT) AS seen_at \
-                     FROM broadcast_seen WHERE txid IN ({})",
+                     FROM broadcast_seen WHERE {latest} AND txid IN ({})",
                     placeholders
                 ),
             };
@@ -382,10 +431,16 @@ impl SqlxBroadcastMemory {
 
     /// Every row for `txid` turns `rejected` (except `mined`), and the
     /// network pseudo-provider gets a `rejected` row of its own so no
-    /// provider ever skips the txid again. The retire paths call this.
+    /// provider ever skips the txid again. The payment has ended: no word is
+    /// kept of it either (`KEPT_WORD`). The retire paths call this.
     pub async fn mark_rejected(&self, txid: &str) -> Result<()> {
         self.ensure_schema().await?;
         let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
+        sqlx::query("DELETE FROM broadcast_seen WHERE txid = ? AND provider GLOB ? || '*'")
+            .bind(txid)
+            .bind(KEPT_WORD)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
              WHERE txid = ? AND status NOT IN ('mined', 'rejected')",
@@ -483,8 +538,10 @@ impl StorageSqlx {
     }
 
     /// Record `status` for `(txid, provider)` through the ladder
-    /// ([`crate::services::ladder_step`]): idempotent, positives never
-    /// downgraded, `mined` terminal.
+    /// ([`crate::services::ladder_step`]): idempotent, `mined` terminal. A
+    /// negative word replaces a `seen` or an `accepted` as the service's latest;
+    /// that it said it has the transaction is kept, and holds the payment as
+    /// before.
     pub async fn record_broadcast_status(
         &self,
         txid: &str,
@@ -552,7 +609,8 @@ impl StorageSqlx {
     }
 
     /// Every memory row of `txids` for `provider` (plus the network's), or
-    /// of every provider when `None`.
+    /// of every provider when `None`: the latest word of each. That an earlier
+    /// one said it has the transaction is not among them.
     pub async fn broadcast_records(
         &self,
         provider: Option<&str>,
@@ -1090,5 +1148,94 @@ mod tests {
             .await
             .unwrap()
             .contains(&other));
+    }
+
+    /// A word that says the transaction is held stays beside every later
+    /// negative one, with its time; the service's own row has the later word,
+    /// the one a send reads. A second round keeps the stronger of the two.
+    #[tokio::test]
+    async fn a_word_that_it_is_held_is_kept_beside_a_later_one() {
+        let kept = format!("{KEPT_WORD}{PROVIDER_ARCADE_V2}");
+        for (first, holds) in [("seen", true), ("accepted", false)] {
+            for later in ["rejected", "doubleSpend", "unknown"] {
+                let storage = migrated_in_memory().await;
+                let txid = "ad".repeat(32);
+                let told = |word| storage.record_broadcast_status(&txid, PROVIDER_ARCADE_V2, word);
+                told(first).await.unwrap();
+                sqlx::query("UPDATE broadcast_seen SET seen_at = '2026-01-02 03:04:05'")
+                    .execute(storage.writer())
+                    .await
+                    .unwrap();
+                told(later).await.unwrap();
+                let was = (first.to_string(), "2026-01-02 03:04:05".to_string());
+                assert_eq!(row_of(&storage, &txid, &kept).await, was, "{later}");
+                let own = row_of(&storage, &txid, PROVIDER_ARCADE_V2).await;
+                assert_eq!(own.0, later);
+
+                // What a send and a host read is the latest word alone.
+                let ids = std::slice::from_ref(&txid);
+                let read = storage.broadcast_records(None, ids).await.unwrap();
+                let read: Vec<_> = read.iter().map(|r| (&*r.provider, &*r.status)).collect();
+                assert_eq!(read, [(PROVIDER_ARCADE_V2, later)]);
+                assert!(storage.broadcast_seen_any(ids).await.unwrap().is_empty());
+
+                let mut conn = storage.pool().acquire().await.unwrap();
+                let node = super::super::held_receipts::a_node_holds(&mut conn, &txid).await;
+                assert_eq!(node.unwrap(), holds);
+                drop(conn);
+
+                // Said and refused again: the first `seen` stands.
+                told("seen").await.unwrap();
+                told(later).await.unwrap();
+                let (word, at) = row_of(&storage, &txid, &kept).await;
+                assert_eq!(word, "seen");
+                assert_eq!(at == was.1, holds);
+
+                // The payment's end keeps nothing.
+                let memory = storage.sqlx_broadcast_memory();
+                memory.mark_rejected(&txid).await.unwrap();
+                let left: Vec<String> =
+                    sqlx::query_scalar("SELECT DISTINCT status FROM broadcast_seen")
+                        .fetch_all(storage.pool())
+                        .await
+                        .unwrap();
+                assert_eq!(left, ["rejected"]);
+            }
+        }
+    }
+
+    /// The words the hold's SQL reads are those of the one definition, and a
+    /// word that was never said to be a take keeps nothing.
+    #[tokio::test]
+    async fn the_held_words_are_those_of_the_one_definition() {
+        use crate::storage::sqlx::held_receipts::HELD_WORDS;
+        let said: Vec<String> = [
+            "unknown",
+            "rejected",
+            "doubleSpend",
+            "accepted",
+            "seen",
+            "mined",
+        ]
+        .iter()
+        .filter(|word| BroadcastStatus::parse(word).unwrap().says_it_is_held())
+        .map(|word| format!("'{word}'"))
+        .collect();
+        assert_eq!(said.join(", "), HELD_WORDS);
+        // The record of an end keeps each service's latest word.
+        let end = include_str!("end_record.rs");
+        assert!(end.contains(&latest_word_condition("s.provider")));
+
+        let storage = migrated_in_memory().await;
+        let txid = "ae".repeat(32);
+        for word in ["handed", "rejected", "unknown", "doubleSpend"] {
+            let told = storage.record_broadcast_status(&txid, PROVIDER_ARCADE_V2, word);
+            told.await.unwrap();
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM broadcast_seen")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 }

@@ -45,6 +45,11 @@ use bsv_rs::transaction::Transaction;
 /// holds it, or a block does.
 const NODE_WORDS: &str = "'seen', 'mined'";
 
+/// The `broadcast_seen` words that say a service has the transaction
+/// (`BroadcastStatus::says_it_is_held`): [`NODE_WORDS`], and a broadcaster's
+/// take. Read of every row, a kept word's too (`broadcast_seen::KEPT_WORD`).
+pub(crate) const HELD_WORDS: &str = "'accepted', 'seen', 'mined'";
+
 /// Who said, in `broadcast_seen`, that a block held a payment and left the
 /// chain since ([`keep_block_word_on`]). No broadcaster has this name and it
 /// is none of the network's: a send reads the rows of the provider it goes to
@@ -432,8 +437,9 @@ pub(crate) async fn refuse_unreachable(
 
 /// THE PROOF OF `txid` IS TAKEN BACK. A block that held a payment and then
 /// stopped standing is a node's word of it still: a reorganisation takes no
-/// honest payment out of a balance. So where the proof had been checked and
-/// the store holds a received row of the txid, that word is kept: `seen`, by
+/// honest payment out of a balance, and gives back no coin of one the wallet
+/// sent. So where the proof had been checked and the store holds a row of the
+/// txid, received or its own, that word is kept: `seen`, by
 /// [`REPLACED_BLOCK`]. From a proof nobody checked nothing is known, and
 /// nothing is kept. Called ahead of the write that removes the proof and its
 /// check; [`settle_received_on`] follows it. The word keeps the time of the
@@ -448,7 +454,7 @@ pub(crate) async fn keep_block_word_on(conn: &mut SqliteConnection, txid: &str) 
         note_confiscation_on(conn, txid).await?;
     }
     let sql = format!(
-        "SELECT {} AND EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND is_outgoing = 0)",
+        "SELECT {} AND EXISTS (SELECT 1 FROM transactions WHERE txid = ?1)",
         checked_proof_condition("?1")
     );
     let held_by_a_block: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
