@@ -13,8 +13,8 @@ use tokio::sync::OnceCell;
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{
-    ladder_step, BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, LadderStep,
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_HANDED,
+    ladder_step, refuse_kept_name, BroadcastMemory, BroadcastSeenRecord, BroadcastStatus,
+    LadderStep, BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_HANDED,
     BROADCAST_STATUS_REJECTED,
 };
 
@@ -29,18 +29,7 @@ pub const MIGRATION_002_BROADCAST_SEEN_SQL: &str =
 /// Name of migration 002, as `StorageSqlx::migrate` reports it.
 pub const MIGRATION_002_BROADCAST_SEEN_NAME: &str = "002_broadcast_seen";
 
-/// Ahead of a service's name in `broadcast_seen.provider`: the row is a word by
-/// which that service said it has the transaction, kept when a later word of
-/// its own (a refusal, a double spend, "unknown") took the place of it in the
-/// service's own row ([`keep_word_on`]).
-///
-/// TWO KINDS OF READER. What holds a payment (`held_receipts`, `abort_action`,
-/// `held`) reads every row, so a kept word counts as it did. What asks for the
-/// latest word of a service does not see it: [`BroadcastMemory`]'s records, by
-/// which a send leaves bytes out, the re-ask schedule, and the record of why a
-/// payment ended (`end_record`), which keeps each service's last word. The
-/// payment's end takes it away, in the write that ends it ([`end_words_on`]).
-pub(crate) const KEPT_WORD: &str = "kept:";
+pub(crate) use crate::services::broadcast_memory::KEPT_WORD;
 
 /// The SQL condition that `provider_expr` names no kept word ([`KEPT_WORD`]).
 pub(crate) fn latest_word_condition(provider_expr: &str) -> String {
@@ -233,11 +222,7 @@ pub(crate) async fn record_broadcast_status_on(
     provider: &str,
     status: &str,
 ) -> Result<()> {
-    if provider.starts_with(KEPT_WORD) {
-        return Err(Error::InvalidArgument(format!(
-            "'{provider}' names no service: a name that begins '{KEPT_WORD}' is kept for a word this store keeps"
-        )));
-    }
+    refuse_kept_name(provider)?;
     if status == BROADCAST_STATUS_HANDED {
         // Off the ladder: a row of its own where there is none, a refresh
         // of a `handed` row, every other row left as it is.
