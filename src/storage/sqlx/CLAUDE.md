@@ -842,8 +842,9 @@ A missing ancestor fetched from a provider while a post-BEEF's ancestry is
 rebuilt (`try_network_fallback`) is the network's own bytes under the same rule
 (the keeper's reading of #459): asked for by its txid, bytes that hash to it are
 the transaction the network already holds and the node has judged; the txid
-match is the identity witness and the merkle proof, when mined, the structural
-pass's; no door.
+match, asked of whatever any services object gives, is the identity witness (bytes
+that do not hash to it are not written, #977) and the merkle proof, when mined, the
+structural pass's; no door.
 
 | Route | Judged before #426 | The reference (ts-stack@edf6e03) | The verdict |
 |---|---|---|---|
@@ -1221,7 +1222,9 @@ reads the action's raw transaction once when the action has inputs, whatever
 reference's `getRawTxOfKnownValidTransaction` (`StorageKnex.ts:507-508`)
 through `getProvenOrRawTx` (189-211): the `proven_txs` row, else a
 `proven_tx_reqs` row `unsent`, `unmined`, `unconfirmed`, `sending`, `nosend`
-or `completed` (`RAW_TX_REQ_STATUSES`); `transactions.raw_tx` alone is no such row, so
+or `completed` (`RAW_TX_REQ_STATUSES`); such a row says the transaction is held and
+its bytes are the copy that hashes to the txid, whichever row holds it
+(#977); `transactions.raw_tx` alone is no such row, so
 an `invalid` or `doubleSpend` request serves 0 though the row keeps its copy
 (#351). It parses the bytes with bsv-rs (a raw transaction that does not
 parse is the call's error, `SdkError(ReaderUnderflow { .. })` for short
