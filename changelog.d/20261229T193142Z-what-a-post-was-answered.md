@@ -22,10 +22,13 @@
   other result of that instance (`WoC`, and the classic broadcaster's own
   name).
 - A post follows no redirect and is not sent again by the HTTP client itself.
-- The broadcast memory keeps a `DOUBLE_SPEND_ATTEMPTED` heard in a post's answer or
-  in a status read under a word of its own (`doubleSpend`,
+- The broadcast memory (`broadcast_seen`) keeps a `DOUBLE_SPEND_ATTEMPTED` heard in
+  a status read under a word of its own (`doubleSpend`,
   `BroadcastStatus::DoubleSpend`) where it read `rejected`: the broadcaster keeps
-  both transactions. The ancestor goes back into the next package, as before.
+  both transactions. The ancestor goes back into the next package, as before. A
+  status read writes the word there alone; one in a post's answer is written on the
+  request's post record alone, and no refusing word of a post goes to
+  `broadcast_seen`; one that an event stream pushes is written to both.
 - Hosts: `PostBeefResult`, `GetStatusForTxidsResult` and `ArcadeTxInfo` each have new
   public fields, and `BroadcastStatus` a new variant: code that builds one of
   those by its fields, or matches the enum with no wildcard, is changed. New

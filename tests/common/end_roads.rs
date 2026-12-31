@@ -362,6 +362,18 @@ pub async fn received_and_lost() -> (StorageSqlx, String) {
 /// The rival's transaction at a coin `txid` spends, checked and mined, and
 /// `txid` ended by it. Returns the rival's txid.
 pub async fn lose(store: &StorageSqlx, txid: &str) -> String {
+    let rival = rival_proven(store, txid).await;
+    serve(store, nobody_knows().build());
+    MonitorStorage::synchronize_transaction_statuses(store)
+        .await
+        .unwrap();
+    assert_eq!(word(store, txid).await, "failed", "the payment lost");
+    rival
+}
+
+/// The checked proof of a rival's transaction at a coin `txid` spends, in the
+/// store, with nothing ended by it yet. Returns the rival's txid.
+pub async fn rival_proven(store: &StorageSqlx, txid: &str) -> String {
     let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?")
         .bind(txid)
         .fetch_one(store.pool())
@@ -399,10 +411,5 @@ pub async fn lose(store: &StorageSqlx, txid: &str) -> String {
         .bind(root);
     checked.execute(store.writer()).await.unwrap();
     store.index_inputs_again().await.unwrap();
-    serve(store, nobody_knows().build());
-    MonitorStorage::synchronize_transaction_statuses(store)
-        .await
-        .unwrap();
-    assert_eq!(word(store, txid).await, "failed", "the payment lost");
     rival.id()
 }

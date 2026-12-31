@@ -43,9 +43,10 @@ use crate::services::post_answer::ByIdAnswer;
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
 use crate::storage::sent::HeardWord;
 use crate::storage::sqlx::beaten::beaten_condition;
+use crate::storage::sqlx::broadcast_seen::latest_word_condition;
 use crate::storage::sqlx::heard;
 use crate::storage::sqlx::held_receipts::{
-    node_or_proof_condition, taken_condition, REPLACED_BLOCK,
+    node_or_proof_condition, taken_condition, HELD_WORDS, REPLACED_BLOCK,
 };
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::{hear_on, PostStart};
@@ -413,7 +414,8 @@ impl StorageSqlx {
     /// whose word here is that it is seen, a line each. One no broadcaster
     /// has taken is the send-waiting pass's. A received payment a node holds
     /// that waits, held, for its proof is among them. What the store kept of a
-    /// block that left the chain is nobody's word of now. Grouped in the order
+    /// block that left the chain, and a word kept from before a service's
+    /// latest one, are nobody's word of now. Grouped in the order
     /// of the status index, so SQLite sorts nothing.
     async fn taken_and_unproven(
         &self,
@@ -423,11 +425,12 @@ impl StorageSqlx {
                GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') AS seen_by \
              FROM proven_tx_reqs r \
              LEFT JOIN broadcast_seen s ON s.txid = r.txid \
-               AND s.status IN ('accepted', 'seen', 'mined') AND s.provider NOT IN ('network', '{REPLACED_BLOCK}') \
+               AND s.status IN ({HELD_WORDS}) AND s.provider NOT IN ('network', '{REPLACED_BLOCK}') AND {} \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
                AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
                  AND (t.status = 'unproven' OR (t.status = 'sending' AND t.is_outgoing = 0))) \
              GROUP BY r.status, r.proven_tx_req_id",
+            latest_word_condition("s.provider")
         )))
         .fetch_all(self.pool())
         .await?;

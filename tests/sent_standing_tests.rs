@@ -31,14 +31,16 @@ use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::benchmark_support::{LoopbackAnswer, LoopbackTable};
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
-use bsv_wallet_toolbox_rs::services::{Holding, PostBeefResult, PostTxResultForTxid, TakenBy};
+use bsv_wallet_toolbox_rs::services::{
+    Holding, PostBeefResult, PostTxResultForTxid, Said, StatusWord, TakenBy,
+};
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
 use bsv_wallet_toolbox_rs::{
     AuthId, HeardKind, MonitorStorage, SentBecause, SentEnd, SentEndCause, SentMay, SentStanding,
     SentState, StorageSqlx, Wallet, WalletStorageManager, WalletStorageProvider,
     WalletStorageReader, WalletStorageWriter,
 };
-use end_roads::{competitor, line, set_words, Road};
+use end_roads::{competitor, line, rival_proven, set_words, Road};
 use real_ladder::{
     over, pay as payment_out, payment, recorded, stored_bundle, Mode, Payment, Says, ARCADE,
     BITAILS, ORIGIN, WOC,
@@ -1157,8 +1159,10 @@ async fn a_mined_payment() {
         .await;
     assert_eq!(read.services.len(), 1);
     store.demote_stale_proof(&txid).await.unwrap();
+    // That a block held it is a node's word of it.
     let held = held_by(&["Arcade"]);
-    s.reads("its block left", &txid, "taken", SentMay::Wait, held)
+    let row = "its block left";
+    s.reads(row, &txid, "seen by a node", SentMay::Wait, held)
         .await;
     mined(&store, &txid).await;
     purged(&s).await;
@@ -1330,4 +1334,111 @@ async fn a_remote_store_does_not_answer() {
     );
     let asked = tokio::time::timeout(Duration::from_millis(100), port.accept()).await;
     assert!(asked.is_err(), "it was asked");
+}
+
+/// A payment kept (`noSend`) and mined, posted by its host and not by the
+/// wallet, whose block then leaves: a node had it, so the abort is refused,
+/// whatever a service says after it, and the payment holds its coins. A proof
+/// frees them of it: its own, which spends them, or a rival's at the store's
+/// depth, on which the abort is granted and gives back all but the lost one.
+#[tokio::test]
+async fn a_kept_payment_whose_block_left_holds_its_coins_until_a_proof() {
+    for ends in ["its own proof", "a rival's proof"] {
+        let (store, w, funds) = funded(2).await;
+        let txid = pay(&w, 12_000).await;
+        let s = of(&store, w.identity_key()).await;
+        let row = "kept, never posted by the wallet";
+        s.reads(row, &txid, "not sent", SentMay::Abort, None).await;
+        mined(&store, &txid).await;
+        let nothing = Some(SentBecause::NothingToDo);
+        s.reads("mined", &txid, "mined", SentMay::Wait, nothing.clone())
+            .await;
+        assert!(store.demote_stale_proof(&txid).await.unwrap());
+        let held = (false, Some(txid.clone()));
+        let row = "its block left";
+        s.reads(row, &txid, "seen by a node", SentMay::Wait, held_by(NOBODY))
+            .await;
+        for word in ["rejected", "unknown"] {
+            let told = store.record_broadcast_status(&txid, "Bitails", word);
+            told.await.unwrap();
+            let row = format!("its block left, then {word}");
+            s.reads(
+                &row,
+                &txid,
+                "seen by a node",
+                SentMay::Wait,
+                held_by(NOBODY),
+            )
+            .await;
+        }
+        for fund in &funds {
+            assert_eq!(coin(&store, fund).await, held, "{ends}");
+        }
+        if ends == "its own proof" {
+            mined(&store, &txid).await;
+            s.reads("mined again", &txid, "mined", SentMay::Wait, nothing)
+                .await;
+            for fund in &funds {
+                assert_eq!(coin(&store, fund).await, held, "{ends}: it spends them");
+            }
+            continue;
+        }
+        rival_proven(&store, &txid).await;
+        s.abort(&txid).await.unwrap();
+        assert_eq!(
+            end(&s.read(&txid).await.unwrap()).cause,
+            SentEndCause::AbortedByUser
+        );
+        let mut coins = [coin(&store, &funds[0]).await, coin(&store, &funds[1]).await];
+        coins.sort();
+        assert_eq!(coins, [held, (true, None)], "one is lost, one comes back");
+    }
+}
+
+/// A word kept beside a service's later one is that service's: the read shows
+/// the service once, by its shown name, with the later word as its last, and
+/// names it once among those that may hold the payment, beside the two that
+/// never answered.
+#[tokio::test]
+async fn a_kept_word_shows_its_service_once() {
+    let p = queued().await;
+    posted_with(
+        &p,
+        [ARCADE, BITAILS, WOC].map(|host| {
+            let says = if host == ARCADE {
+                Says::Takes
+            } else {
+                Says::Silent
+            };
+            recorded(host, says, &p.txid)
+        }),
+    )
+    .await;
+    let s = Of::a(&p);
+    let refused = Said {
+        word: Some(StatusWord::Rejected),
+        ..Default::default()
+    };
+    let told = p.store.hear_pushed_word(&p.txid, "ArcadeV2", &refused);
+    told.await.unwrap();
+    let kept: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provider, status FROM broadcast_seen WHERE txid = ? ORDER BY provider",
+    )
+    .bind(&p.txid)
+    .fetch_all(p.store.pool())
+    .await
+    .unwrap();
+    let kept: Vec<_> = kept.iter().map(|(by, word)| (&**by, &**word)).collect();
+    assert!(kept.contains(&("ArcadeV2", "rejected")), "{kept:?}");
+    assert!(kept.contains(&("kept:ArcadeV2", "seen")), "{kept:?}");
+    let because = held_by(&THREE);
+    let row = "taken, then refused by the same service";
+    let read = s
+        .reads(row, &p.txid, "seen by a node", SentMay::Wait, because)
+        .await;
+    let names: Vec<&str> = read.services.iter().map(|said| &*said.service).collect();
+    assert_eq!(names, THREE);
+    let arcade = &read.services[0];
+    assert_eq!(arcade.last.as_ref().unwrap().kind, HeardKind::Refused);
+    assert!(arcade.last_take.is_some(), "{arcade:?}");
 }

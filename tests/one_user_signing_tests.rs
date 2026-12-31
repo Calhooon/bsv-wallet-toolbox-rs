@@ -47,6 +47,8 @@
 //!   receipt of its bytes it is held, and answered so;
 //! - a received payment whose proof is taken back is counted or held on what
 //!   else is known of it;
+//! - a payment of the wallet's own whose checked proof is taken back keeps a
+//!   node's word of it, that a block held it;
 //! - the purge leaves the request of a failed payment that the unfail pass asks
 //!   about (#1097);
 //! - a proof taken back leaves the bytes of its transaction in `spenders`,
@@ -56,7 +58,8 @@
 //!   holds its own is read from that row, a listing of actions among what
 //!   reads it (#977);
 //! - bytes the services give that do not hash to the txid asked for, as this
-//!   file's do, are not written, and no proof of them is (#977).
+//!   file's do, are not written, and no proof of them is (#977);
+//! - the end of a payment ends the words by which services had it (#1111).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1392,6 +1395,7 @@ const NAMED: &[(&str, &str)] = &[
     (": its parent refused", KEEPS_THE_WORD),
     (": its parent retired", KEEPS_THE_WORD),
     ("its named payment given up: ", "an abort ends the request"),
+    ("its ancestor's coin lost, then ", WORDS_END),
     (": a take", "the store holds no transaction of the txid"),
     (
         ": a bare success",
@@ -1413,11 +1417,12 @@ const NAMED: &[(&str, &str)] = &[
     ("SignAgain, returnTXIDOnly", OWN_OPTION),
 ];
 
+const WORDS_END: &str = "the end of a payment ends the words by which services had it";
 const KEPT_TO_ASK: &str =
     "the purge leaves the request of a failed payment the unfail pass asks about";
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
 const PROOF_GONE: &str =
-    "a received payment whose proof is taken back reads what else is known of it";
+    "a payment whose checked proof is taken back keeps that a block held it, a received one reads by it";
 const LAST_COPY: &str =
     "the bytes of a transaction whose proof is taken back are kept where no other copy is";
 const RIGHT_COPY: &str = "of the rows of a transaction the one whose bytes hash to its txid is \
