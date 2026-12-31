@@ -255,7 +255,10 @@ pub(super) async fn refuse_over_failed_on(
     read: Option<Beef>,
     raw_tx: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let (Some(stored), Ok(roots)) = (stored, parse_input_txids(raw_tx)) else {
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let Ok(roots) = parse_input_txids(raw_tx) else {
         return Ok(None);
     };
     let Under { failed, cut } = failed_under(conn, stored, read, &roots).await?;

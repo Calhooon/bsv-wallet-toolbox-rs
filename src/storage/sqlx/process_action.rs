@@ -380,15 +380,19 @@ async fn create_or_update_proven_tx_req(
 /// transaction's bytes and its input BEEF.
 type SendRequest = (i64, String, String, Vec<u8>, Option<Vec<u8>>);
 
-/// The request of `txid`.
+/// The request of `txid`, its input BEEF only where it is needed: where the
+/// send posts it, or where the store holds a failed payment to look for in it.
 async fn find_proven_tx_req_by_txid(
     conn: &mut SqliteConnection,
     txid: &str,
+    posts: bool,
 ) -> Result<Option<SendRequest>> {
     Ok(sqlx::query_as(
-        "SELECT proven_tx_req_id, status, history, raw_tx, input_beef \
-         FROM proven_tx_reqs WHERE txid = ?",
+        "SELECT proven_tx_req_id, status, history, raw_tx, \
+         CASE WHEN ? OR EXISTS (SELECT 1 FROM transactions WHERE status = 'failed') \
+           THEN input_beef END FROM proven_tx_reqs WHERE txid = ?",
     )
+    .bind(posts)
     .bind(txid)
     .fetch_optional(&mut *conn)
     .await?)
@@ -1455,7 +1459,7 @@ async fn queue_sends(
         }
         let req = match made.take_if(|_| own == Some(txid.as_str())) {
             Some(made) => Some(made),
-            None => find_proven_tx_req_by_txid(&mut *tx, txid).await?,
+            None => find_proven_tx_req_by_txid(&mut *tx, txid, !args.is_delayed).await?,
         };
 
         if let Some((req_id, current_status, history, raw_tx, mut input_beef)) = req {

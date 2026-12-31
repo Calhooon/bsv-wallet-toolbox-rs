@@ -345,3 +345,38 @@ async fn what_waits_two_links_below_the_failed_payment_is_ended() {
         close(run.store).await;
     }
 }
+
+/// Queued beside a new action, a payment is as it stands: its bundle is read
+/// where the send posts it, or where the store holds a failed payment, and by
+/// no other send. (A bundle that does not read is what tells.)
+#[tokio::test]
+async fn a_queued_send_reads_no_bundle_where_no_payment_failed() {
+    for (failed, delayed, reads) in [
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        let (file, run) =
+            scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+        let coins = [KEPT, OF_C];
+        let made = run
+            .offering(args(SMALL, true, true, false), &coins, &[])
+            .await;
+        let mut damage = "UPDATE proven_tx_reqs SET input_beef = 7 WHERE txid = \
+                          (SELECT txid FROM transactions WHERE transaction_id = 5);"
+            .to_string();
+        if failed {
+            damage += "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2;";
+        }
+        write_in(&file, &damage).await;
+        run.calls();
+        let answer = run.beside(&made, delayed).await;
+        let said = (
+            answer.contains("while decoding"),
+            answer.contains("sendWith"),
+        );
+        assert_eq!(said, (reads, !reads), "{failed} {delayed}: {answer}");
+        close(run.store).await;
+    }
+}
