@@ -223,13 +223,20 @@ async fn keep_word_on(conn: &mut SqliteConnection, txid: &str, provider: &str) -
 }
 
 /// Apply one ladder record on an open connection (inside the caller's
-/// transaction). The internalize path records a mined proof through it.
+/// transaction). The internalize path records a mined proof through it. A
+/// `provider` that reads as a kept word ([`KEPT_WORD`]) is refused: its row
+/// would be hidden from every reader of the latest word.
 pub(crate) async fn record_broadcast_status_on(
     conn: &mut SqliteConnection,
     txid: &str,
     provider: &str,
     status: &str,
 ) -> Result<()> {
+    if provider.starts_with(KEPT_WORD) {
+        return Err(Error::InvalidArgument(format!(
+            "'{provider}' names no service: a name that begins '{KEPT_WORD}' is kept for a word this store keeps"
+        )));
+    }
     if status == BROADCAST_STATUS_HANDED {
         // Off the ladder: a row of its own where there is none, a refresh
         // of a `handed` row, every other row left as it is.
@@ -557,6 +564,11 @@ impl StorageSqlx {
     /// negative word replaces a `seen` or an `accepted` as the service's latest;
     /// that it said it has the transaction is kept, and holds the payment as
     /// before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a word that is none of the memory's, and
+    /// for a `provider` that begins `kept:`, the store's own mark of a kept word.
     pub async fn record_broadcast_status(
         &self,
         txid: &str,
@@ -1290,6 +1302,45 @@ mod tests {
                 let node = super::super::held_receipts::a_node_holds(&mut conn, &txid).await;
                 assert_eq!(node.unwrap(), holds, "{case}");
             }
+        }
+    }
+
+    /// A name that reads as a kept word is no service's: refused, by its type
+    /// and with the name in the text, for every word and by every door, and
+    /// nothing is written.
+    #[tokio::test]
+    async fn a_service_named_as_a_kept_word_is_refused() {
+        let storage = migrated_in_memory().await;
+        let txids = ["b0".repeat(32)];
+        let memory = storage.sqlx_broadcast_memory();
+        for name in ["kept:", "kept:ArcadeV2"] {
+            for word in ["handed", "unknown", "rejected", "accepted", "seen", "mined"] {
+                for told in [
+                    storage.record_broadcast_status(&txids[0], name, word).await,
+                    memory
+                        .record_broadcast_status_many(name, word, &txids)
+                        .await,
+                ] {
+                    let refused = told.unwrap_err();
+                    let by_type = matches!(refused, Error::InvalidArgument(_));
+                    assert!(by_type, "{name} {word}: {refused:?}");
+                    assert!(
+                        refused.to_string().contains(&format!("'{name}'")),
+                        "{refused}"
+                    );
+                }
+            }
+        }
+        let rows = "SELECT COUNT(*) FROM broadcast_seen";
+        let rows: i64 = sqlx::query_scalar(rows)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        // The mark is the beginning alone.
+        for name in ["Kept", "a kept:one"] {
+            let told = storage.record_broadcast_status(&txids[0], name, "seen");
+            told.await.unwrap();
         }
     }
 }
