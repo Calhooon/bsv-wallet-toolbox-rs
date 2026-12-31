@@ -791,37 +791,57 @@ async fn scene_2_received_the_answer_to_a_later_post_leaves_the_word() {
 }
 
 /// The post of an action built on the payment, ten minutes after A's word:
-/// the services ask A about the payment, by its id.
+/// the services ask A about the payment, by its id. One that A says it has not
+/// goes with its child (`/txs`); one it still says it has does not (`/tx`).
 #[tokio::test]
-async fn scene_2_the_read_of_a_payment_by_its_id_before_a_child_is_posted_replaces_seen() {
+async fn scene_2_the_read_of_a_payment_by_its_id_before_a_child_is_posted_keeps_seen_and_sends_the_parent(
+) {
     let mut read = Vec::new();
     for kind in [OwnPosted, Received] {
         for (name, says) in [
+            ("SEEN_ON_NETWORK", Some("SEEN_ON_NETWORK")),
             ("404", None),
             ("REJECTED", Some("REJECTED")),
             ("DOUBLE_SPEND_ATTEMPTED", Some("DOUBLE_SPEND_ATTEMPTED")),
         ] {
             let scene = Scene::new(kind, Seen).await;
+            let request = "SELECT status FROM proven_tx_reqs WHERE txid = ?";
+            let request = (request, scene.one(request).await);
             scene.a_day_passes().await;
             let table = LoopbackTable::new();
             table.on("POST", ARCADE, "/tx", arcade("SEEN_ON_NETWORK", ""));
+            let two = json!({ "submitted": 2, "duplicates": 0, "total": 2 });
+            table.on("POST", ARCADE, "/txs", Answer::json(202, &two));
             let status = says.map_or(Answer::status(404, ""), |w| arcade(w, &scene.txid));
             table.on("GET", ARCADE, &format!("/tx/{}", scene.txid), status);
             let one_by_one = (Mode::Arcade, PostBeefMode::UntilSuccess);
             let wallet = scene.wallet(over(one_by_one, &table)).await;
             let args = real_ladder::pay(false);
             wallet.create_action(args, Some(ORIGIN)).await.unwrap();
-            assert!(posts(&table) > 0);
-            read.push(format!("{kind:?}, {name}: {}", scene.words().await));
+            let sent = table.requests();
+            let sent: Vec<&str> = sent
+                .iter()
+                .filter(|r| r.starts_with("POST ") && r.contains(ARCADE))
+                .filter_map(|r| r.rsplit('/').next())
+                .collect();
+            assert_eq!(scene.one(request.0).await, request.1);
+            read.push(format!(
+                "{kind:?}, {name}: posted to /{}; {}; balance {}",
+                sent.join(" /"),
+                scene.words().await,
+                scene.balance().await
+            ));
         }
     }
     told(&read, &[
-        "OwnPosted, 404: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
-        "OwnPosted, REJECTED: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
-        "OwnPosted, DOUBLE_SPEND_ATTEMPTED: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
-        "Received, 404: [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
-        "Received, REJECTED: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
-        "Received, DOUBLE_SPEND_ATTEMPTED: [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+        "OwnPosted, SEEN_ON_NETWORK: posted to /tx; [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 7454",
+        "OwnPosted, 404: posted to /txs; [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 7454",
+        "OwnPosted, REJECTED: posted to /txs; [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 7454",
+        "OwnPosted, DOUBLE_SPEND_ATTEMPTED: posted to /txs; [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 7454",
+        "Received, SEEN_ON_NETWORK: posted to /tx; [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 3477",
+        "Received, 404: posted to /txs; [ArcadeV2=unknown kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 3477",
+        "Received, REJECTED: posted to /txs; [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 3477",
+        "Received, DOUBLE_SPEND_ATTEMPTED: posted to /txs; [ArcadeV2=doubleSpend kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 3477",
     ]);
 }
 
