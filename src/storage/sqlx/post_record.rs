@@ -119,8 +119,10 @@
 //! carry whole and writes the start, and `storage::HostPost::report` writes
 //! the words, presenting that guard. IT IS ABOUT the payments the store held
 //! in the write of its start: it is a post OF those the host named, and it
-//! carried the others that write marked. That set is the handle's and does
-//! not grow: a named transaction the store did not hold is none of it, also
+//! carried the others that write marked. ONE THE HOST NAMES WITHOUT ITS BYTES
+//! refuses the post where the store holds anything of it (an action, a request,
+//! a proof), and is recorded nowhere where it holds nothing. That set is the
+//! handle's and does not grow: a named transaction the store did not hold is none of it, also
 //! where it has entered since, and what the post carried is reported on
 //! whatever the named one is. Its report lets a payment go in a last write of
 //! its own (`write_host_report`), so one that answers an error frees none.
@@ -716,6 +718,24 @@ pub(super) async fn standings_on(
     Ok(standings)
 }
 
+/// The first of `txids` (lower case) the store holds anything of: an action, a
+/// request or a proof.
+async fn first_held_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<Option<String>> {
+    if txids.is_empty() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT c.value FROM json_each(?) c \
+         WHERE EXISTS (SELECT 1 FROM transactions WHERE txid IN (c.value, upper(c.value))) \
+            OR EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid IN (c.value, upper(c.value))) \
+            OR EXISTS (SELECT 1 FROM proven_txs WHERE txid IN (c.value, upper(c.value))) \
+         LIMIT 1",
+    )
+    .bind(serde_json::to_string(txids)?)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 impl super::StorageSqlx {
     /// A post of `txids`, the transactions its bundle carries whole, is in
     /// flight in this process until the guard is dropped. Taken ahead of
@@ -810,10 +830,11 @@ impl super::StorageSqlx {
 
     /// GUARD and START of a post the host makes itself
     /// (`WalletStorageProvider::host_post`): what the bundle carries whole is
-    /// read from its bytes, as for every path here. The post is made for
-    /// those of `txids` the wallet holds, read in the write of the start; one
-    /// it does not is only carried, the guard over it as its bytes leave. One
-    /// it holds and the bundle does not carry whole refuses the post.
+    /// read from its bytes, as for every path here, and nothing is recorded of
+    /// any other transaction. The post is made for those of `txids` the wallet
+    /// holds, read in the write of the start; one it does not is only carried,
+    /// the guard over it as its bytes leave. One named whose bytes the bundle
+    /// does not carry refuses the post where the store holds anything of it.
     pub(super) async fn start_host_post(
         &self,
         beef: &[u8],
@@ -825,26 +846,22 @@ impl super::StorageSqlx {
             ));
         }
         let beef = bsv_rs::transaction::Beef::from_binary(beef)?;
-        let whole = super::recovery_records::carried_whole(&beef);
-        let mut carried = whole.clone();
-        let named: Vec<String> = txids.iter().map(|txid| txid.to_ascii_lowercase()).collect();
-        for txid in &named {
-            if !carried.contains(txid) {
-                carried.push(txid.clone());
-            }
-        }
+        let carried = super::recovery_records::carried_whole(&beef);
+        let named = txids.iter().map(|txid| txid.to_ascii_lowercase());
+        let (named, without): (Vec<String>, Vec<String>) =
+            named.partition(|txid| carried.contains(txid));
         let guard = self.in_flight(&carried);
         let own = guard.own();
         let mut tx = self.write_tx().await?;
-        let standings = standings_on(&mut tx, &named).await?.of.into_iter();
-        let held = standings.filter(|(_, standing)| standing.rows > 0);
-        let held: Vec<String> = held.map(|(txid, _)| txid).collect();
         // Its words would be recorded of a transaction whose bytes never left.
-        if let Some(txid) = held.iter().find(|txid| !whole.contains(txid)) {
+        if let Some(txid) = first_held_on(&mut tx, &without).await? {
             return Err(crate::Error::ValidationError(format!(
                 "a host's post is made for {txid}, whose bytes its bundle does not carry"
             )));
         }
+        let standings = standings_on(&mut tx, &named).await?.of.into_iter();
+        let held = standings.filter(|(_, standing)| standing.rows > 0);
+        let held: Vec<String> = held.map(|(txid, _)| txid).collect();
         let start = self.start_post_on(&mut tx, own, &held, &carried).await?;
         self.mark_on(&mut tx, &start.or_failed_ancestor()?).await?;
         super::storage_sqlx::commit(tx).await?;

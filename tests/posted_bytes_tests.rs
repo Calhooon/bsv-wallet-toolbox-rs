@@ -284,6 +284,16 @@ impl World {
         })
     }
 
+    /// P's request's bytes beside what they are built on, as a host posts them.
+    async fn bundle_of_p(&self) -> Vec<u8> {
+        let read = "SELECT raw_tx, input_beef FROM proven_tx_reqs WHERE txid = ?";
+        let read = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(read).bind(&self.p);
+        let (raw, input) = read.fetch_one(self.store.pool()).await.unwrap();
+        let mut bundle = Beef::from_binary(&input).unwrap();
+        bundle.merge_raw_tx(raw, None).unwrap();
+        bundle.to_binary().unwrap()
+    }
+
     /// What was posted since the last look: the transactions each bundle
     /// carries whole, and those it was posted for.
     fn left(&self) -> String {
@@ -493,6 +503,157 @@ async fn two_sent_together_one_with_anothers_bytes() {
         }
     }
     recorded("two sent together one with anothers bytes", &said);
+}
+
+/// What the store holds of a transaction X that is not the wallet's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OfX {
+    /// A request alone, as a fetch of an ancestor's bytes leaves one.
+    WaitingRequest,
+    /// A request alone whose transaction is proven.
+    CompletedRequest,
+    /// Its proof alone.
+    Proof,
+    Nothing,
+}
+
+/// Every word the store keeps of X.
+async fn kept_of(store: &StorageSqlx, x: &str) -> Vec<String> {
+    let read = "SELECT 'request ' || status || ' ' || history FROM proven_tx_reqs WHERE txid = ?1 \
+         UNION ALL SELECT 'action ' || status FROM transactions WHERE txid = ?1 \
+         UNION ALL SELECT 'record ' || posted FROM action_records WHERE txid = ?1 \
+         UNION ALL SELECT 'heard ' || provider || status FROM broadcast_seen WHERE txid = ?1";
+    let read = sqlx::query_scalar(read).bind(x);
+    read.fetch_all(store.pool()).await.unwrap()
+}
+
+/// A host's post names X, alone or beside P, in small letters or in capitals,
+/// and its bundle carries P whole and X's bytes nowhere: refused where the
+/// store holds anything of X, and nothing is written of X or of P; made where
+/// it holds nothing, and nothing is written of X.
+#[tokio::test]
+async fn a_host_names_a_transaction_its_bundle_does_not_carry() {
+    for of_x in [
+        OfX::WaitingRequest,
+        OfX::CompletedRequest,
+        OfX::Proof,
+        OfX::Nothing,
+    ] {
+        for (beside_p, capitals) in [(false, false), (true, false), (true, true)] {
+            let row = format!("{of_x:?}, beside P {beside_p}, in capitals {capitals}");
+            let world = World::new(Road::Host).await;
+            let (store, p) = (&world.store, &world.p);
+            let bundle = world.bundle_of_p().await;
+            let x = Transaction::from_binary(&world.anothers).unwrap().id();
+            let statement = match of_x {
+                OfX::WaitingRequest => {
+                    "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history, notify, created_at, \
+                     updated_at) VALUES (?, 'unmined', ?, '{}', '{}', ?3, ?3)"
+                }
+                OfX::CompletedRequest => {
+                    "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history, notify, created_at, \
+                     updated_at) VALUES (?, 'completed', ?, '{}', '{}', ?3, ?3)"
+                }
+                OfX::Proof => {
+                    "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, \
+                     merkle_path, raw_tx, created_at, updated_at) \
+                     VALUES (?1, 1, 0, '', '', x'', ?2, ?3, ?3)"
+                }
+                OfX::Nothing => "",
+            };
+            if of_x != OfX::Nothing {
+                let held = sqlx::query(statement).bind(&x).bind(&world.anothers);
+                let held = held.bind(chrono::Utc::now());
+                held.execute(store.writer()).await.unwrap();
+            }
+            let before = (kept_of(store, &x).await, kept_of(store, p).await);
+            let mut named = vec![if capitals {
+                x.to_ascii_uppercase()
+            } else {
+                x.clone()
+            }];
+            if beside_p {
+                named.insert(0, p.clone());
+            }
+            match store.host_post(&bundle, &named).await {
+                Err(e) => {
+                    assert_ne!(of_x, OfX::Nothing, "{row}: {e}");
+                    let refusal = format!(
+                        "a host's post is made for {x}, whose bytes its bundle does not carry"
+                    );
+                    assert!(e.to_string().ends_with(&refusal), "{row}: {e}");
+                    let after = (kept_of(store, &x).await, kept_of(store, p).await);
+                    assert_eq!(after, before, "{row}");
+                }
+                Ok(post) => {
+                    let words = world.w.services().post_beef(&bundle, &named).await.unwrap();
+                    post.report(&words).await.unwrap();
+                    assert_eq!(kept_of(store, &x).await, before.0, "{row}: written of X");
+                    assert_eq!(of_x, OfX::Nothing, "{row}: the post is made");
+                    let of_p = store.post_record(&world.auth, p).await.unwrap();
+                    assert!(of_p.written_as_leaving, "{row}: P's bytes left");
+                    assert_eq!(!of_p.unreported, beside_p, "{row}: a post of P alone");
+                }
+            }
+        }
+    }
+}
+
+/// A transaction named and not carried, of which the store holds nothing, is
+/// not in flight while the post is out: P is, whose bytes leave.
+#[tokio::test]
+async fn a_transaction_named_and_not_carried_is_not_in_flight() {
+    let world = World::new(Road::Host).await;
+    let bundle = world.bundle_of_p().await;
+    let x = Transaction::from_binary(&world.anothers).unwrap().id();
+    let named = [world.p.clone(), x.clone()];
+    let post = world.store.host_post(&bundle, &named).await.unwrap();
+    // X enters the store as the wallet's while the post is out.
+    let enters = "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+         txid, description, created_at, updated_at) VALUES (?, 'nosend', 'x', 1, 0, ?, 'x', ?3, ?3)";
+    let enters = sqlx::query(enters).bind(world.auth.user_id).bind(&x);
+    let enters = enters.bind(chrono::Utc::now());
+    enters.execute(world.store.writer()).await.unwrap();
+    let mut out = Vec::new();
+    for txid in &named {
+        let record = world.store.post_record(&world.auth, txid).await.unwrap();
+        out.push((record.in_flight, record.written_as_leaving));
+    }
+    drop(post);
+    assert_eq!(out, [(true, true), (false, false)]);
+}
+
+/// The coin's maker, which the store holds, rides in the bundle by its txid
+/// alone: the post of P is made and nothing is written of the maker; named, it
+/// is refused.
+#[tokio::test]
+async fn an_ancestor_by_its_txid_alone_is_carried_and_not_named() {
+    let world = World::new(Road::Host).await;
+    let (store, p) = (&world.store, &world.p);
+    let coin = world.names.iter().find(|(_, name)| *name == "coin");
+    let coin = coin.unwrap().0.clone();
+    let mut bundle = Beef::from_binary(&world.bundle_of_p().await).unwrap();
+    bundle.make_txid_only(coin.parse().unwrap());
+    let entry = bundle.find_txid(coin.parse().unwrap()).unwrap();
+    assert!(entry.is_txid_only());
+    let bundle = bundle.to_binary().unwrap();
+    let before = kept_of(store, &coin).await;
+
+    let both = [p.clone(), coin.clone()];
+    let refused = store.host_post(&bundle, &both).await.unwrap_err();
+    let refusal =
+        format!("a host's post is made for {coin}, whose bytes its bundle does not carry");
+    assert!(refused.to_string().ends_with(&refusal), "{refused}");
+    let record = store.post_record(&world.auth, p).await.unwrap();
+    assert!(!record.written_as_leaving);
+
+    let named = std::slice::from_ref(p);
+    let post = store.host_post(&bundle, named).await.unwrap();
+    let words = world.w.services().post_beef(&bundle, named).await.unwrap();
+    post.report(&words).await.unwrap();
+    let record = store.post_record(&world.auth, p).await.unwrap();
+    assert!(record.written_as_leaving && !record.unreported);
+    assert_eq!(kept_of(store, &coin).await, before);
 }
 
 /// Two tests a road: another's bytes, and none.
