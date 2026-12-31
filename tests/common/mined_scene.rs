@@ -196,6 +196,9 @@ impl Scene {
             Ok(_) => "not accepted".into(),
             Err(e) => {
                 let said = e.to_string();
+                if said.contains("RootNotCarried") {
+                    return "refused by its root".into();
+                }
                 assert!(
                     said.contains("Target transaction of internalizeAction has invalid status: "),
                     "{said}"
@@ -235,18 +238,29 @@ impl Scene {
         String::new()
     }
 
-    /// Two simulated days of the Monitor's own tasks.
+    /// Two simulated days of the Monitor's own tasks; none tells of an error.
     pub async fn two_days(&self) {
+        let told = self.two_days_of(true).await;
+        assert!(told.is_empty(), "{told:?}");
+    }
+
+    /// Two simulated days of the Monitor's own tasks, with new headers in them
+    /// or none, by which no block ages; the errors told of.
+    pub async fn two_days_of(&self, headers: bool) -> Vec<String> {
+        let mut told = Vec::new();
         for (minutes, daily) in DAYS {
             self.later_by(minutes).await;
             let mut options = MonitorOptions::default();
             options.tasks.check_no_sends.enabled = daily;
+            options.tasks.new_header.enabled = headers;
             let store = Arc::new(self.store.clone());
             let monitor = Monitor::with_options(store, self.net.clone(), options);
             for (task, ran) in monitor.run_once().await.unwrap() {
-                assert!(ran.errors.is_empty(), "{task:?}: {:?}", ran.errors);
+                let errors = ran.errors.iter();
+                told.extend(errors.map(|error| format!("{task:?}: {error}")));
             }
         }
+        told
     }
 
     /// `minutes` pass.
