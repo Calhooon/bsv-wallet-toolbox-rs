@@ -998,3 +998,46 @@ async fn a_queued_payment_over_a_coin_whose_parent_only_a_path_names() {
         &heard,
     );
 }
+
+/// Services that answer another transaction's bytes for X have nothing of it:
+/// a listing refuses the coin as it does where they have none, nothing is
+/// written, and a transaction the store has no row of gets none.
+#[tokio::test]
+async fn fetched_bytes_that_do_not_hash_to_the_txid_are_not_written() {
+    let mut heard = String::new();
+    for no_rows in [false, true] {
+        for held in [Held::Nothing, Held::Anothers] {
+            for given in [None, Some(anothers())] {
+                let coins = Coins::new().await;
+                hold(&coins.store, &coins.x, held).await;
+                if no_rows {
+                    // The coin's own row is all that names X.
+                    for statement in [
+                        "UPDATE proven_tx_reqs SET proven_tx_id = NULL WHERE txid = ?",
+                        "DELETE FROM proven_tx_reqs WHERE txid = ?",
+                    ] {
+                        sql(&coins.store, statement, &coins.x).await;
+                    }
+                }
+                let net = Net::with(given.clone().map(|raw| (coins.x.clone(), raw)));
+                let net = Arc::new(net);
+                coins.store.set_services(net.clone());
+                let mut second = coins.store.pool().acquire().await.unwrap();
+                let version = || sqlx::query_scalar::<_, i64>("PRAGMA data_version");
+                let before = version().fetch_one(&mut *second).await.unwrap();
+                let answer = listing(&coins).await;
+                let after = version().fetch_one(&mut *second).await.unwrap();
+                assert_eq!(net.asked(&coins.x), 1);
+                let wrote = if after == before {
+                    "nothing written"
+                } else {
+                    "WRITTEN"
+                };
+                let given = given.map_or("nothing", |_| "another's");
+                let request = if no_rows { "no request" } else { "a request" };
+                heard += &format!("{held:?}, {request}, given {given}: {answer}, {wrote}\n");
+            }
+        }
+    }
+    recorded("bytes fetched of another transaction", &heard);
+}

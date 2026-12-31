@@ -7,6 +7,7 @@ use super::beef_walk::beef_bfs_walk;
 use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
+use crate::proof_leaf::hashes_to;
 use crate::services::traits::{BlockHeader, WalletServices};
 use crate::storage::sqlx::unread_bytes::right_on;
 use crate::storage::traits::WalletStorageReader;
@@ -352,9 +353,10 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
     Ok(beef)
 }
 
-/// The bytes of `txid` a provider gave, stored as a request that waits for its
-/// proof, with what they spend, and in each row of it that held a wrong copy:
-/// one write, all or nothing.
+/// The bytes of `txid` a provider gave, which hash to it (the caller has seen
+/// to that), stored as a request that waits for its proof, with what they
+/// spend, and in each row of it that held a wrong copy: one write, all or
+/// nothing.
 async fn store_fetched_bytes(
     storage: &StorageSqlx,
     txid: &str,
@@ -376,9 +378,7 @@ async fn store_fetched_bytes(
     .execute(&mut *write)
     .await?;
     // A row that was there keeps no other bytes beside them.
-    if crate::proof_leaf::hashes_to(raw_tx, txid) {
-        right_on(&mut write, txid, raw_tx).await?;
-    }
+    right_on(&mut write, txid, raw_tx).await?;
     super::super::recovery_records::record_inputs_on(&mut write, txid, raw_tx).await?;
     commit(write).await
 }
@@ -393,7 +393,12 @@ async fn store_fetched_bytes(
 /// This matches the Go toolbox's `TxGetterFcn` callback and the TS toolbox's
 /// `getProvenOrRawTxFromServices()` behavior.
 ///
+/// Bytes that do not hash to `txid` are no answer, whoever gave them: nothing
+/// is written, and the services do not have it. A proof whose row lacked the
+/// bytes proves them now, and the services are not asked for another.
+///
 /// # Arguments
+/// * `conn` - where the store is read
 /// * `storage` - Optional storage backend (provides services access; the
 ///   fetched tx is stored through its writer, after the fetch)
 /// * `txid` - The transaction ID to fetch
@@ -402,6 +407,7 @@ async fn store_fetched_bytes(
 /// * `Ok(Some(BeefTxData))` - If the tx was fetched from the network
 /// * `Ok(None)` - If services are unavailable or the tx was not found
 pub(super) async fn try_network_fallback(
+    conn: &mut SqliteConnection,
     storage: Option<&StorageSqlx>,
     txid: &str,
 ) -> Result<Option<BeefTxData>> {
@@ -424,6 +430,15 @@ pub(super) async fn try_network_fallback(
     match services.get_raw_tx(txid, false).await {
         Ok(result) => {
             if let Some(ref raw_tx) = result.raw_tx {
+                if !hashes_to(raw_tx, txid) {
+                    tracing::warn!(
+                        txid = %txid,
+                        provider = %result.name,
+                        marker = "fetched_bytes_not_of_txid",
+                        "the bytes the services gave do not hash to the txid asked for: not used"
+                    );
+                    return Ok(None);
+                }
                 tracing::info!(
                     txid = %txid,
                     provider = %result.name,
@@ -437,10 +452,13 @@ pub(super) async fn try_network_fallback(
                     tracing::debug!(txid = %txid, error = %e, "the fetched raw tx was not stored");
                 }
 
-                // Also try to get the merkle proof from the network, and record
-                // it: a proof fetched and thrown away has to be fetched again on
-                // every later spend.
-                let merkle_path = fetch_and_store_merkle_path(storage, txid, None).await;
+                // The proof in hand, else the network's, recorded: one fetched
+                // and thrown away has to be fetched again on every later spend.
+                let held = sqlx::query_scalar("SELECT merkle_path FROM proven_txs WHERE txid = ?");
+                let merkle_path = match held.bind(txid).fetch_optional(&mut *conn).await? {
+                    None => fetch_and_store_merkle_path(storage, txid, None).await,
+                    held => held,
+                };
 
                 return Ok(Some(BeefTxData {
                     raw_tx: raw_tx.clone(),

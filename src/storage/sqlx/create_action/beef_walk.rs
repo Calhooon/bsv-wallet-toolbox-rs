@@ -354,7 +354,7 @@ pub(super) async fn walk_noting_unread(
 
         // Fix 3: Network fallback — if not found locally, try fetching from services
         let tx_data_opt = if tx_data_opt.is_none() {
-            try_network_fallback(storage, &txid).await?
+            try_network_fallback(&mut *conn, storage, &txid).await?
         } else {
             tx_data_opt
         };

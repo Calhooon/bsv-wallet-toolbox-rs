@@ -189,9 +189,9 @@ neighbour FirstParent, X OwnInOneRow, Only: built of C
 
 ## a listing of a coin whose parent only a path names
 neighbour None, X Nothing, the services have it: false: C+G, NOT WHOLE, X asked for 1
-neighbour None, X Nothing, the services have it: true: C+G+X, NOT WHOLE, X asked for 1
+neighbour None, X Nothing, the services have it: true: C+G+X, whole, X asked for 1
 neighbour None, X Anothers, the services have it: false: C+G, NOT WHOLE, X asked for 1
-neighbour None, X Anothers, the services have it: true: C+G+X, NOT WHOLE, X asked for 1
+neighbour None, X Anothers, the services have it: true: C+G+X, whole, X asked for 1
 neighbour None, X OwnInOneRow, the services have it: false: C+G+X, whole, X asked for 0
 neighbour None, X OwnInOneRow, the services have it: true: C+G+X, whole, X asked for 0
 neighbour Beside, X Nothing, the services have it: false: C+G, NOT WHOLE, X asked for 1
@@ -215,9 +215,9 @@ neighbour FirstParent, X OwnInOneRow, the services have it: true: C+G+X, whole, 
 
 ## a queued payment over a coin whose parent only a path names
 neighbour None, X Nothing, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
-neighbour None, X Nothing, the services have it: true: C+G+X+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour None, X Nothing, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
 neighbour None, X Anothers, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
-neighbour None, X Anothers, the services have it: true: C+G+X+the payment, NOT WHOLE, X asked for 1, then unmined
+neighbour None, X Anothers, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
 neighbour None, X OwnInOneRow, the services have it: false: C+G+X+the payment, whole, X asked for 0, then unmined
 neighbour None, X OwnInOneRow, the services have it: true: C+G+X+the payment, whole, X asked for 0, then unmined
 neighbour Beside, X Nothing, the services have it: false: C+G+the payment, NOT WHOLE, X asked for 1, then unmined
@@ -238,3 +238,13 @@ neighbour FirstParent, X Anothers, the services have it: false: C+G+the payment,
 neighbour FirstParent, X Anothers, the services have it: true: C+G+X+the payment, whole, X asked for 1, then unmined
 neighbour FirstParent, X OwnInOneRow, the services have it: false: C+G+X+the payment, whole, X asked for 0, then unmined
 neighbour FirstParent, X OwnInOneRow, the services have it: true: C+G+X+the payment, whole, X asked for 0, then unmined
+
+## bytes fetched of another transaction
+Nothing, a request, given nothing: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Nothing, a request, given another's: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Anothers, a request, given nothing: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Anothers, a request, given another's: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Nothing, no request, given nothing: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Nothing, no request, given another's: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Anothers, no request, given nothing: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+Anothers, no request, given another's: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
