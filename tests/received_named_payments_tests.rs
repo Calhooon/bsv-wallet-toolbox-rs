@@ -808,3 +808,73 @@ async fn a_label_that_names_a_payment_that_waits_beside_a_rival_opens_no_coin_of
     assert_eq!(cells, 540);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
+
+/// The label is the word about a proof, not about a payment that failed. Where
+/// the payment A was made on is `failed` in this wallet, an action is given no
+/// coin of A by any road under any label: where the rule for A is met it is
+/// refused by the failed payment, else by the rule, which is asked first. B's
+/// coins, over a parent of their own, are given as the label says.
+#[tokio::test]
+async fn no_label_opens_a_coin_of_a_payment_that_stands_on_a_failed_one() {
+    let mut cells = 0;
+    for least in SETTINGS {
+        let s = Scene::at(least, true).await;
+        let store = s.w.store();
+        let under: String = sqlx::query_scalar("SELECT source_txid FROM tx_inputs WHERE txid = ?")
+            .bind(&s.a)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+             description, txid) SELECT user_id, 'failed', 'under A', 1, 0, 'ended', ? \
+             FROM transactions LIMIT 1",
+        )
+        .bind(&under)
+        .execute(store.writer())
+        .await
+        .unwrap();
+        let failed = format!(
+            "Failed ancestor: {under} is failed in this wallet; nothing built on it is \
+             assembled or broadcast"
+        );
+        let (of_a, of_b) = (s.ids[0], s.ids[1]);
+        for word in [Word::None, Word::Whole, Word::A, Word::B, Word::AAndB] {
+            let labels = s.labels(word);
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let name = format!("{least:?} {word:?}");
+            let before = rows(&s.w).await;
+            // Must-spend, and named in `inputs` from its basket.
+            let args = paying_out(PAYS, &labels);
+            let wallet = &s.w.wallet;
+            let only = [of_a];
+            let must = wallet.create_action_offering(args, Some(ORIGIN), &only, &only);
+            let must = must.await.map(|_| ());
+            let named = naming(&s.a, 3, PAYS, &labels);
+            let named = wallet.create_action(named, Some(ORIGIN)).await.map(|_| ());
+            for (road, refused) in [("must-spend", must), ("in inputs", named)] {
+                let said = refused.expect_err(&name).to_string();
+                println!("CELL {name} {road}: {said}");
+                if word.covers('A') {
+                    assert_eq!(said, failed, "{name} {road}");
+                } else {
+                    assert!(said.starts_with("Payment held"), "{name} {road}: {said}");
+                }
+            }
+            // The pick leaves it out, and pays from B where the label gives B.
+            let alone = s.offered(PAYS, word, &[of_a], &[]).await;
+            assert_eq!(alone, Err(Did::NotOffered), "{name}");
+            assert_eq!(rows(&s.w).await, before, "{name}: a refusal writes nothing");
+            let beside = s.offered(PAYS, word, &[of_a, of_b], &[]).await;
+            let gives_b = word.covers('B') && least != ReceivedTake::CheckedProof;
+            let should = if gives_b {
+                Ok(vec![of_b])
+            } else {
+                Err(Did::NotOffered)
+            };
+            assert_eq!(beside, should, "{name}");
+            cells += 4;
+        }
+    }
+    assert_eq!(cells, 60);
+}
