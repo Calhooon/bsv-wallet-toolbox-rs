@@ -264,9 +264,13 @@ pub(crate) async fn store_validated_proof_on(
             get::<Vec<u8>>(row, "merkle_path")?,
         )),
     };
+    let root_of = |path: &[u8]| {
+        let path = MerklePath::from_binary(path).ok()?;
+        crate::txid_text::root_text(&path, p.txid)
+    };
     let (proven_tx_id, written) = match existing {
-        // The same block, by a path that is this transaction's: one that
-        // computes no root for the txid is replaced, or nothing would ever
+        // The same block, by a path to the same root: one to another, or that
+        // computes none for the txid, is replaced, or nothing would ever
         // complete on the row.
         Some((proven_tx_id, stored_hash, stored_height, stored_root, stored_path))
             if same_proof_anchor(
@@ -276,8 +280,8 @@ pub(crate) async fn store_validated_proof_on(
                 p.block_hash,
                 p.block_height,
                 p.merkle_root,
-            ) && MerklePath::from_binary(&stored_path)
-                .is_ok_and(|path| crate::txid_text::root_text(&path, p.txid).is_some()) =>
+            ) && root_of(&stored_path)
+                .is_some_and(|root| Some(root) == root_of(p.merkle_path)) =>
         {
             if !stored_root.eq_ignore_ascii_case(p.checked_root) {
                 recovery_records::record_posted_of_proof_on(&mut *conn, p.txid).await?;

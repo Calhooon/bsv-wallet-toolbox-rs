@@ -20,8 +20,9 @@ mod standing;
 use std::sync::Arc;
 
 use bsv_rs::primitives::to_base64;
-use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError};
+use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, MerklePathLeaf};
 use bsv_rs::wallet::*;
+use bsv_rs::Txid;
 use bsv_wallet_toolbox_rs::storage::{SentMay, SentState};
 use bsv_wallet_toolbox_rs::{
     AuthId, MonitorStorage, ProofIngestOutcome, WalletStorageProvider, WalletStorageReader,
@@ -607,6 +608,40 @@ async fn the_proof_task_settles_two_payments_of_one_coin_that_each_hold_a_proof(
             false => ("unproven", "completed"),
         };
         assert_eq!((first.as_str(), then.as_str()), expected, "T {word_of_t}");
+    }
+}
+
+/// The store holds a proof of T of the same block by another path, which
+/// computes another root. The one the proof task has checked is kept in its
+/// place, and T is completed on it in the write that ends L.
+#[tokio::test]
+async fn a_checked_proof_takes_the_place_of_one_of_the_same_block_with_another_root() {
+    for request in ["none", "nosend", "invalid", "doubleSpend"] {
+        let mut s = scene().await;
+        s.store.set_services(s.net.clone());
+        s.reads("failed", request).await;
+        s.pay_later("sending").await;
+        let leaf = |at, txid: &str| MerklePathLeaf::new_txid(at, Txid::from_hex(txid).unwrap());
+        let other = MerklePath::new(HEIGHT, vec![vec![leaf(0, &s.t), leaf(1, &s.a)]]).unwrap();
+        sqlx::query(
+            "INSERT INTO proven_txs \
+             (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+             VALUES (?1, ?2, 0, '', ?1, ?3, ?4)",
+        )
+        .bind(&s.t)
+        .bind(HEIGHT)
+        .bind(other.to_binary().unwrap())
+        .bind(&s.raw)
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+        s.later_by(10).await;
+        let pass = s.store.send_waiting_transactions(Default::default());
+        pass.await.unwrap();
+        s.store.synchronize_transaction_statuses().await.unwrap();
+        assert_eq!(word(&s.store, &s.t).await, "completed", "{request}");
+        assert_eq!(s.row_of_later().await.0, "failed", "{request}");
+        assert_ne!(s.holder(&s.a).await, "free", "{request}");
     }
 }
 
