@@ -310,7 +310,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `find_certificates_internal()` | Internal certificate query |
 | `find_certificate_fields()` | Get fields for a certificate |
 | `find_proven_tx_reqs_internal()` | Internal proven_tx_req query |
-| `get_proven_or_raw_tx()` | Raw tx bytes from `proven_txs`, else a `proven_tx_reqs` row in the reference's six statuses; never for `transactions.raw_tx` alone (#351); a row of empty bytes holds none; the bytes are the copy that hashes to the txid, from that row or another, or none (#977) |
+| `get_proven_or_raw_tx()` | Raw tx bytes from `proven_txs`, else a `proven_tx_reqs` row in the reference's six statuses; never for `transactions.raw_tx` alone (#351); the bytes are the copy that hashes to the txid, from that row or another, whatever that row holds, or none (#977) |
 | `find_or_insert_sync_state_internal()` | Internal sync state lookup |
 | `get_labels_for_transaction_id()` | Get labels for a transaction |
 | `get_tags_for_output_id()` | Get tags for an output |

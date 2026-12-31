@@ -27,24 +27,23 @@ impl StorageSqlx {
     /// `getRawTxOfKnownValidTransaction` reads it without a slice
     /// (ts-stack@edf6e03 `StorageKnex.ts:507-508`, through `getProvenOrRawTx`
     /// at 189-211): the `proven_txs` row, else a `proven_tx_reqs` row in one
-    /// of the six served statuses. `transactions.raw_tx` is not read. A row
-    /// of empty bytes (a sync writes a request that came without its bytes
-    /// so) holds none.
+    /// of the six served statuses. With neither there is none, though the
+    /// action's own row (`transactions.raw_tx`) holds the bytes (#351).
     ///
-    /// Such a row says that the transaction is held; its bytes are the ones
-    /// that hash to `txid`, from that row or another of it, or none
-    /// (`unread_bytes::bytes_of_on`, #977).
+    /// Such a row says that the transaction is held, whatever bytes stand in
+    /// it, or none (a sync writes a request that came without its bytes with
+    /// empty ones); its bytes are the ones that hash to `txid`, from that row
+    /// or another of it, or none (`unread_bytes::bytes_of_on`, #977).
     pub async fn get_proven_or_raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>> {
         let mut conn = self.pool().acquire().await?;
-        let mut held: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT raw_tx FROM proven_txs WHERE txid = ? AND length(raw_tx) > 0",
-        )
-        .bind(txid)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let mut held: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(&mut *conn)
+                .await?;
         if held.is_none() {
             held = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND length(raw_tx) > 0
+                "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? \
                    AND status IN ({RAW_TX_REQ_STATUSES})"
             )))
             .bind(txid)

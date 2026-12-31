@@ -248,3 +248,11 @@ Nothing, no request, given nothing: FAULT, wallet error: Transaction error: Cann
 Nothing, no request, given another's: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
 Anothers, no request, given nothing: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
 Anothers, no request, given another's: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete, nothing written
+
+## an action whose own row alone holds its bytes
+the proof's row empty, the request's empty: bytes its own, input with its own script
+the proof's row empty, the request's empty and invalid: bytes its own, input with its own script
+the proof's row empty, the request's not there: bytes its own, input with its own script
+the proof's row not there, the request's empty: bytes its own, input with its own script
+the proof's row not there, the request's empty and invalid: bytes none, input with no script
+the proof's row not there, the request's not there: bytes none, input with no script

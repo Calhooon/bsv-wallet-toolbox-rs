@@ -734,6 +734,33 @@ async fn a_proof_taken_back_gives_the_right_copy_to_the_rows_that_held_anothers(
     recorded("the rows of a proof taken back", &heard);
 }
 
+/// Whose bytes the store serves for the action `paid`, and what a listing with
+/// inputs reads of its first input from them.
+async fn action_listed(coins: &Coins, paid: &str) -> String {
+    let served = coins.store.get_proven_or_raw_tx(paid).await.unwrap();
+    let served = served.map(|raw| Transaction::from_binary(&raw).unwrap().id());
+    let served = match served {
+        None => "none",
+        Some(txid) if txid == paid => "its own",
+        Some(_) => "another's",
+    };
+    let args = r#"{"labels":[],"includeInputs":true,"includeInputUnlockingScripts":true}"#;
+    let args: ListActionsArgs = serde_json::from_str(args).unwrap();
+    let listed = coins.w.list_actions(args, APP).await.unwrap();
+    let mut actions = listed.actions.into_iter();
+    let paid: bsv_rs::Txid = paid.parse().unwrap();
+    let action = actions.find(|action| action.txid == paid);
+    let input = action.unwrap().inputs.unwrap().remove(0);
+    let script = input.unlocking_script.map_or(0, |script| script.len());
+    let script = match script {
+        0 => "no script",
+        // A signature and a key.
+        100.. => "its own script",
+        _ => "another's script",
+    };
+    format!("bytes {served}, input with {script}")
+}
+
 /// An action's inputs are listed from its own bytes: another transaction's that
 /// spends the same coin gives neither its unlocking script nor its sequence.
 #[tokio::test]
@@ -757,28 +784,8 @@ async fn a_listing_of_actions_reads_an_actions_own_bytes() {
         put(&coins.store, request, Some(in_request), &paid).await;
         let action = "UPDATE transactions SET raw_tx = ?1 WHERE txid = ?2";
         put(&coins.store, action, in_action, &paid).await;
-        let served = coins.store.get_proven_or_raw_tx(&paid).await.unwrap();
-        let served = served.map(|raw| Transaction::from_binary(&raw).unwrap().id());
-        let served = match served {
-            None => "none",
-            Some(txid) if txid == paid => "its own",
-            Some(_) => "another's",
-        };
-        let args = r#"{"labels":[],"includeInputs":true,"includeInputUnlockingScripts":true}"#;
-        let args: ListActionsArgs = serde_json::from_str(args).unwrap();
-        let listed = coins.w.list_actions(args, APP).await.unwrap();
-        let mut actions = listed.actions.into_iter();
-        let paid: bsv_rs::Txid = paid.parse().unwrap();
-        let action = actions.find(|action| action.txid == paid);
-        let input = action.unwrap().inputs.unwrap().remove(0);
-        let script = input.unlocking_script.map_or(0, |script| script.len());
-        let script = match script {
-            0 => "no script",
-            // A signature and a key.
-            100.. => "its own script",
-            _ => "another's script",
-        };
-        heard += &format!("{held:?}: bytes {served}, input with {script}\n");
+        let answer = action_listed(&coins, &paid).await;
+        heard += &format!("{held:?}: {answer}\n");
     }
     recorded("a listing of actions", &heard);
 }
@@ -1040,4 +1047,44 @@ async fn fetched_bytes_that_do_not_hash_to_the_txid_are_not_written() {
         }
     }
     recorded("bytes fetched of another transaction", &heard);
+}
+
+/// An action whose own row alone holds its bytes: the proof's row and the
+/// request's are each there with empty bytes, as a sync writes a request that
+/// came without them, or not there. A row there, in a status the listing
+/// serves, says that the transaction is held; with none it has no bytes to
+/// read (`get_proven_or_raw_tx`, as the reference's `getProvenOrRawTx`).
+#[tokio::test]
+async fn an_action_is_listed_from_its_own_row_where_a_proof_or_a_request_stands_empty() {
+    let mut heard = String::new();
+    for proof in ["empty", "not there"] {
+        for request in ["empty", "empty and invalid", "not there"] {
+            let coins = Coins::new().await;
+            let paid = pay(&coins.w, 1_000).await;
+            mined(&coins.store, &paid).await;
+            let mut statements = vec![
+                "UPDATE proven_tx_reqs SET raw_tx = x'' WHERE txid = ?",
+                "UPDATE proven_txs SET raw_tx = x'' WHERE txid = ?",
+            ];
+            if proof == "not there" {
+                statements.extend([
+                    "UPDATE transactions SET proven_tx_id = NULL WHERE txid = ?",
+                    "UPDATE proven_tx_reqs SET proven_tx_id = NULL WHERE txid = ?",
+                    "DELETE FROM proven_txs WHERE txid = ?",
+                ]);
+            }
+            match request {
+                "not there" => statements.push("DELETE FROM proven_tx_reqs WHERE txid = ?"),
+                "empty" => {}
+                _ => statements.push("UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?"),
+            }
+            for statement in statements {
+                sql(&coins.store, statement, &paid).await;
+            }
+            assert!(raw_of(&coins.store, "transactions", &paid).await.is_some());
+            let answer = action_listed(&coins, &paid).await;
+            heard += &format!("the proof's row {proof}, the request's {request}: {answer}\n");
+        }
+    }
+    recorded("an action whose own row alone holds its bytes", &heard);
 }
