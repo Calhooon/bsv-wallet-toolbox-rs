@@ -5,6 +5,7 @@ use crate::storage::sqlx::held_receipts::{keep_block_word_on, settle_received_on
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
+use crate::storage::sqlx::unread_bytes::{bytes_of_on, right_on};
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
 /// condition on `transactions` that [`live_rows_on`] counts, the demotion
@@ -20,7 +21,9 @@ pub(super) use may_be_taken;
 /// A stored proof about to go.
 struct ProofRow {
     proven_tx_id: i64,
-    raw_tx: Vec<u8>,
+    /// Its transaction's own bytes, from this row or another of the txid, and
+    /// none where no row holds them: what the rows left behind are given.
+    raw_tx: Option<Vec<u8>>,
     height: Option<i64>,
     merkle_root: Option<String>,
 }
@@ -35,14 +38,26 @@ impl ProofRow {
              FROM proven_txs WHERE txid = ?",
         )
         .bind(txid)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?;
-        Ok(row.map(|(proven_tx_id, raw_tx, height, merkle_root)| Self {
+        let Some((proven_tx_id, raw_tx, height, merkle_root)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             proven_tx_id,
-            raw_tx,
+            raw_tx: bytes_of_on(conn, txid, Some(raw_tx)).await?,
             height,
             merkle_root,
         }))
+    }
+
+    /// Ahead of every step: no row left behind holds other bytes where the
+    /// right copy is at hand.
+    async fn right_the_rows_on(&self, conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
+        match &self.raw_tx {
+            Some(raw_tx) => right_on(conn, txid, raw_tx).await,
+            None => Ok(()),
+        }
     }
 
     /// The proof row has gone: where it held the store's last copy of the
@@ -51,7 +66,7 @@ impl ProofRow {
     /// of it checked again takes the row's place
     /// (`proof_root_checks::record_root_checked_on`).
     async fn keep_last_copy_on(&self, conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
-        let last = crate::proof_leaf::hashes_to(&self.raw_tx, txid)
+        let last = self.raw_tx.is_some()
             && super::proven_txs::hashing_copy_on(&mut *conn, txid, None)
                 .await?
                 .is_none();
@@ -79,6 +94,8 @@ impl ProofRow {
 /// order (steps 1 and 2 clear the foreign keys the delete in step 4 needs
 /// cleared):
 ///
+/// 0. a row of the txid that holds another transaction's bytes, or empty ones,
+///    takes the right copy where any row holds one.
 /// 1. `proven_tx_reqs`: the row goes back to `unmined`, attempts 0, no proof
 ///    link; when the completed row had been purged, a new `unmined` row is
 ///    inserted with the raw bytes taken from the proof row, so the bytes
@@ -132,6 +149,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     let Some(proof) = ProofRow::read_on(&mut *conn, txid).await? else {
         return Ok(false);
     };
+    proof.right_the_rows_on(&mut *conn, txid).await?;
     let ProofRow {
         proven_tx_id,
         raw_tx,
@@ -139,7 +157,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     } = &proof;
     let proven_tx_id = *proven_tx_id;
     // 1. the request: back to unmined with its bytes.
-    let updated = ask_again_on(&mut *conn, txid, raw_tx, now).await?;
+    let updated = ask_again_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
     // transaction of this store's to ask after.
@@ -152,7 +170,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     .await?;
     let mut created = updated == 0 && rows > 0;
     if created {
-        make_request_on(&mut *conn, txid, raw_tx, now).await?;
+        make_request_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     }
     // 2. the transactions: back to unproven, bytes restored.
     sqlx::query(concat!(
@@ -207,7 +225,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
 async fn ask_again_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
-    raw_tx: &[u8],
+    raw_tx: Option<&[u8]>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
     Ok(sqlx::query(
@@ -222,11 +240,12 @@ async fn ask_again_on(
     .rows_affected())
 }
 
-/// A new `unmined` request for `txid`, with the proof row's bytes.
+/// A new `unmined` request for `txid`, with its bytes, or empty ones (the
+/// column takes no NULL).
 async fn make_request_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
-    raw_tx: &[u8],
+    raw_tx: Option<&[u8]>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     sqlx::query(
@@ -234,7 +253,7 @@ async fn make_request_on(
          VALUES (?, 'unmined', 0, 0, '{}', '{}', ?, NULL, ?, ?)",
     )
     .bind(txid)
-    .bind(raw_tx)
+    .bind(raw_tx.unwrap_or_default())
     .bind(now)
     .bind(now)
     .execute(&mut *conn)
@@ -335,6 +354,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     let Some(proof) = ProofRow::read_on(&mut *conn, txid).await? else {
         return Ok(false);
     };
+    proof.right_the_rows_on(&mut *conn, txid).await?;
     let ProofRow {
         proven_tx_id,
         raw_tx,
@@ -373,10 +393,10 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         .is_none_or(|w| gives_way_to_unfail(request_words::read(w)));
     if word.is_none() {
         // Made ahead of the question, which is written on it.
-        make_request_on(&mut *conn, txid, raw_tx, now).await?;
+        make_request_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     } else if gives_way && live {
         // The live row's: only a request that asks can complete it.
-        ask_again_on(&mut *conn, txid, raw_tx, now).await?;
+        ask_again_on(&mut *conn, txid, raw_tx.as_deref(), now).await?;
     }
     let asked = gives_way
         && crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(
@@ -503,11 +523,10 @@ mod tests {
 
     const RAW: &str = "0100000001c997a5e56e104102fa209c6a852dd90660a20b2d9c352423edce25857fcd3704000000004847304402204e45e16932b8af514961a1d3a1a25fdf3f4f7732e9d624c6c61548ab5fb8cd410220181522ec8eca07de4860a4acdd12909d831cc56cbbac4622082221a8768d1d0901ffffffff0200ca9a3b00000000434104ae1a62fe09c5f51b13905f07f06b99a2f7159b2225f374cd378d71302fa28414e7aab37397f554a7df5f142c21c1b7303b8a0626f1baded5c72a704f7e6cd84cac00286bee0000000043410411db93e1dcdb8a016b49840f8c53bc1eb68a382e97b1482ecad7b148a6909a5cb2e0eaddfb84ccf9744464f82e160bfa9b8b64f9d4c03f999b8643f656b412a3ac00000000";
 
-    /// The request's word after a linked proof is demoted beside the
-    /// wallet's own `failed` row, released on no evidence; `word` before.
-    async fn after(word: Option<&str>) -> String {
-        let raw = hex::decode(RAW).unwrap();
-        let txid = bsv_rs::transaction::Transaction::from_binary(&raw)
+    /// A store with the wallet's own `failed` row of `raw` and the proof it
+    /// links, no request; and the txid.
+    async fn failed_beside_a_proof(raw: &[u8]) -> (StorageSqlx, String) {
+        let txid = bsv_rs::transaction::Transaction::from_binary(raw)
             .unwrap()
             .id();
         let store = StorageSqlx::in_memory().await.unwrap();
@@ -520,7 +539,7 @@ mod tests {
              VALUES (?, 100, 0, '', '', X'00', ?)",
         )
         .bind(&txid)
-        .bind(&raw)
+        .bind(raw)
         .execute(&mut *tx)
         .await
         .unwrap()
@@ -533,13 +552,23 @@ mod tests {
         )
         .bind(user.user_id)
         .bind(&txid)
-        .bind(&raw)
+        .bind(raw)
         .bind(proof)
         .execute(&mut *tx)
         .await
         .unwrap();
+        commit(tx).await.unwrap();
+        (store, txid)
+    }
+
+    /// The request's word after a linked proof is demoted beside the
+    /// wallet's own `failed` row, released on no evidence; `word` before.
+    async fn after(word: Option<&str>) -> String {
+        let raw = hex::decode(RAW).unwrap();
+        let (store, txid) = failed_beside_a_proof(&raw).await;
+        let mut tx = store.write_tx().await.unwrap();
         if let Some(word) = word {
-            make_request_on(&mut tx, &txid, &raw, chrono::Utc::now())
+            make_request_on(&mut tx, &txid, Some(&raw), chrono::Utc::now())
                 .await
                 .unwrap();
             sqlx::query("UPDATE proven_tx_reqs SET status = ?")
@@ -579,6 +608,32 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(after(None).await, "unfail", "a request made for the row");
+    }
+
+    /// A linked proof is taken back beside rows that hold another's bytes, or
+    /// none, under a request whose word stands: both rows hold the right copy.
+    #[tokio::test]
+    async fn the_rows_of_a_linked_proof_taken_back_hold_the_right_copy() {
+        let raw = hex::decode(RAW).unwrap();
+        for wrong in [vec![1, 2, 3], Vec::new()] {
+            let (store, txid) = failed_beside_a_proof(&raw).await;
+            let mut tx = store.write_tx().await.unwrap();
+            make_request_on(&mut tx, &txid, Some(&wrong), chrono::Utc::now())
+                .await
+                .unwrap();
+            for sql in [
+                "UPDATE proven_tx_reqs SET status = 'doubleSpend' WHERE raw_tx = ?",
+                "UPDATE transactions SET raw_tx = ?",
+            ] {
+                let write = sqlx::query(sql).bind(&wrong);
+                write.execute(&mut *tx).await.unwrap();
+            }
+            assert!(demote_linked_proof_on(&mut tx, &txid).await.unwrap());
+            let read =
+                "SELECT raw_tx FROM transactions UNION ALL SELECT raw_tx FROM proven_tx_reqs";
+            let held: Vec<Vec<u8>> = sqlx::query_scalar(read).fetch_all(&mut *tx).await.unwrap();
+            assert_eq!(held, [raw.clone(), raw.clone()], "over {wrong:?}");
+        }
     }
 
     /// A rival held by its proof alone: refuted, its bytes are kept; checked

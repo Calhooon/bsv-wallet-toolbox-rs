@@ -263,7 +263,7 @@ async fn test_build_beef_errors_on_missing_direct_input() {
     let err = result.unwrap_err();
     assert!(
         err.to_string()
-            .contains("Cannot find raw tx for direct input"),
+            .starts_with("Validation error: inputs[0]: the bytes of transaction"),
         "Error message must mention the missing direct input: {}",
         err
     );

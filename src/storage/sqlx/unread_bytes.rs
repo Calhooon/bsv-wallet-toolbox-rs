@@ -36,6 +36,7 @@ use super::locked_inputs::{LOCKED_VERDICT_BESIDE_UNREADABLE, LOCKED_VERDICT_SPEN
 use super::recovery_records::record_inputs_on;
 use super::stored_spenders::close_released_on;
 use crate::error::Result;
+use crate::proof_leaf::hashes_to;
 use crate::storage::sqlx::stored_rows::fits;
 
 /// `tx_inputs.source_txid` of a note. Its `source_vout`: 0 until the bundles
@@ -100,20 +101,43 @@ async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     Ok(())
 }
 
-/// The copy a row holds of the noted `txid`, one that hashes to it. A note is
-/// in lower case, as the index is, and the row it is of may spell its txid in
-/// upper case: `abort_recovery::held_transaction_on`, asked with a row's own
-/// txid, compares exactly and would find none.
-async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Transaction>> {
+/// THE BYTES THIS STORE HOLDS FOR `txid`: `read`, what the caller read with a
+/// row of it, where they hash to it, else the first right copy any row of the
+/// txid holds (the request's, the action's, the proof's). `None`: no row holds
+/// one, whatever else stands there, and the transaction is not stored. It only
+/// reads, and where the row's own copy is right it asks the store nothing.
+///
+/// THE CASE OF A TXID. This crate writes one in lower case, and a sync's rows
+/// as the peer spelled them, so a row may hold it in upper case; a caller that
+/// read `txid` from such a row (`beef_compaction.rs`) passes it so. Either
+/// finds the other. A row in mixed case is found by its own spelling alone: a
+/// match without case would read each table whole.
+pub(crate) async fn bytes_of_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    read: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(read) = read.filter(|raw| hashes_to(raw, txid)) {
+        return Ok(Some(read));
+    }
     let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0",
+        "SELECT raw_tx FROM proven_tx_reqs \
+           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM transactions \
+           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM proven_txs \
+           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(copies.iter().find_map(|raw| transaction_of(txid, raw)))
+    Ok(copies.into_iter().find(|raw| hashes_to(raw, txid)))
+}
+
+/// The transaction those bytes are ([`bytes_of_on`]).
+async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Transaction>> {
+    let bytes = bytes_of_on(conn, txid, None).await?;
+    Ok(bytes.and_then(|raw| transaction_of(txid, &raw)))
 }
 
 /// The transactions noted as unreadable that a row holds whole now.
@@ -209,6 +233,23 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
     Ok(unread)
 }
 
+/// THE ONE PLACE A WRONG COPY IS WRITTEN OVER: every row of `txid` that holds
+/// other bytes than `raw`, or empty ones, holds `raw`, which hashes to `txid`:
+/// the caller has seen to that. A row that holds none (NULL) is left so.
+pub(crate) async fn right_on(conn: &mut SqliteConnection, txid: &str, raw: &[u8]) -> Result<()> {
+    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
+        let store = format!(
+            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(store))
+            .bind(raw)
+            .bind(txid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// THE BYTES OF A NOTED TRANSACTION ARE HELD: `tx`, which hashes to `txid`. Every
 /// row that held others holds them, what they spend is indexed and is spent
 /// from here on, and what was held for the payment opens.
@@ -218,17 +259,7 @@ pub(crate) async fn read_on(
     tx: Transaction,
 ) -> Result<()> {
     let raw = tx.to_binary();
-    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
-        let store = format!(
-            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, upper(?2)) \
-             AND length(raw_tx) > 0 AND raw_tx <> ?1"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(store))
-            .bind(&raw)
-            .bind(txid)
-            .execute(&mut *conn)
-            .await?;
-    }
+    right_on(conn, txid, &raw).await?;
     record_inputs_on(conn, txid, &raw).await?;
     sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND txid = ?")
         .bind(NO_SOURCE)
