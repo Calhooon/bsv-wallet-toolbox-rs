@@ -855,6 +855,108 @@ async fn a_word_pushed_right_behind_the_abort_stays() {
     assert_eq!(says_held(&store, &p).await, ["a second=seen"]);
 }
 
+/// A payment had a checked proof and its block left; a service then says that it
+/// is mined, and the checked proof of a rival ends it. What each reader answers
+/// of it once it has ended, and once the rival's block has left too and a source
+/// knows it again: the same as of one no service ever called mined.
+#[tokio::test]
+async fn what_a_mined_word_leaves_of_an_ended_payment() {
+    let mut wrong: Vec<String> = Vec::new();
+    for (road, received) in [
+        (Road::AbortSending, false),
+        (Road::Beaten, false),
+        (Road::Retire, false),
+        (Road::Poisoned, false),
+        (Road::Rejected, false),
+        (Road::InvalidWord, false),
+        (Road::Sync, false),
+        (Road::Beaten, true),
+        (Road::HoldEnds, true),
+        (Road::Internalized, true),
+    ] {
+        let mut read = Vec::new();
+        for says in [None, Some("mined")] {
+            let mut told_of = Vec::new();
+            let mut line = line("failed", "invalid").await;
+            let p = line.p.clone();
+            mined(&line.store, &p).await;
+            assert!(line.store.demote_stale_proof(&p).await.unwrap());
+            set_words(&line.store, &p, "sending", "unsent").await;
+            if received {
+                let row = "UPDATE transactions SET is_outgoing = 0 WHERE txid = ?";
+                sql(&line.store, row, &p).await;
+            }
+            line.ready(road).await;
+            let store = &line.store;
+            if let Some(says) = says {
+                let told = store.record_broadcast_status(&p, "a service", says);
+                told.await.unwrap();
+            }
+            let rival = rival_proven(store, &p).await;
+            let done = line.take(road).await;
+            done.unwrap();
+            let auth = AuthId::with_user_id(line.root.public_key().to_hex(), 1);
+            for step in ["ended", "brought back"] {
+                if step == "brought back" {
+                    store.demote_stale_proof(&rival).await.unwrap();
+                    serve(store, known(&p));
+                    pass(store, 60 * 24).await;
+                    MonitorStorage::un_fail(store).await.unwrap();
+                }
+                let rows = rows_and_request(store, &p).await;
+                let any = store.broadcast_seen_any(std::slice::from_ref(&p)).await;
+                // Brought back, the service's own refusal has the payment sent
+                // to it whole, whatever another says.
+                let left_out = store.broadcast_seen_for("a service", std::slice::from_ref(&p));
+                let left_out = match step {
+                    "ended" => left_out.await.unwrap().len(),
+                    _ => 0,
+                };
+                let standing = if received {
+                    let read = store.received_standing(&auth, &p).await.unwrap().unwrap();
+                    format!("{:?} on {:?}", read.state, read.word)
+                } else {
+                    let read = store.sent_standing(&auth, &p).await.unwrap().unwrap();
+                    let ended = matches!(read.state, SentState::Ended(_));
+                    format!("ended {ended} {:?} {:?}", read.may, read.because)
+                };
+                told_of.push(format!(
+                    "{step}: {rows:?} held {} left out of a send {left_out}; \
+                     balance {}, offered {}; {standing}",
+                    any.unwrap().len(),
+                    line.w.balance().await.unwrap().total,
+                    offered(store, &line.w, &p).await,
+                ));
+            }
+            // Two days on no source knows it.
+            serve(store, absent(&p));
+            pass(store, 60 * 48).await;
+            let services = Arc::new(absent(&p));
+            store.set_services(services.clone());
+            let gate = store.set_max_acceptable_proof_height(800_001);
+            gate.await.unwrap();
+            let asked = MonitorStorage::synchronize_transaction_statuses(store).await;
+            asked.unwrap();
+            told_of.push(format!(
+                "two days on: asked {} posted {}",
+                (services.call_history().iter())
+                    .filter(|c| c.method == "get_status_for_txids" && c.args[0].contains(&p))
+                    .count(),
+                services.call_count("post_beef"),
+            ));
+            if !received {
+                told_of.push(format!("abort: {:?}", try_abort(&line.w, &p).await));
+            }
+            read.push(told_of);
+        }
+        for (without, with) in read[0].iter().zip(&read[1]) {
+            println!("{road:?} received {received}\n  without: {without}\n  mined:   {with}");
+        }
+        wrong.extend((read[0] != read[1]).then(|| format!("{road:?} {received}")));
+    }
+    assert!(wrong.is_empty(), "a mined word is read on: {wrong:?}");
+}
+
 /// Every status source knows `txid`, and none has a proof of it.
 fn known(txid: &str) -> MockWalletServices {
     answered(txid, "known")

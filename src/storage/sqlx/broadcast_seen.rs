@@ -301,7 +301,8 @@ pub(crate) async fn record_broadcast_status_on(
 
 /// THE PAYMENTS `txids` HAVE ENDED, on the write that ends them: no row says any
 /// more that a service or a node has one. The words kept ([`KEPT_WORD`]) go,
-/// every other row but a `mined` one reads `rejected`. A row
+/// every other row reads `rejected`. A `mined` one stays only beside a checked
+/// proof of the transaction: with none it is a service's word as any other. A row
 /// that stays says that the payment was once out
 /// (`abort_recovery::never_posted_on`). One that is brought back starts with
 /// the words it then hears.
@@ -317,10 +318,12 @@ pub(crate) async fn end_words_on(conn: &mut SqliteConnection, txids: &[&str]) ->
     .bind(KEPT_WORD)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
+    let checked = super::held_receipts::checked_proof_condition("broadcast_seen.txid");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
-         WHERE txid IN (SELECT value FROM json_each(?)) AND status NOT IN ('mined', 'rejected')",
-    )
+         WHERE txid IN (SELECT value FROM json_each(?)) AND status <> 'rejected' \
+           AND NOT (status = 'mined' AND {checked})"
+    )))
     .bind(BROADCAST_STATUS_REJECTED)
     .bind(&over)
     .execute(&mut *conn)
@@ -1043,7 +1046,7 @@ mod tests {
                 (
                     mined.clone(),
                     BROADCAST_PROVIDER_NETWORK.to_string(),
-                    BROADCAST_STATUS_MINED.to_string()
+                    BROADCAST_STATUS_REJECTED.to_string()
                 ),
                 (
                     txid.clone(),
@@ -1369,6 +1372,41 @@ mod tests {
         for name in ["Kept", "a kept:one"] {
             let told = storage.record_broadcast_status(&txids[0], name, "seen");
             told.await.unwrap();
+        }
+    }
+
+    /// Of two transactions a service calls mined, ended: the word of the one
+    /// whose proof this store checked stays, the other's is a refusal.
+    #[tokio::test]
+    async fn an_end_leaves_a_mined_word_only_beside_a_checked_proof() {
+        let storage = migrated_in_memory().await;
+        let [checked, unchecked] = ["c1".repeat(32), "c2".repeat(32)];
+        for txid in [&checked, &unchecked] {
+            let told = storage.record_broadcast_status(txid, "a service", "mined");
+            told.await.unwrap();
+            let proof = "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, \
+                         merkle_path, raw_tx) VALUES (?1, 900000, 0, ?1, ?1, x'00', x'00')";
+            let sent = sqlx::query(proof).bind(txid).execute(storage.writer());
+            sent.await.unwrap();
+        }
+        let check = "INSERT INTO proof_root_checks (txid, height, merkle_root) \
+                     VALUES (?1, 900000, ?1)";
+        let sent = sqlx::query(check).bind(&checked).execute(storage.writer());
+        sent.await.unwrap();
+
+        let mut tx = storage.write_tx().await.unwrap();
+        let both = [checked.as_str(), unchecked.as_str()];
+        end_words_on(&mut tx, &both).await.unwrap();
+        super::super::storage_sqlx::commit(tx).await.unwrap();
+        for (txid, want) in [(&checked, "mined"), (&unchecked, "rejected")] {
+            let word =
+                "SELECT status FROM broadcast_seen WHERE txid = ? AND provider = 'a service'";
+            let word: String = sqlx::query_scalar(word)
+                .bind(txid)
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+            assert_eq!(word, want);
         }
     }
 }
