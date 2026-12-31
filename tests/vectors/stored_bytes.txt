@@ -1,0 +1,81 @@
+## two makers in one block
+Nothing Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Anothers Both, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+Anothers Both, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 2, 0] rows
+OwnInOneRow Both, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+OwnInOneRow Both, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 2, 0] rows
+
+## the compaction
+Nothing: 0 made smaller, G+X+ancestor+ancestor+ancestor+ancestor
+Anothers: 1 made smaller, G
+OwnInOneRow: 1 made smaller, G
+
+## a listing that asks for its bundle
+Nothing, the services have it: false: FAULT, wallet error: Transaction error: the stored bytes of X are not a transaction: BEEF error: Serialized transaction exceeds available BEEF data
+Nothing, the services have it: true: FAULT, wallet error: Transaction error: the stored bytes of X are not a transaction: BEEF error: Serialized transaction exceeds available BEEF data
+Anothers, the services have it: false: G
+Anothers, the services have it: true: G
+OwnInOneRow, the services have it: false: G
+OwnInOneRow, the services have it: true: G
+
+## a proof taken back
+Nothing: ["none", "none"]
+Anothers: ["another's", "another's"]
+OwnInOneRow: ["another's", "its own"]
+
+## the review of a coin spent
+Nothing: reader underflow: need 4 bytes, only 0 available
+Anothers: action by txid
+OwnInOneRow: action by txid
+
+## an action over a coin
+Nothing Pick: built of G
+Nothing Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Nothing Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Nothing Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Nothing MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Nothing Named: FAULT, wallet error: Transaction error: the stored bytes of N are not a transaction: BEEF error: Serialized transaction exceeds available BEEF data
+Nothing Brought: built of N
+Nothing ByTxid, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released
+Nothing ByTxid, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released LEFT [1, 1, 0] rows
+Anothers Pick, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+Anothers Pick, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 3, 0] rows
+Anothers Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Anothers Both, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+Anothers Both, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 2, 0] rows
+Anothers Must, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+Anothers Must, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 3, 0] rows
+Anothers MustAndMore, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+Anothers MustAndMore, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 2, 0] rows
+Anothers Named: InvalidParameter, Validation error: inputBEEF: BEEF structure is invalid: roots [N]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 1 tx(s), 1 bump(s), 135 bytes
+Anothers Brought: built of N
+Anothers ByTxid, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released
+Anothers ByTxid, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released LEFT [1, 1, 0] rows
+OwnInOneRow Pick, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+OwnInOneRow Pick, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 3, 0] rows
+OwnInOneRow Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+OwnInOneRow Both, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+OwnInOneRow Both, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 2, 0] rows
+OwnInOneRow Must, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+OwnInOneRow Must, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 3, 0] rows
+OwnInOneRow MustAndMore, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released
+OwnInOneRow MustAndMore, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.0; the action is released LEFT [1, 2, 0] rows
+OwnInOneRow Named: InvalidParameter, Validation error: inputBEEF: BEEF structure is invalid: roots [N]; missing inputs [none]; transactions with missing inputs [none]; not valid [none]; txid-only [none]; 1 tx(s), 1 bump(s), 135 bytes
+OwnInOneRow Brought: built of N
+OwnInOneRow ByTxid, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released
+OwnInOneRow ByTxid, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: N.0; the action is released LEFT [1, 1, 0] rows
+
+## the change of a payment with no proof
+Nothing Pick: built of G
+Nothing Only: InvalidOperation, Unspendable coin: X.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Nothing Must: InvalidOperation, Unspendable coin: X.1: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Anothers Pick, at once: InvalidOperation, Draft refused: the source transaction of input 1 is not in hand: X.1; the action is released
+Anothers Pick, later: InvalidOperation, Draft refused: the source transaction of input 1 is not in hand: X.1; the action is released LEFT [1, 3, 0] rows
+Anothers Only: InvalidOperation, Unspendable coin: X.1: its stored ancestry is incomplete, ancestor(s) not stored: [2222222222222222222222222222222222222222222222222222222222222222]; createAction fetches none, and the wallet's other coins do not cover the action
+Anothers Must, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.1; the action is released
+Anothers Must, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.1; the action is released LEFT [1, 3, 0] rows
+OwnInOneRow Pick, at once: InvalidOperation, Draft refused: the source transaction of input 1 is not in hand: X.1; the action is released
+OwnInOneRow Pick, later: InvalidOperation, Draft refused: the source transaction of input 1 is not in hand: X.1; the action is released LEFT [1, 3, 0] rows
+OwnInOneRow Only: InvalidOperation, Unspendable coin: X.1: its stored ancestry is incomplete, ancestor(s) not stored: [2222222222222222222222222222222222222222222222222222222222222222]; createAction fetches none, and the wallet's other coins do not cover the action
+OwnInOneRow Must, at once: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.1; the action is released
+OwnInOneRow Must, later: InvalidOperation, Draft refused: the source transaction of input 0 is not in hand: X.1; the action is released LEFT [1, 3, 0] rows
