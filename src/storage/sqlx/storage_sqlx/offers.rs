@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 
 use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::With;
-use super::super::unread_bytes::bytes_righted_on;
+use super::super::unread_bytes::{bytes_of_on, right_on};
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
     commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
@@ -480,9 +480,15 @@ impl StorageSqlx {
             .await?;
         let own = match read.filter(|raw| hashes_to(raw, txid)) {
             None => {
-                let mut tx = self.write_tx().await?;
-                let own = bytes_righted_on(&mut tx, txid, Vec::new()).await?;
-                commit(tx).await?;
+                let own = {
+                    let mut conn = self.pool().acquire().await?;
+                    bytes_of_on(&mut conn, txid, None).await?
+                };
+                if let Some(own) = &own {
+                    let mut tx = self.write_tx().await?;
+                    right_on(&mut tx, txid, own).await?;
+                    commit(tx).await?;
+                }
                 own
             }
             own => own,

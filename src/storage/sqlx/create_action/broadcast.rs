@@ -370,8 +370,10 @@ async fn store_fetched_bytes(
     let store = format!(
         "INSERT OR IGNORE INTO proven_tx_reqs \
            (txid, status, raw_tx, history, notify, created_at, updated_at) \
-         SELECT ?1, 'unmined', ?2, '{{}}', '{{}}', ?3, ?3 WHERE NOT {}",
-        super::super::held_receipts::checked_proof_condition("?1")
+         SELECT ?1, 'unmined', ?2, '{{}}', '{{}}', ?3, ?3 WHERE NOT ({})",
+        ["?1", "lower(?1)", "upper(?1)"]
+            .map(super::super::held_receipts::checked_proof_condition)
+            .join(" OR ")
     );
     sqlx::query(sqlx::AssertSqlSafe(store))
         .bind(txid)
@@ -454,7 +456,9 @@ pub(super) async fn try_network_fallback(
 
                 // The proof in hand, else the network's, recorded: one fetched
                 // and thrown away has to be fetched again on every later spend.
-                let held = sqlx::query_scalar("SELECT merkle_path FROM proven_txs WHERE txid = ?");
+                let held = sqlx::query_scalar(
+                    "SELECT merkle_path FROM proven_txs WHERE txid IN (?1, lower(?1), upper(?1))",
+                );
                 let merkle_path = match held.bind(txid).fetch_optional(&mut *conn).await? {
                     None => fetch_and_store_merkle_path(storage, txid, None).await,
                     held => held,

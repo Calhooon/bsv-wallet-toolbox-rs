@@ -1140,6 +1140,33 @@ async fn bytes_fetched_for_a_transaction_whose_proof_is_held() {
     );
 }
 
+/// The bytes of X fetched for a listing, where the store holds X's checked
+/// proof and its rows spell the txid in capitals: the proof is found as one in
+/// small letters is. No request is left and no path is asked for.
+#[tokio::test]
+async fn a_checked_proof_spelled_in_capitals_is_found_as_bytes_are_fetched() {
+    for held in [Held::Nothing, Held::Anothers] {
+        let coins = Coins::new().await;
+        let own = raw_of(&coins.store, "proven_txs", &coins.x).await.unwrap();
+        hold(&coins.store, &coins.x, held).await;
+        for statement in [
+            "DELETE FROM proven_tx_reqs WHERE txid = ?",
+            "UPDATE proven_txs SET txid = upper(txid) WHERE txid = ?",
+            "UPDATE proof_root_checks SET txid = upper(txid) WHERE txid = ?",
+        ] {
+            sql(&coins.store, statement, &coins.x).await;
+        }
+        let net = Arc::new(Net::with([(coins.x.clone(), own.clone())]));
+        coins.store.set_services(net.clone());
+        assert_eq!(listing(&coins).await, "G+X", "{held:?}");
+        let upper = coins.x.to_ascii_uppercase();
+        let kept = raw_of(&coins.store, "proven_txs", &upper).await;
+        assert_eq!(kept, Some(own), "{held:?}");
+        let left = (request_of_x(&coins).await, net.asked_path(&coins.x));
+        assert_eq!(left, ("no request".to_string(), 0), "{held:?}");
+    }
+}
+
 /// Headers that hold every root but `gone`.
 struct Without {
     gone: String,

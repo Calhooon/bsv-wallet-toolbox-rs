@@ -673,32 +673,44 @@ impl Standing {
 pub(super) struct Standings {
     of: std::collections::BTreeMap<String, Standing>,
     pub(super) unwritten: Vec<(i64, String)>,
+    /// Those the post is made for whose action's row holds other bytes than
+    /// their request's.
+    apart: Vec<String>,
 }
 
 /// The [`Standings`] of `carried`: one read, a seek a txid on the index by
 /// txid of each table, in the caller's write. A row is written as leaving
 /// already where its `action_records` says so, or where the store holds a
-/// checked proof of it, which says it (`recovery_reads::action_fact`).
+/// checked proof of it, which says it (`recovery_reads::action_fact`). Of
+/// `posted_for` alone the bytes of the two rows are compared.
 pub(super) async fn standings_on(
     conn: &mut SqliteConnection,
     carried: &[String],
+    posted_for: &[String],
 ) -> Result<Standings> {
-    type Row = (String, Option<i64>, Option<String>, bool, Option<i64>);
+    type Row = (String, Option<i64>, Option<String>, bool, Option<i64>, bool);
     let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lower(c.value), t.transaction_id, t.status, \
          CASE WHEN a.posted IS 1 AND a.txid IS lower(t.txid) THEN 0 ELSE NOT {proven} END, \
          (SELECT max(r.status IN ('unsent', 'sending')) FROM proven_tx_reqs r \
-          WHERE r.txid IN (c.value, upper(c.value)) AND r.status != 'completed') \
-         FROM json_each(?) c \
+          WHERE r.txid IN (c.value, upper(c.value)) AND r.status != 'completed'), \
+         CASE WHEN lower(c.value) IN (SELECT lower(value) FROM json_each(?2)) \
+           THEN EXISTS (SELECT 1 FROM proven_tx_reqs r \
+             WHERE r.txid IN (c.value, upper(c.value)) AND r.raw_tx <> t.raw_tx) ELSE 0 END \
+         FROM json_each(?1) c \
          LEFT JOIN transactions t ON t.txid IN (c.value, upper(c.value)) \
          LEFT JOIN action_records a ON a.transaction_id = t.transaction_id"
     )))
     .bind(serde_json::to_string(carried)?)
+    .bind(serde_json::to_string(posted_for)?)
     .fetch_all(&mut *conn)
     .await?;
     let mut standings = Standings::default();
-    for (txid, id, status, unwritten, request) in rows {
+    for (txid, id, status, unwritten, request, apart) in rows {
+        if apart && !standings.apart.contains(&txid) {
+            standings.apart.push(txid.clone());
+        }
         let standing = standings.of.entry(txid.clone()).or_default();
         standing.request = request.is_some();
         standing.waits = request == Some(1);
@@ -752,8 +764,8 @@ impl super::StorageSqlx {
     /// one has ended: nothing is marked and the caller sends nothing.
     /// Otherwise the guard the post presents, `own`, is extended to `carried`
     /// (with none, every live guard of it was beside another post:
-    /// `PostsInFlight::extend`),
-    /// each is written as leaving (`recovery_records::record_posted_on`),
+    /// `PostsInFlight::extend`), the right copy of each of `posted_for` whose
+    /// action's row and request's differ is written over the other, each is written as leaving (`recovery_records::record_posted_on`),
     /// and the request of each other one an abort could still end is marked
     /// (`Standing::marked`): one a broadcaster has taken gets no mark and
     /// no word. The mark on the request of each of `posted_for` is the
@@ -769,9 +781,16 @@ impl super::StorageSqlx {
         if carried.is_empty() {
             return Ok(PostStart::Started(PostMark::default()));
         }
-        let Standings { of, unwritten } = standings_on(conn, carried).await?;
+        let Standings {
+            of,
+            unwritten,
+            apart,
+        } = standings_on(conn, carried, posted_for).await?;
         if let Some((ended, _)) = of.iter().find(|(_, standing)| standing.ended()) {
             return Ok(PostStart::Refused(ended.clone()));
+        }
+        for txid in &apart {
+            super::unread_bytes::bytes_righted_on(conn, txid, Vec::new()).await?;
         }
         super::recovery_records::record_posted_on(conn, &unwritten).await?;
         let of_it = |txid: &String| posted_for.iter().any(|of| of.eq_ignore_ascii_case(txid));
@@ -859,7 +878,7 @@ impl super::StorageSqlx {
                 "a host's post is made for {txid}, whose bytes its bundle does not carry"
             )));
         }
-        let standings = standings_on(&mut tx, &named).await?.of.into_iter();
+        let standings = standings_on(&mut tx, &named, &[]).await?.of.into_iter();
         let held = standings.filter(|(_, standing)| standing.rows > 0);
         let held: Vec<String> = held.map(|(txid, _)| txid).collect();
         let start = self.start_post_on(&mut tx, own, &held, &carried).await?;
