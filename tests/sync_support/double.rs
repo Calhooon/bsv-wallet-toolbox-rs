@@ -518,12 +518,25 @@ impl MonitorStorage for Double {
         let answer = MonitorStorage::save_header_tracker_state(&self.inner, state).await;
         self.heard("save_header_tracker_state", (state,), answer)
     }
-    async fn claim_task_run(&self, task: &str, every: std::time::Duration) -> Result<TaskTurn> {
+    async fn claim_task_run(
+        &self,
+        task: &str,
+        every: std::time::Duration,
+        again: std::time::Duration,
+    ) -> Result<TaskTurn> {
+        let asked = (task, every, again);
         if self.as_a_remote_store.load(Ordering::SeqCst) {
-            return self.heard("claim_task_run", (task, every), Ok(TaskTurn::NotKept));
+            return self.heard("claim_task_run", asked, Ok(TaskTurn::NotKept));
         }
-        let answer = MonitorStorage::claim_task_run(&self.inner, task, every).await;
-        self.heard("claim_task_run", (task, every), answer)
+        let answer = MonitorStorage::claim_task_run(&self.inner, task, every, again).await;
+        self.heard("claim_task_run", asked, answer)
+    }
+    async fn keep_task_run(&self, task: &str) -> Result<()> {
+        if self.as_a_remote_store.load(Ordering::SeqCst) {
+            return self.heard("keep_task_run", (task,), Ok(()));
+        }
+        let answer = MonitorStorage::keep_task_run(&self.inner, task).await;
+        self.heard("keep_task_run", (task,), answer)
     }
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
         let answer = MonitorStorage::find_proven_txs_by_block_hash(&self.inner, block_hash).await;

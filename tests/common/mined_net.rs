@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -22,6 +23,12 @@ pub struct Mined {
     asked: Mutex<Vec<String>>,
     /// The txids of each bundle posted.
     posted: Mutex<Vec<String>>,
+    /// No provider answers for a merkle path: each ask is a fault, as the
+    /// ladder of `Services` says one, and reaches nobody.
+    down: AtomicBool,
+    /// An ask for a merkle path is never answered; how many wait.
+    silent: AtomicBool,
+    waiting: AtomicUsize,
 }
 
 /// The one-leaf path of `txid` at `height`, whose root is the txid.
@@ -60,6 +67,21 @@ impl Mined {
         asked.iter().filter(|held| *held == txid).count()
     }
 
+    /// Whether the providers of merkle paths answer nobody from here on.
+    pub fn goes_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Whether an ask for a merkle path waits for ever from here on.
+    pub fn answers_nothing(&self, silent: bool) {
+        self.silent.store(silent, Ordering::SeqCst);
+    }
+
+    /// How many asks were left waiting.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
     /// How often `txid` was in a bundle that was posted.
     pub fn posted(&self, txid: &str) -> usize {
         let posted = self.posted.lock().unwrap();
@@ -85,6 +107,23 @@ impl WalletServices for Mined {
         })
     }
     async fn get_merkle_path(&self, txid: &str, _use_next: bool) -> Result<GetMerklePathResult> {
+        if self.silent.load(Ordering::SeqCst) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        if self.down.load(Ordering::SeqCst) {
+            let error = "connection refused";
+            return Ok(GetMerklePathResult {
+                name: Some("mined".into()),
+                merkle_path: None,
+                header: None,
+                error: Some(error.into()),
+                notes: vec![HashMap::from([
+                    ("what".into(), "getMerklePathError".into()),
+                    ("name".into(), "mined".into()),
+                ])],
+            });
+        }
         self.asked.lock().unwrap().push(txid.to_string());
         let found = self.mined.get(txid);
         Ok(GetMerklePathResult {

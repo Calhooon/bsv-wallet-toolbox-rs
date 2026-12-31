@@ -1496,7 +1496,7 @@ pub struct HeaderTrackerState {
 pub enum TaskTurn {
     /// The store keeps no last run: the task's host has its own schedule alone.
     NotKept,
-    /// It runs now, and that is on record.
+    /// It runs now, and when it is due after that is on record.
     Taken,
     /// It ran less than its interval ago, and is due after this long.
     DueIn(Duration),
@@ -1543,11 +1543,24 @@ pub trait MonitorStorage: WalletStorageProvider {
 
     /// Takes the next run of `task`, one that runs once in `every` however often
     /// its host restarts and however many hosts there are: where its last run is
-    /// absent or that long ago, now is written as its last run, in the write
-    /// that reads it.
-    async fn claim_task_run(&self, task: &str, every: Duration) -> Result<TaskTurn> {
-        let _ = (task, every);
+    /// absent or that long ago, the write that reads it makes it due next after
+    /// `again`. A run that did what it is for keeps its turn for all of `every`
+    /// ([`Self::keep_task_run`]); one that was cut short, or that nobody
+    /// answered, is due after `again`.
+    async fn claim_task_run(
+        &self,
+        task: &str,
+        every: Duration,
+        again: Duration,
+    ) -> Result<TaskTurn> {
+        let _ = (task, every, again);
         Ok(TaskTurn::NotKept)
+    }
+
+    /// Now is written as the last run of `task` ([`Self::claim_task_run`]).
+    async fn keep_task_run(&self, task: &str) -> Result<()> {
+        let _ = task;
+        Ok(())
     }
 
     /// Every stored proof anchored to `block_hash` (M19 R1: the reorg task's

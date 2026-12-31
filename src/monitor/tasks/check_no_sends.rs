@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{MonitorTask, TaskResult};
-use crate::services::{BlockHeader, WalletServices};
+use crate::services::traits::ProviderVerdict;
+use crate::services::{BlockHeader, GetMerklePathResult, WalletServices};
 use crate::storage::entities::ProvenTxReqStatus;
 use crate::storage::{FindProvenTxReqsArgs, MonitorStorage, ProofIngestOutcome};
 use crate::Result;
@@ -50,6 +51,16 @@ where
     /// Trigger an immediate check on the next run.
     pub fn trigger_check(&self) {
         self.check_now.store(true, Ordering::SeqCst);
+    }
+
+    /// The run did what it is for: the next is due a whole interval on. Until
+    /// then it is due again soon, whatever ends it.
+    async fn keep_turn(&self, result: &mut TaskResult) -> bool {
+        let kept = self.storage.keep_task_run(self.name()).await;
+        if let Err(e) = &kept {
+            result.add_error(format!("The run could not be recorded: {e}"));
+        }
+        kept.is_ok()
     }
 
     /// Hands the proof found of `txid` to the store, which checks it and
@@ -155,11 +166,19 @@ where
             "Found nosend transactions to check"
         );
 
+        // The turn is kept at the first answer, so no provider that answers is
+        // asked again before the interval is over; and by a run with nothing to
+        // ask. One nobody answered does not keep it.
+        let mut kept = nosend_reqs.is_empty() && self.keep_turn(&mut result).await;
         for req in nosend_reqs {
             let txid = &req.txid;
 
             // Try to get merkle path for this transaction
-            match self.services.get_merkle_path(txid, false).await {
+            let found = self.services.get_merkle_path(txid, false).await;
+            if !kept && found.as_ref().is_ok_and(was_answered) {
+                kept = self.keep_turn(&mut result).await;
+            }
+            match found {
                 Ok(found) => match (found.merkle_path, found.header) {
                     (Some(path), Some(header)) => {
                         self.keep(txid, &path, &header, &mut result).await;
@@ -186,6 +205,19 @@ where
 
         Ok(result)
     }
+}
+
+/// Whether a provider answered: it served a path that was checked, or its word
+/// of the transaction. With a fault from each there is no answer.
+fn was_answered(found: &GetMerklePathResult) -> bool {
+    let verdicts = found.provider_verdicts();
+    let fault = |v: &ProviderVerdict| matches!(v, ProviderVerdict::Fault { .. });
+    found.merkle_path.is_some()
+        || if verdicts.is_empty() {
+            found.error.is_none()
+        } else {
+            !verdicts.iter().all(fault)
+        }
 }
 
 #[cfg(test)]

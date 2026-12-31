@@ -42,6 +42,10 @@ pub(super) type HealthMap = Arc<RwLock<HashMap<TaskType, TaskHealth>>>;
 /// its turn, and how long after a cycle it could not ask in.
 const SOON: Duration = Duration::from_secs(5 * 60);
 
+/// When such a task is due again after a run it did not keep: one nobody
+/// answered, or that was cut short.
+const AGAIN: Duration = Duration::from_secs(60 * 60);
+
 /// Writes the outcome of one run of a task into its health: an `Ok` clears the
 /// error that stands there, so a task answers `Ok` only when what it last told
 /// is over. The Arcade task, whose work is its events and not its runs, answers
@@ -716,20 +720,27 @@ where
                             return Ok(None);
                         }
                     }
+                    let mut after = interval;
                     if kept {
-                        let due_in = match storage.claim_task_run(task_name, interval).await? {
-                            TaskTurn::DueIn(left) => Some(left),
-                            TaskTurn::NotKept if !waited => Some(interval.saturating_sub(soon)),
-                            TaskTurn::NotKept | TaskTurn::Taken => None,
+                        let again = AGAIN.min(interval);
+                        let turn = storage.claim_task_run(task_name, interval, again).await?;
+                        let first = !std::mem::replace(&mut waited, true);
+                        let (runs, due_in) = match turn {
+                            TaskTurn::DueIn(left) => (false, left),
+                            TaskTurn::NotKept if first => (false, interval.saturating_sub(soon)),
+                            TaskTurn::NotKept => (true, interval),
+                            // Of a turn the run kept, the next look says how
+                            // long is left.
+                            TaskTurn::Taken => (true, again),
                         };
-                        waited = true;
-                        if let Some(left) = due_in {
-                            next = left;
+                        if !runs {
+                            next = due_in;
                             storage.release_task_lock(task_name, &instance_id).await?;
                             return Ok(None);
                         }
+                        after = due_in;
                     }
-                    next = interval;
+                    next = after;
                     #[cfg(test)]
                     panic_if_planted(&panic_next, task_type);
                     task.run().await.map(Some)

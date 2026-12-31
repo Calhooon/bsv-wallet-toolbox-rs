@@ -53,11 +53,23 @@ impl MonitorStorage for StorageSqlx {
         super::commit(tx).await
     }
 
-    async fn claim_task_run(&self, task: &str, every: Duration) -> Result<TaskTurn> {
+    async fn claim_task_run(
+        &self,
+        task: &str,
+        every: Duration,
+        again: Duration,
+    ) -> Result<TaskTurn> {
         let mut tx = self.write_tx().await?;
-        let turn = super::monitor_state::claim_task_run_on(&mut tx, task, every).await?;
+        let turn = super::monitor_state::claim_task_run_on(&mut tx, task, every, again).await?;
         super::commit(tx).await?;
         Ok(turn)
+    }
+
+    async fn keep_task_run(&self, task: &str) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        super::monitor_state::write_task_run_on(&mut tx, task, now).await?;
+        super::commit(tx).await
     }
 
     async fn set_proven_tx_block_hash_if_empty(

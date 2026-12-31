@@ -52,7 +52,8 @@ pub(crate) const MONITOR_STATE_KEY_REVIEW_CURSOR: &str = "invalid_beside_proof_c
 const MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM: &str = "proof_to_confirm:";
 
 /// When a monitor task last ran, the rest of the key its name and `value` the
-/// time in milliseconds since 1970: written as the run begins.
+/// time in milliseconds since 1970: written once a run did what it is for, and
+/// as a run begins, so long before now that it is due again soon.
 const MONITOR_STATE_PREFIX_TASK_LAST_RUN: &str = "task_last_run:";
 
 /// Make sure the `monitor_state` table exists (migration 004; idempotent).
@@ -182,12 +183,13 @@ pub(crate) async fn settle_proof_check_on(
 }
 
 /// The run of `task`, due once in `every`, taken now where its last one is absent
-/// or that long ago; one ahead of the clock says nothing of when it was, and is
-/// written over.
+/// or that long ago, and due next after `again`; one ahead of the clock says
+/// nothing of when it was, and is written over.
 pub(crate) async fn claim_task_run_on(
     conn: &mut SqliteConnection,
     task: &str,
     every: std::time::Duration,
+    again: std::time::Duration,
 ) -> Result<TaskTurn> {
     let now = chrono::Utc::now().timestamp_millis();
     let last: Option<i64> = sqlx::query_scalar(
@@ -202,16 +204,27 @@ pub(crate) async fn claim_task_run_on(
     if let Some(left) = left.filter(|left| !left.is_zero()) {
         return Ok(TaskTurn::DueIn(left));
     }
+    let before = i64::try_from(every.saturating_sub(again).as_millis()).unwrap_or(i64::MAX);
+    write_task_run_on(conn, task, now.saturating_sub(before)).await?;
+    Ok(TaskTurn::Taken)
+}
+
+/// `at` is written as the last run of `task`, in milliseconds since 1970.
+pub(crate) async fn write_task_run_on(
+    conn: &mut SqliteConnection,
+    task: &str,
+    at: i64,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO monitor_state (key, value, updated_at) VALUES (? || ?, ?, CURRENT_TIMESTAMP) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(MONITOR_STATE_PREFIX_TASK_LAST_RUN)
     .bind(task)
-    .bind(now)
+    .bind(at)
     .execute(&mut *conn)
     .await?;
-    Ok(TaskTurn::Taken)
+    Ok(())
 }
 
 /// Write the proof LAG gate on an open connection.
@@ -395,7 +408,7 @@ mod tests {
 
     /// A task's run is taken once in its interval, whichever handle of the file
     /// asks; each task for itself; and a last run ahead of the clock holds none
-    /// up.
+    /// up. One not kept is due after the shorter time, one kept after the whole.
     #[tokio::test]
     async fn a_run_is_taken_once_in_its_interval() {
         let dir = tempfile::tempdir().unwrap();
@@ -404,19 +417,24 @@ mod tests {
         let one = StorageSqlx::open(&path).await.unwrap();
         one.migrate("runs", &"3".repeat(64)).await.unwrap();
         let other = StorageSqlx::open(&path).await.unwrap();
-        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let hour = std::time::Duration::from_secs(60 * 60);
+        let day = 24 * hour;
 
-        assert_eq!(one.claim_task_run("a", day).await.unwrap(), TaskTurn::Taken);
+        let claim = |store: &StorageSqlx, task: &'static str| {
+            let store = store.clone();
+            async move { store.claim_task_run(task, day, hour).await.unwrap() }
+        };
+        assert_eq!(claim(&one, "a").await, TaskTurn::Taken);
         for store in [&one, &other] {
-            let turn = store.claim_task_run("a", day).await.unwrap();
-            assert!(matches!(turn, TaskTurn::DueIn(left) if left <= day && left > day / 2));
+            let turn = claim(store, "a").await;
+            assert!(matches!(turn, TaskTurn::DueIn(left) if left <= hour && left > hour / 2));
         }
-        assert_eq!(
-            other.claim_task_run("b", day).await.unwrap(),
-            TaskTurn::Taken
-        );
+        one.keep_task_run("a").await.unwrap();
+        let turn = claim(&other, "a").await;
+        assert!(matches!(turn, TaskTurn::DueIn(left) if left <= day && left > day / 2));
+        assert_eq!(claim(&other, "b").await, TaskTurn::Taken);
         let ahead = "UPDATE monitor_state SET value = value * 2 WHERE key = 'task_last_run:a'";
         sqlx::query(ahead).execute(one.writer()).await.unwrap();
-        assert_eq!(one.claim_task_run("a", day).await.unwrap(), TaskTurn::Taken);
+        assert_eq!(claim(&one, "a").await, TaskTurn::Taken);
     }
 }

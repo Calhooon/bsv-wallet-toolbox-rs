@@ -147,6 +147,49 @@ async fn a_host_that_restarts_each_hour_asks_once_a_day_for_what_is_not_mined() 
     assert_eq!(restarted_each_hour(&s).await, (vec![0, 24], None));
 }
 
+/// Of a host whose providers answer nobody for its first `hours`, `restarted`
+/// at each hour or left up: the hours in which T's proof was asked for of one
+/// that answers, and the one after which T is completed.
+async fn down_for(hours: u64, restarted: bool) -> (Vec<u64>, Option<u64>) {
+    let s = failed(true).await;
+    s.net.goes_down(true);
+    let clock = Clock::stopped();
+    let (mut asked, mut healed) = (Vec::new(), None);
+    let mut host = started(&s).await;
+    for hour in 0..hours + 26 {
+        if hour > 0 && restarted {
+            host.stop().await.unwrap();
+            settle().await;
+            host = started(&s).await;
+        }
+        s.net.goes_down(hour < hours);
+        let before = s.net.asked(&s.t);
+        clock.later(&s, 6 * MINUTE).await;
+        clock.later(&s, 54 * MINUTE).await;
+        asked.extend((before..s.net.asked(&s.t)).map(|_| hour));
+        if healed.is_none() && word(&s.store, &s.t).await == "completed" {
+            healed = Some(hour);
+        }
+    }
+    host.stop().await.unwrap();
+    (asked, healed)
+}
+
+/// The providers are down at the task's turn and for three hours: it is due
+/// again an hour after each run nobody answered, and T is completed in the
+/// fourth, on one ask that reached a provider.
+#[tokio::test]
+async fn a_run_nobody_answered_is_due_again_in_an_hour() {
+    assert_eq!(down_for(3, false).await, (vec![3], Some(3)));
+}
+
+/// Down for two days and three hours, the host stopped and started every hour:
+/// no turn is lost, and T is completed in the first hour they are up.
+#[tokio::test]
+async fn a_host_that_restarts_each_hour_loses_no_turn_to_providers_that_are_down() {
+    assert_eq!(down_for(51, true).await, (vec![51], Some(51)));
+}
+
 /// The hours of the next 50 in which `host`, never stopped, asked for T's
 /// proof; no run of its task failed or told of an error.
 async fn left_up<S: MonitorStorage + 'static>(
