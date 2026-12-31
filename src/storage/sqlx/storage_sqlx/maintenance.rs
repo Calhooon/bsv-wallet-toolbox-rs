@@ -505,9 +505,9 @@ impl StorageSqlx {
         // payment that is over, where check 4 came to none: by its bundle, and
         // with no request of that payment asked for. Nothing signs or posts it
         // (`over_failed`), so nothing else would end it. It is asked even
-        // where check 4 met a fault, which is answered after.
-        let unsent = self.end_unsent_over_failed(services.as_deref()).await?;
-        let retired = retired?;
+        // where check 4 met a fault, which is the one answered after.
+        let unsent = self.end_unsent_over_failed(services.as_deref()).await;
+        let (retired, unsent) = (retired?, unsent?);
         if retired > 0 {
             log.push_str(&format!(
                 "Retired the unproven descendants of {} failed transactions\n",

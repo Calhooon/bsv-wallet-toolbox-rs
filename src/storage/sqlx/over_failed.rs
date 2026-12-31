@@ -315,8 +315,8 @@ impl StorageSqlx {
     /// ended action's are (`ended_line`). One whose rows do not read is left,
     /// named in one warning, and the others have their turn. So they have where
     /// an end cannot be written: that action stays whole, with what is built on
-    /// it, and the fault is answered once the pass is over. A busy store ends
-    /// the pass at once. The next pass begins again.
+    /// it, and the first such fault is answered once the pass is over. A busy
+    /// store ends the pass at once. The next pass begins again.
     ///
     /// An action is seen here by the rows of what it is built on: one over a
     /// payment that its caller's `inputBEEF` alone brought, with no row of its
@@ -342,11 +342,13 @@ impl StorageSqlx {
                 Ok(ended) => count = count.saturating_add(ended),
                 Err(busy @ Error::StoreBusy { .. }) => return Err(busy),
                 Err(why) => {
-                    // What is built on it ends in its write, or not at all.
-                    let mut conn = self.pool().acquire().await?;
-                    let line = super::spends::built_on(&mut conn, &[id]).await?;
-                    with_it.extend(line.members.into_keys());
                     fault = fault.or(Some(why));
+                    // What is built on it ends in its write, or not at all:
+                    // where that cannot be told the pass is over.
+                    let Ok(line) = self.what_is_built_on(id).await else {
+                        break;
+                    };
+                    with_it.extend(line.members.into_keys());
                 }
             }
         }
@@ -365,6 +367,11 @@ impl StorageSqlx {
     async fn waits_over_failed(&self, id: i64) -> Result<Option<String>> {
         let mut conn = self.pool().acquire().await?;
         self.waits_over_failed_on(&mut conn, id).await
+    }
+
+    async fn what_is_built_on(&self, id: i64) -> Result<Line> {
+        let mut conn = self.pool().acquire().await?;
+        super::spends::built_on(&mut conn, &[id]).await
     }
 
     async fn end_unsent(

@@ -490,3 +490,32 @@ async fn what_is_built_on_one_whose_end_cannot_be_written_is_left_with_it() {
     assert_eq!(run.stands().await, ended);
     close(run.store).await;
 }
+
+/// The end of all that stands on P cannot be written, and then that of one
+/// waiting action: the review answers the first of the two faults.
+#[tokio::test]
+async fn of_two_faults_of_a_review_the_first_is_answered() {
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    for (coin, no_send) in [(KEPT, true), (OF_C, false)] {
+        let args = args(SMALL, no_send, true, true);
+        assert!(run.offering(args, &[coin], &[]).await.txid.is_some());
+    }
+    let faults = "UPDATE transactions SET status = 'failed' WHERE transaction_id = 2; \
+                  CREATE TRIGGER first BEFORE UPDATE OF status ON transactions \
+                  WHEN NEW.transaction_id = 5 AND NEW.status = 'failed' \
+                  BEGIN SELECT RAISE(ABORT, 'the one held with noSend'); END; \
+                  CREATE TRIGGER second BEFORE UPDATE OF status ON transactions \
+                  WHEN NEW.transaction_id = 6 AND NEW.status = 'failed' \
+                  BEGIN SELECT RAISE(ABORT, 'the one queued'); END;";
+    write_in(&file, &of(faults)).await;
+    let before = run.stands().await;
+    let said = run.review().await;
+    assert!(said.contains("the one held with noSend"), "{said}");
+    assert_eq!(run.stands().await, before);
+    // The first mended, the second is answered.
+    write_in(&file, "DROP TRIGGER first").await;
+    let said = run.review().await;
+    assert!(said.contains("the one queued"), "{said}");
+    close(run.store).await;
+}
