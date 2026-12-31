@@ -1,4 +1,5 @@
 //! Services that keep what they are asked and what they are given to post.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -16,7 +17,7 @@ pub struct Net {
     inner: MockWalletServices,
     bytes: HashMap<String, Vec<u8>>,
     asked: Mutex<Vec<String>>,
-    posted: Mutex<Vec<Vec<u8>>>,
+    posted: Mutex<Vec<(Vec<u8>, Vec<String>)>>,
 }
 
 impl Net {
@@ -35,7 +36,13 @@ impl Net {
 
     /// The bundles posted, in order.
     pub fn posted(&self) -> Vec<Vec<u8>> {
-        self.posted.lock().unwrap().clone()
+        let posted = self.posted.lock().unwrap();
+        posted.iter().map(|(bundle, _)| bundle.clone()).collect()
+    }
+
+    /// Each bundle posted since the last call with the txids it was posted for.
+    pub fn take_posted(&self) -> Vec<(Vec<u8>, Vec<String>)> {
+        std::mem::take(&mut *self.posted.lock().unwrap())
     }
 }
 
@@ -52,7 +59,10 @@ impl WalletServices for Net {
         })
     }
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
-        self.posted.lock().unwrap().push(beef.to_vec());
+        self.posted
+            .lock()
+            .unwrap()
+            .push((beef.to_vec(), txids.to_vec()));
         self.inner.post_beef(beef, txids).await
     }
     async fn get_chain_tracker(&self) -> Result<&dyn ChainTracker> {

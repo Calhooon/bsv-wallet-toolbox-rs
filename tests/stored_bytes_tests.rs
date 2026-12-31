@@ -13,6 +13,8 @@ mod common;
 mod kept_net;
 #[path = "common/offer_clock.rs"]
 mod offer_clock;
+#[path = "common/recorded.rs"]
+mod recorded;
 #[path = "common/standing.rs"]
 mod standing;
 
@@ -26,6 +28,7 @@ use bsv_wallet_toolbox_rs::services::GetRawTxResult;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageProvider};
 use common::{anyone_lock, anyone_unlock};
 use kept_net::Net;
+use recorded::recorded;
 use standing::*;
 
 /// What the store's rows of a txid hold where its bytes were.
@@ -44,22 +47,6 @@ const X: &str = "X";
 const G: &str = "G";
 
 const HELD: [Held; 3] = [Held::Nothing, Held::Anothers, Held::OwnInOneRow];
-
-/// The answers of a test are the ones recorded under its name.
-///
-/// `UPDATE_STORED_BYTES=<folder>` writes those of the version under test there.
-fn recorded(test: &str, answers: &str) {
-    if let Ok(folder) = std::env::var("UPDATE_STORED_BYTES") {
-        let file = std::path::Path::new(&folder).join(format!("{test}.txt"));
-        std::fs::write(file, format!("## {test}\n{}\n", answers.trim_end())).unwrap();
-        return;
-    }
-    let all = include_str!("vectors/stored_bytes.txt");
-    let mut sections = all.split("## ").skip(1);
-    let section = sections.find_map(|section| section.strip_prefix(&format!("{test}\n")));
-    let section = section.unwrap_or_default().trim_end();
-    assert_eq!(answers.trim_end(), section, "{test}");
-}
 
 /// The bytes of a transaction that is no row's here.
 fn anothers() -> Vec<u8> {

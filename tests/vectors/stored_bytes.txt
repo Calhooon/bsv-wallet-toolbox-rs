@@ -256,3 +256,439 @@ the proof's row empty, the request's not there: bytes its own, input with its ow
 the proof's row not there, the request's empty: bytes its own, input with its own script
 the proof's row not there, the request's empty and invalid: bytes none, input with no script
 the proof's row not there, the request's not there: bytes none, input with no script
+
+## announced with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [Success]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [Success]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [Success]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [Success]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## announced with none in a row
+THE REQUEST None, THE ACTION Own: answers [SDK error: reader underflow: need 4 bytes, only 0 available]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION None: answers [Success]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [SDK error: reader underflow: need 4 bytes, only 0 available]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [Success]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [SDK error: reader underflow: need 4 bytes, only 0 available]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [SDK error: reader underflow: need 4 bytes, only 3 available]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## offered again with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [ran]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [ran]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [ran]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [ran]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## offered again with none in a row
+THE REQUEST None, THE ACTION Own: answers [ran]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION None: answers [ran]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [ran]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [ran]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [ran]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [ran]
+  left: NOTHING
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## posted beside a new action with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [Unproven]
+  left: P+coin+other coin+the new action for P+the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [Unproven]
+  left: other coin+the new action for P+the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [Unproven]
+  left: P+coin+other coin+the new action for P+the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [Unproven]
+  left: other coin+the new action for P+the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## posted beside a new action with none in a row
+THE REQUEST None, THE ACTION Own: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST Own, THE ACTION None: answers [Unproven]
+  left: P+coin+other coin+the new action for P+the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST Anothers, THE ACTION None: answers [Unproven]
+  left: other coin+the new action for P+the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+
+## posted beside a signed action with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [Unproven]
+  left: P+coin+other coin+the new action for P+the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [Unproven]
+  left: other coin+the new action for P+the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [Unproven]
+  left: P+coin+other coin+the new action for P+the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [Unproven]
+  left: other coin+the new action for P+the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## posted beside a signed action with none in a row
+THE REQUEST None, THE ACTION Own: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST Own, THE ACTION None: answers [Unproven]
+  left: P+coin+other coin+the new action for P+the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST Anothers, THE ACTION None: answers [Unproven]
+  left: other coin+the new action for P+the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [Sending]
+  left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+
+## posted by a host with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [reported]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [reported]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [reported]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [reported]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## posted by a host with none in a row
+THE REQUEST None, THE ACTION Own: answers [no bundle: BEEF error: Serialized transaction exceeds available BEEF data]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST Own, THE ACTION None: answers [reported]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [no bundle: BEEF error: Serialized transaction exceeds available BEEF data]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [reported]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [no bundle: BEEF error: Serialized transaction exceeds available BEEF data]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [no bundle: BEEF error: Serialized transaction exceeds available BEEF data]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+
+## posted by a send with alone with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [Unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [Validation error: txid mismatch: provided P, computed from raw_tx: ANOTHER]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [Unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [Validation error: txid mismatch: provided P, computed from raw_tx: ANOTHER]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+
+## posted by a send with alone with none in a row
+THE REQUEST None, THE ACTION Own: answers [Validation error: txid mismatch: provided P, computed from raw_tx: 56944c5d3f98413ef45cf54545538103cc9f298e0575820ad3591376e2e0f65d]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST Own, THE ACTION None: answers [Unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [Validation error: txid mismatch: provided P, computed from raw_tx: 56944c5d3f98413ef45cf54545538103cc9f298e0575820ad3591376e2e0f65d]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [Validation error: txid mismatch: provided P, computed from raw_tx: ANOTHER]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST None, THE ACTION None: answers [Validation error: txid mismatch: provided P, computed from raw_tx: 56944c5d3f98413ef45cf54545538103cc9f298e0575820ad3591376e2e0f65d]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [Validation error: txid mismatch: provided P, computed from raw_tx: 1614f4ce996a31a7fddae1f1ca3312a453b77bacb920fb34d0b940217e19c619]
+  left: NOTHING
+  then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads NotSent, may Abort, because None
+  aborted: done; coin free, 1 change open
+
+## posted by the send pass with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [unproven]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [unproven]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## posted by the send pass with none in a row
+THE REQUEST None, THE ACTION Own: answers [unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION None: answers [unproven]
+  left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [unproven]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [unproven]
+  left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers []
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [failed]
+  left: NOTHING
+  then: P failed, its request invalid; not written as leaving, answers []; heard of P [network rejected], of ANOTHER []; coin spent by P, 0 change open; the rows hold not one, not one; its person reads Ended(SentEnd { cause: Retired, rival: None, over: None, at: then, beaten: false }), may DoNotPayAgain, because Some(NotBeaten)
+  aborted: Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted; coin spent by P, 0 change open
+
+## queued beside a new action with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## queued beside a new action with none in a row
+THE REQUEST None, THE ACTION Own: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION None: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P; other coin+the new action for the new action
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  the pass answers [], left: other coin+the new action for the new action
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads Queued, may Abort, because None
+  the pass answers [failed], left: other coin+the new action for the new action
+  then: P failed, its request invalid; not written as leaving, answers []; heard of P [network rejected], of ANOTHER []; coin spent by P, 0 change open; the rows hold not one, not one; its person reads Ended(SentEnd { cause: Retired, rival: None, over: None, at: then, beaten: false }), may DoNotPayAgain, because Some(NotBeaten)
+  aborted: Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted; coin spent by P, 0 change open
+
+## queued by a send with alone with anothers bytes
+THE REQUEST Own, THE ACTION Own: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Own: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION Anothers: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION Anothers: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+
+## queued by a send with alone with none in a row
+THE REQUEST None, THE ACTION Own: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, own; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Own, THE ACTION None: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: P+coin for P
+  then: P unproven, its request unmined; written as leaving, answers [MockProvider Some("success")]; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold own, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION Anothers: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, another's; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST Anothers, THE ACTION None: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads Queued, may Abort, because None
+  the pass answers [unproven], left: ANOTHER+coin for P
+  then: P unproven, its request unmined; not written as leaving, answers []; heard of P [MockProvider seen], of ANOTHER []; coin spent by P, 1 change open; the rows hold another's, none; its person reads SeenByANode, may Wait, because Some(MayBeHeld { by: ["MockProvider"] })
+  aborted: Invalid transaction status: cannot abort action: action with status 'unproven' records an acceptance and cannot be aborted; coin spent by P, 1 change open
+THE REQUEST None, THE ACTION None: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  the pass answers [], left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold empty, none; its person reads Queued, may Abort, because None
+  aborted: done; coin free, 0 change open
+THE REQUEST NotOne, THE ACTION NotOne: answers [Sending]
+  left: NOTHING
+  then: P sending, its request unsent; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads Queued, may Abort, because None
+  the pass answers [failed], left: NOTHING
+  then: P failed, its request invalid; not written as leaving, answers []; heard of P [network rejected], of ANOTHER []; coin spent by P, 0 change open; the rows hold not one, not one; its person reads Ended(SentEnd { cause: Retired, rival: None, over: None, at: then, beaten: false }), may DoNotPayAgain, because Some(NotBeaten)
+  aborted: Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted; coin spent by P, 0 change open
