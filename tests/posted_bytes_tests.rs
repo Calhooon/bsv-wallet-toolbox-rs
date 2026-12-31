@@ -325,8 +325,32 @@ impl World {
         }
     }
 
-    /// What the store says of P.
-    async fn stands(&self) -> String {
+    /// What the start of a post writes, as the store holds it of P: whether a
+    /// post has started and none alone has reported since (the mark `dirty`),
+    /// how many notes say its bytes were handed over, and whether a start was
+    /// written since `asked`.
+    async fn started(&self, asked: chrono::DateTime<chrono::Utc>) -> String {
+        let record = self.store.post_record(&self.auth, &self.p).await.unwrap();
+        let read = "SELECT history FROM proven_tx_reqs WHERE txid = ?";
+        let read = sqlx::query_scalar::<_, String>(read).bind(&self.p);
+        let history = read.fetch_one(self.store.pool()).await.unwrap();
+        let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+        let notes = history["notes"].as_array().into_iter().flatten();
+        let notes = notes.filter(|note| note["what"] == "submissionStarted");
+        format!(
+            "a start {}, unreported {}, notes of a start {}",
+            if record.last_started_at.is_some_and(|at| at >= asked) {
+                "written"
+            } else {
+                "not written"
+            },
+            record.unreported,
+            notes.count()
+        )
+    }
+
+    /// What the store says of P, asked for at `asked`.
+    async fn stands(&self, asked: chrono::DateTime<chrono::Utc>) -> String {
         let (store, p) = (&self.store, &self.p);
         let request = standing::request(store, p).await.unwrap();
         let mut said = format!(
@@ -344,6 +368,7 @@ impl World {
             "not written as leaving"
         };
         write!(said, "; {left}, answers [{}]", answers.join(", ")).unwrap();
+        write!(said, "; {}", self.started(asked).await).unwrap();
         let seen = "SELECT txid, provider, status FROM broadcast_seen ORDER BY provider, status";
         let seen: Vec<(String, String, String)> =
             sqlx::query_as(seen).fetch_all(store.pool()).await.unwrap();
@@ -431,6 +456,7 @@ async fn table(test: &str, road: Road, rows: &[Rows]) {
     for (request, action) in rows {
         let world = World::new(road).await;
         world.plant((*request, *action)).await;
+        let asked = chrono::Utc::now();
         let answer = world.go(road).await;
         let left = world.left();
         writeln!(
@@ -439,12 +465,13 @@ async fn table(test: &str, road: Road, rows: &[Rows]) {
         )
         .unwrap();
         writeln!(said, "  left: {left}").unwrap();
-        writeln!(said, "  then: {}", world.stands().await).unwrap();
+        writeln!(said, "  then: {}", world.stands(asked).await).unwrap();
         if matches!(road, Road::SendWithAloneDelayed | Road::BesideNewDelayed) {
+            let asked = chrono::Utc::now();
             let pass = world.pass().await;
             let left = world.left();
             writeln!(said, "  the pass answers [{pass}], left: {left}").unwrap();
-            writeln!(said, "  then: {}", world.stands().await).unwrap();
+            writeln!(said, "  then: {}", world.stands(asked).await).unwrap();
         }
         writeln!(said, "  aborted: {}", world.aborted().await).unwrap();
     }
