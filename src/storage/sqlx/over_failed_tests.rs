@@ -172,3 +172,44 @@ async fn a_path_the_headers_refuse_does_not_leave_with_the_bundle() {
     let named: HashSet<usize> = beef.txs().iter().filter_map(BeefTx::bump_index).collect();
     assert_eq!(named.len(), beef.bumps().len());
 }
+
+/// The failed payment itself has a proof since, and what it was built on is
+/// spent beside it: nothing leaves the bundle, and the one answered carries
+/// that proof.
+#[tokio::test]
+async fn a_proof_that_drops_nothing_is_in_the_bundle_that_is_answered() {
+    let fund = tx_of_len(100, 9);
+    let mut p = tx_of_len(100, 2);
+    p[5..37].copy_from_slice(&bsv_rs::primitives::hash::sha256d(&fund));
+    let (store, _) = over(100).await;
+    let is_p = "UPDATE transactions SET txid = ? WHERE status = 'failed'";
+    let is_p = sqlx::query(is_p).bind(txid_of(&p)).execute(store.writer());
+    is_p.await.unwrap();
+    let mut beef = Beef::new();
+    let path = beef.merge_bump(honest_path(&txid_of(&fund), 899_000).0);
+    beef.merge_raw_tx(fund.clone(), Some(path)).unwrap();
+    beef.merge_raw_tx(p.clone(), None).unwrap();
+    let stored = beef.to_binary().unwrap();
+    let inputs = [&p, &fund].map(|raw| {
+        let source = bsv_rs::Txid::from_hex(&txid_of(raw)).unwrap();
+        let mut input = bsv_rs::transaction::TransactionInput::new(source, 0);
+        input.unlocking_script = Some(bsv_rs::script::UnlockingScript::new());
+        input
+    });
+    let raw = bsv_rs::transaction::Transaction::with_params(1, inputs.into(), Vec::new(), 0);
+    let raw = raw.to_binary();
+    for held in [false, true] {
+        if held {
+            proven(&store, &p).await;
+        }
+        let mut conn = store.pool().acquire().await.unwrap();
+        let answered = refuse_over_failed_on(&mut conn, Some(&stored), None, &raw).await;
+        if held {
+            let cut = Beef::from_binary(&answered.unwrap().unwrap()).unwrap();
+            assert_eq!(cut.txs().len(), 2);
+            assert!(cut.unproven_txids().is_empty());
+        } else {
+            assert!(matches!(answered, Err(Error::FailedAncestor { .. })));
+        }
+    }
+}
