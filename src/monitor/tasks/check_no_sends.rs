@@ -80,7 +80,14 @@ where
                 block_height = header.height,
                 "The proof of a nosend transaction waits for its block to age"
             ),
-            Ok(not_kept) => {
+            // A remote store: the host that keeps it finds its proofs.
+            Ok(None) => tracing::debug!(
+                task = "check_no_sends",
+                txid = txid,
+                block_height = header.height,
+                "The store takes no proof it is handed"
+            ),
+            Ok(Some(not_kept)) => {
                 tracing::warn!(
                     task = "check_no_sends",
                     txid = txid,

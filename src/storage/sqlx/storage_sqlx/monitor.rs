@@ -14,7 +14,7 @@ use super::send_waiting::append_req_history_note;
 use super::{
     async_trait, Duration, HeaderTrackerState, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor,
     ProvenTxReqStatus, PurgeParams, PurgeResults, Result, ReviewStatusResult,
-    StorageProcessActionResults, StorageSqlx, TxSynchronizedStatus,
+    StorageProcessActionResults, StorageSqlx, TaskTurn, TxSynchronizedStatus,
 };
 
 #[async_trait]
@@ -51,6 +51,13 @@ impl MonitorStorage for StorageSqlx {
         let mut tx = self.write_tx().await?;
         super::monitor_state::write_header_tracker_on(&mut tx, state).await?;
         super::commit(tx).await
+    }
+
+    async fn claim_task_run(&self, task: &str, every: Duration) -> Result<TaskTurn> {
+        let mut tx = self.write_tx().await?;
+        let turn = super::monitor_state::claim_task_run_on(&mut tx, task, every).await?;
+        super::commit(tx).await?;
+        Ok(turn)
     }
 
     async fn set_proven_tx_block_hash_if_empty(

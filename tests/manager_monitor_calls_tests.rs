@@ -119,6 +119,7 @@ async fn every_call(
         max_acceptable_proof_height();
         save_header_tracker_state(&state);
         load_header_tracker_state();
+        claim_task_run("a task", age);
         find_proven_txs_by_block_hash(hash);
         find_proven_txs_in_heights(5, 9);
         demote_stale_proof(txid);
