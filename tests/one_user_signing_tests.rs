@@ -56,7 +56,10 @@
 //!   holds its own is read from that row, a listing of actions among what
 //!   reads it (#977);
 //! - bytes the services give that do not hash to the txid asked for, as this
-//!   file's do, are not written, and no proof of them is (#977).
+//!   file's do, are not written, and no proof of them is (#977);
+//! - a transaction is posted by its own bytes, from whichever row holds them,
+//!   and the rows are written over with them; where none does nothing of it is
+//!   posted (#977).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1379,6 +1382,8 @@ const NAMED: &[(&str, &str)] = &[
     ("refused: ", KEPT_TO_ASK),
     ("both in other bytes everywhere: ", KEPT_TO_ASK),
     ("in other bytes everywhere: ", OWN_BYTES),
+    ("in other bytes everywhere: ", POSTED),
+    ("its request in other bytes: ", POSTED),
     ("its parent in other bytes: ", RIGHT_COPY),
     ("its request in other bytes: ", ASKED_FOR),
     (": announced", ASKED_FOR),
@@ -1407,6 +1412,13 @@ const NAMED: &[(&str, &str)] = &[
     (": its proof's block gone", LAST_COPY),
     (": its proof refuted at the review", PROOF_GONE),
     (" proof found", NODE_WORD),
+    ("NamedCreate, ", POSTED),
+    ("NamedSign, ", POSTED),
+    ("NamedAlone, ", POSTED),
+    // Of a request whose bytes are empty, offered again by a pass.
+    ("Internalize, ", POSTED),
+    ("Refused, ", POSTED),
+    ("Bare, ", POSTED),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
     ("Sign, returnTXIDOnly", OWN_OPTION),
@@ -1427,6 +1439,9 @@ const OWN_BYTES: &str = "a transaction whose rows hold another's bytes alone is 
 const ASKED_FOR: &str = "bytes the services give that do not hash to the txid asked for are not \
      written";
 const LISTED: &str = "an action whose request holds empty bytes is listed from its own row's";
+const POSTED: &str =
+    "a post sends its transaction's own bytes, from whichever row holds them, and \
+     writes them over the others; with none it sends nothing of it";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 
