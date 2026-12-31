@@ -1,7 +1,7 @@
 use super::beef_graph::{describe_invalid_beef, needed_by_roots, prune_beef_to_roots};
 use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{one_coin_once, read_once, tracker_fault, Named, ReadOnce};
-use super::beef_walk::{walk_noting_unread, Unread};
+use super::beef_walk::{no_direct_input, walk_noting_unread, Unread};
 use super::gathered::{carried_by, Gathered};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
@@ -307,6 +307,12 @@ pub(super) async fn assemble_input_beef(
     let named = bodiless(&beef, extended_inputs);
     if let Some(refusal) = not_in_hand(&mut *conn, named).await? {
         return Err(refusal);
+    }
+    // So is a change coin that BEEF names so: another may be picked.
+    for txid in without_body(&beef, change_inputs.iter().map(|coin| &coin.txid)) {
+        if get_tx_with_proof(&mut *conn, &txid).await?.is_none() {
+            return Err(no_direct_input(&txid));
+        }
     }
 
     // With no caller tracker the caller's own roots are verified against
@@ -640,14 +646,22 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
     Some(hash)
 }
 
-/// The coins named in `inputs` whose transaction `beef` holds no bytes of.
-fn bodiless(beef: &Beef, inputs: &[ExtendedInput]) -> Vec<(u32, String)> {
-    if inputs.is_empty() {
+/// Those of `txids` that `beef` holds no bytes of.
+fn without_body<'a>(beef: &Beef, txids: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut txids = txids.peekable();
+    if txids.peek().is_none() {
         return Vec::new();
     }
     let bodies = beef.txs().iter().filter(|tx| !tx.is_txid_only());
-    let bodies: HashSet<String> = bodies.map(|tx| tx.txid().to_string()).collect();
-    let bodiless = inputs.iter().filter(|input| !bodies.contains(&input.txid));
+    let bodies: HashSet<Txid> = bodies.map(BeefTx::txid).collect();
+    let held = |txid: &str| crate::txid_text::txid_of(txid).is_some_and(|id| bodies.contains(&id));
+    txids.filter(|txid| !held(txid)).cloned().collect()
+}
+
+/// The coins named in `inputs` whose transaction `beef` holds no bytes of.
+fn bodiless(beef: &Beef, inputs: &[ExtendedInput]) -> Vec<(u32, String)> {
+    let without = without_body(beef, inputs.iter().map(|input| &input.txid));
+    let bodiless = inputs.iter().filter(|input| without.contains(&input.txid));
     bodiless.map(|i| (i.vin, i.txid.clone())).collect()
 }
 

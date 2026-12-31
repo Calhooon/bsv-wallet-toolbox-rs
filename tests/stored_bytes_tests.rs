@@ -34,10 +34,21 @@ enum Held {
     OwnInOneRow,
 }
 
+/// The two coins a test puts first, by name.
+const X: &str = "X";
+const G: &str = "G";
+
 const HELD: [Held; 3] = [Held::Nothing, Held::Anothers, Held::OwnInOneRow];
 
 /// The answers of a test are the ones recorded under its name.
+///
+/// `UPDATE_STORED_BYTES=<folder>` writes those of the version under test there.
 fn recorded(test: &str, answers: &str) {
+    if let Ok(folder) = std::env::var("UPDATE_STORED_BYTES") {
+        let file = std::path::Path::new(&folder).join(format!("{test}.txt"));
+        std::fs::write(file, format!("## {test}\n{}\n", answers.trim_end())).unwrap();
+        return;
+    }
     let all = include_str!("vectors/stored_bytes.txt");
     let mut sections = all.split("## ").skip(1);
     let section = sections.find_map(|section| section.strip_prefix(&format!("{test}\n")));
@@ -93,11 +104,17 @@ struct Coins {
 
 impl Coins {
     async fn new() -> Self {
+        Self::first(X).await
+    }
+
+    /// Of X and G, two coins of one amount, `first` stood first, and is picked,
+    /// listed and walked first.
+    async fn first(first: &str) -> Self {
         let root = PrivateKey::random();
         let (store, w) = open(&root, "1").await;
-        // X stood first: of two coins of one amount it is picked first.
-        let x = fund(&root, &w, SUFFIXES[0]).await;
-        let g = fund(&root, &w, SUFFIXES[1]).await;
+        let one = fund(&root, &w, SUFFIXES[0]).await;
+        let two = fund(&root, &w, SUFFIXES[1]).await;
+        let (x, g) = if first == X { (one, two) } else { (two, one) };
         let (tx, n) = common::base::spend_beef(10, anyone_lock());
         let kept = InternalizeOutput {
             output_index: 0,
@@ -112,25 +129,43 @@ impl Coins {
         let brought = w.internalize_action(common::base::args(tx, kept), APP);
         brought.await.unwrap();
         each_mined(&store, &[x.clone(), g.clone(), n.clone()]).await;
-        let mut bundle = Beef::new();
-        let path = MerklePath::from_binary(
-            &sqlx::query_scalar::<_, Vec<u8>>("SELECT merkle_path FROM proven_txs WHERE txid = ?")
-                .bind(&n)
-                .fetch_one(store.pool())
-                .await
-                .unwrap(),
-        );
-        let path = bundle.merge_bump(path.unwrap());
-        let raw = raw_of(&store, "proven_txs", &n).await.unwrap();
-        bundle.merge_raw_tx(raw, Some(path)).unwrap();
-        Self {
+        let mut coins = Self {
             store,
             w,
             x,
             g,
             n,
-            bundle,
+            bundle: Beef::new(),
+        };
+        coins.bundle_n().await;
+        coins
+    }
+
+    async fn bundle_n(&mut self) {
+        let read = "SELECT merkle_path FROM proven_txs WHERE txid = ?";
+        let read = sqlx::query_scalar::<_, Vec<u8>>(read).bind(&self.n);
+        let path = read.fetch_one(self.store.pool()).await.unwrap();
+        let mut bundle = Beef::new();
+        let path = bundle.merge_bump(MerklePath::from_binary(&path).unwrap());
+        let raw = raw_of(&self.store, "proven_txs", &self.n).await.unwrap();
+        bundle.merge_raw_tx(raw, Some(path)).unwrap();
+        self.bundle = bundle;
+    }
+
+    /// X and `other` are mined in one block, so that the path of each carries
+    /// the txid of both.
+    async fn in_one_block(&mut self, other: &str) {
+        let level = [(self.x.as_str(), 0), (other, 1)].map(|(txid, at)| {
+            bsv_rs::transaction::MerklePathLeaf::new_txid(at, txid.parse().unwrap())
+        });
+        let path = MerklePath::new(HEIGHT + 40, vec![level.to_vec()]).unwrap();
+        let (path, block) = (path.to_binary().unwrap(), "cd".repeat(32));
+        for txid in [self.x.as_str(), other] {
+            let store = &self.store;
+            let stored = store.ingest_merkle_proof(txid, &path, HEIGHT + 40, &block, None);
+            stored.await.unwrap();
         }
+        self.bundle_n().await;
     }
 
     async fn holding(held: Held) -> Self {
@@ -209,6 +244,25 @@ enum Road {
     /// N named in `inputs`, and the call's bundle carries its path and its
     /// txid, not its bytes.
     ByTxid,
+    /// N named in `inputs` and carried whole by the call's bundle, X and G
+    /// offered, and the action needs one of them.
+    Beside,
+    /// The same, X alone offered.
+    BesideOnly,
+    /// As `Beside`, and the call's bundle names X by its txid.
+    BesideNamedByTxid,
+    /// The same, X alone offered.
+    BesideOnlyNamedByTxid,
+}
+
+impl Road {
+    fn beside(self) -> bool {
+        use Road::{Beside, BesideNamedByTxid, BesideOnly, BesideOnlyNamedByTxid};
+        matches!(
+            self,
+            Beside | BesideOnly | BesideNamedByTxid | BesideOnlyNamedByTxid
+        )
+    }
 }
 
 const ROADS: [Road; 8] = [
@@ -236,9 +290,13 @@ async fn answer(coins: &Coins, road: Road, sign: bool) -> String {
     let (both, only) = ([x, g], [x]);
     let needs = match road {
         Road::Both | Road::MustAndMore => 12_000,
+        _ if road.beside() => 12_000,
         _ => 1_000,
     };
-    let offer = if matches!(road, Road::Only) {
+    let offer = if matches!(
+        road,
+        Road::Only | Road::BesideOnly | Road::BesideOnlyNamedByTxid
+    ) {
         &only[..]
     } else {
         &both[..]
@@ -248,7 +306,7 @@ async fn answer(coins: &Coins, road: Road, sign: bool) -> String {
         _ => &[],
     };
     let mut args = payment_of(needs, sign, sign);
-    if matches!(road, Road::Named | Road::Brought | Road::ByTxid) {
+    if matches!(road, Road::Named | Road::Brought | Road::ByTxid) || road.beside() {
         args.inputs = Some(vec![CreateActionInput {
             outpoint: Outpoint::new(coins.n.parse().unwrap(), 0),
             input_description: "a coin named".into(),
@@ -259,7 +317,13 @@ async fn answer(coins: &Coins, road: Road, sign: bool) -> String {
     }
     let mut bundle = coins.bundle.clone();
     match road {
-        Road::Brought => args.input_beef = Some(bundle.to_binary().unwrap()),
+        Road::Brought | Road::Beside | Road::BesideOnly => {
+            args.input_beef = Some(bundle.to_binary().unwrap());
+        }
+        Road::BesideNamedByTxid | Road::BesideOnlyNamedByTxid => {
+            bundle.merge_txid_only(coins.x.parse().unwrap());
+            args.input_beef = Some(bundle.to_binary().unwrap());
+        }
         Road::ByTxid => {
             bundle.make_txid_only(coins.n.parse().unwrap());
             args.input_beef = Some(bundle.to_binary().unwrap());
@@ -341,27 +405,48 @@ async fn an_action_over_the_change_of_a_payment_with_no_proof() {
     recorded("the change of a payment with no proof", &heard);
 }
 
-/// X and G mined in one block, so that G's path carries X's txid, and an action
-/// that needs both.
+/// X and G mined in one block, so that G's path carries X's txid, whichever of
+/// the two is walked first.
 #[tokio::test]
 async fn a_coin_whose_txid_anothers_path_carries_is_not_in_hand_by_that() {
+    let roads = [
+        Road::Pick,
+        Road::Only,
+        Road::Both,
+        Road::Must,
+        Road::MustAndMore,
+    ];
     let mut heard = String::new();
-    for held in HELD {
-        let coins = Coins::new().await;
-        let level = [(&coins.x, 0), (&coins.g, 1)].map(|(txid, at)| {
-            bsv_rs::transaction::MerklePathLeaf::new_txid(at, txid.parse().unwrap())
-        });
-        let path = MerklePath::new(HEIGHT + 40, vec![level.to_vec()]).unwrap();
-        let (path, block) = (path.to_binary().unwrap(), "cd".repeat(32));
-        for txid in [&coins.x, &coins.g] {
-            let store = &coins.store;
-            let stored = store.ingest_merkle_proof(txid, &path, HEIGHT + 40, &block, None);
-            stored.await.unwrap();
+    for first in [X, G] {
+        for held in HELD {
+            let mut coins = Coins::first(first).await;
+            coins.in_one_block(&coins.g.clone()).await;
+            hold(&coins.store, &coins.x, held).await;
+            let answers = answers(&coins, held, &roads).await;
+            heard += &answers.replace(&format!("{held:?} "), &format!("{first} first, {held:?} "));
         }
-        hold(&coins.store, &coins.x, held).await;
-        heard += &answers(&coins, held, &[Road::Both]).await;
     }
     recorded("two makers in one block", &heard);
+}
+
+/// X and N mined in one block, N named in `inputs` and so walked first, with its
+/// path in the call's bundle, and X the change that pays the rest.
+#[tokio::test]
+async fn change_whose_txid_the_calls_bundle_carries_is_not_in_hand_by_that() {
+    let roads = [
+        Road::Beside,
+        Road::BesideOnly,
+        Road::BesideNamedByTxid,
+        Road::BesideOnlyNamedByTxid,
+    ];
+    let mut heard = String::new();
+    for held in HELD {
+        let mut coins = Coins::new().await;
+        coins.in_one_block(&coins.n.clone()).await;
+        hold(&coins.store, &coins.x, held).await;
+        heard += &answers(&coins, held, &roads).await;
+    }
+    recorded("change beside a named coin of its block", &heard);
 }
 
 /// What a bundle holds, by the names of the coins; another transaction's bytes
@@ -386,6 +471,30 @@ fn carried(coins: &Coins, beef: &Beef) -> String {
     names.join("+")
 }
 
+/// The default basket listed with its transactions: what its bundle holds, or
+/// why there is none.
+async fn listing(coins: &Coins) -> String {
+    let mut args: ListOutputsArgs = serde_json::from_str(r#"{"basket":"default"}"#).unwrap();
+    args.include = Some(OutputInclude::EntireTransactions);
+    match coins.w.list_outputs(args, APP).await {
+        Ok(listed) => carried(coins, &Beef::from_binary(&listed.beef.unwrap()).unwrap()),
+        Err(why) => coins.named(&said(why)),
+    }
+}
+
+/// Services that answer `raw` for the bytes of X.
+fn with_bytes_of_x(coins: &Coins, raw: Option<Vec<u8>>) {
+    let asked = GetRawTxResult {
+        name: "one".into(),
+        txid: coins.x.clone(),
+        raw_tx: raw,
+        error: None,
+        could_not_look: false,
+    };
+    let services = MockWalletServices::builder().get_raw_tx_response(MockResponse::Success(asked));
+    coins.store.set_services(Arc::new(services.build()));
+}
+
 /// A listing that asks for its bundle, over services that have the bytes of X
 /// and over ones that do not.
 #[tokio::test]
@@ -396,29 +505,33 @@ async fn a_listing_bundles_a_coin_by_its_own_bytes() {
             let coins = Coins::new().await;
             let own = raw_of(&coins.store, "proven_txs", &coins.x).await;
             hold(&coins.store, &coins.x, held).await;
-            let mut asked = GetRawTxResult {
-                name: "one".into(),
-                txid: coins.x.clone(),
-                raw_tx: None,
-                error: None,
-                could_not_look: false,
-            };
-            asked.raw_tx = own.filter(|_| found);
-            let services =
-                MockWalletServices::builder().get_raw_tx_response(MockResponse::Success(asked));
-            coins.store.set_services(Arc::new(services.build()));
-            let mut args: ListOutputsArgs =
-                serde_json::from_str(r#"{"basket":"default"}"#).unwrap();
-            args.include = Some(OutputInclude::EntireTransactions);
-            let listed = coins.w.list_outputs(args, APP).await;
-            let answer = match listed {
-                Ok(listed) => carried(&coins, &Beef::from_binary(&listed.beef.unwrap()).unwrap()),
-                Err(why) => coins.named(&said(why)),
-            };
+            with_bytes_of_x(&coins, own.filter(|_| found));
+            let answer = listing(&coins).await;
             heard += &format!("{held:?}, the services have it: {found}: {answer}\n");
         }
     }
     recorded("a listing that asks for its bundle", &heard);
+}
+
+/// The same where X and G are of one block, whichever is walked first.
+#[tokio::test]
+async fn a_listing_of_two_makers_in_one_block_carries_both_whole() {
+    let mut heard = String::new();
+    for first in [X, G] {
+        for held in HELD {
+            for found in [false, true] {
+                let mut coins = Coins::first(first).await;
+                coins.in_one_block(&coins.g.clone()).await;
+                let own = raw_of(&coins.store, "proven_txs", &coins.x).await;
+                hold(&coins.store, &coins.x, held).await;
+                with_bytes_of_x(&coins, own.filter(|_| found));
+                let answer = listing(&coins).await;
+                heard +=
+                    &format!("{first} first, {held:?}, the services have it: {found}: {answer}\n");
+            }
+        }
+    }
+    recorded("a listing of two makers in one block", &heard);
 }
 
 /// The review of a coin an action of the wallet's spent carries that action's

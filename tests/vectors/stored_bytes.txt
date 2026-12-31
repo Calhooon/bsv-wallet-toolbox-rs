@@ -1,7 +1,34 @@
 ## two makers in one block
-Nothing Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
-Anothers Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
-OwnInOneRow Both: built of X+G
+X first, Nothing Pick: built of G
+X first, Nothing Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Nothing Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Nothing Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Nothing MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Anothers Pick: built of G
+X first, Anothers Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Anothers Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Anothers Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, Anothers MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+X first, OwnInOneRow Pick: built of X+G
+X first, OwnInOneRow Only: built of X
+X first, OwnInOneRow Both: built of X+G
+X first, OwnInOneRow Must: built of X+G
+X first, OwnInOneRow MustAndMore: built of X+G
+G first, Nothing Pick: built of G
+G first, Nothing Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Nothing Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Nothing Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Nothing MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Anothers Pick: built of G
+G first, Anothers Only: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Anothers Both: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Anothers Must: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, Anothers MustAndMore: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+G first, OwnInOneRow Pick: built of G+X
+G first, OwnInOneRow Only: built of X
+G first, OwnInOneRow Both: built of G+X
+G first, OwnInOneRow Must: built of G+X
+G first, OwnInOneRow MustAndMore: built of G+X
 
 ## the compaction
 Nothing: 0 made smaller, G+X+ancestor+ancestor+ancestor+ancestor
@@ -62,3 +89,31 @@ Anothers Must: InvalidOperation, Unspendable coin: X.1: its stored ancestry is i
 OwnInOneRow Pick: built of G+X
 OwnInOneRow Only: built of X
 OwnInOneRow Must: built of G+X
+
+## a listing of two makers in one block
+X first, Nothing, the services have it: false: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete
+X first, Nothing, the services have it: true: G+X
+X first, Anothers, the services have it: false: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete
+X first, Anothers, the services have it: true: G+X
+X first, OwnInOneRow, the services have it: false: G+X
+X first, OwnInOneRow, the services have it: true: G+X
+G first, Nothing, the services have it: false: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete
+G first, Nothing, the services have it: true: G+X
+G first, Anothers, the services have it: false: FAULT, wallet error: Transaction error: Cannot find raw tx for direct input X — BEEF will be incomplete
+G first, Anothers, the services have it: true: G+X
+G first, OwnInOneRow, the services have it: false: G+X
+G first, OwnInOneRow, the services have it: true: G+X
+
+## change beside a named coin of its block
+Nothing Beside: built of G+N
+Nothing BesideOnly: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Nothing BesideNamedByTxid: built of G+N
+Nothing BesideOnlyNamedByTxid: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Anothers Beside: built of G+N
+Anothers BesideOnly: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+Anothers BesideNamedByTxid: built of G+N
+Anothers BesideOnlyNamedByTxid: InvalidOperation, Unspendable coin: X.0: its stored ancestry is incomplete, ancestor(s) not stored: [X]; createAction fetches none, and the wallet's other coins do not cover the action
+OwnInOneRow Beside: built of X+G+N
+OwnInOneRow BesideOnly: built of X+N
+OwnInOneRow BesideNamedByTxid: built of X+G+N
+OwnInOneRow BesideOnlyNamedByTxid: built of X+N

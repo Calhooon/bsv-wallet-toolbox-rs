@@ -493,3 +493,70 @@ async fn test_walk_keeps_the_closure_of_the_inputs_when_the_stored_beef_lacks_it
         "a stored transaction outside the inputs' closure is pruned"
     );
 }
+
+/// A direct input that a stored bundle names by its txid beside its path is
+/// walked still, and carried with its bytes, in either order.
+#[tokio::test]
+async fn a_direct_input_a_stored_bundle_names_by_txid_is_carried_with_its_bytes() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("by-txid", "000000").await.unwrap();
+    storage.make_available().await.unwrap();
+    let (parent_raw, parent) = child_of(&"11".repeat(32), 1);
+    let (child_raw, child) = child_of(&parent, 1);
+    seed_proven_chain_tx(&storage, &parent, &parent_raw, 900_000).await;
+    let mut stored = Beef::new();
+    stored.merge_bump(synth_bump(900_000, &parent));
+    stored.merge_txid_only(crate::tid(&parent));
+    seed_tx_with_input_beef(&storage, &child, &stored.to_binary().unwrap(), &child_raw).await;
+    let tracker = bsv_rs::transaction::AlwaysValidChainTracker::new(950_000);
+    for roots in [[&child, &parent], [&parent, &child]] {
+        let mut beef = Beef::new();
+        let mut pending = roots.map(|txid| (txid.clone(), 0)).to_vec();
+        let mut conn = storage.pool().acquire().await.unwrap();
+        beef_bfs_walk(
+            &mut conn,
+            Some(storage.writer()),
+            &mut beef,
+            &mut pending,
+            &mut HashSet::new(),
+            None,
+            Some(&tracker as &dyn ChainTracker),
+        )
+        .await
+        .unwrap();
+        for txid in roots {
+            let entry = beef.find_txid(crate::tid(txid)).expect("a direct input");
+            assert!(entry.raw_tx().is_some(), "{roots:?}: {txid} has its bytes");
+        }
+    }
+}
+
+/// So is one whose own stored bundle names it so.
+#[tokio::test]
+async fn a_direct_input_its_own_bundle_names_by_txid_is_carried_with_its_bytes() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("own", "000000").await.unwrap();
+    storage.make_available().await.unwrap();
+    let (raw, txid) = child_of(&"11".repeat(32), 1);
+    let mut stored = Beef::new();
+    stored.merge_bump(synth_bump(900_000, &txid));
+    stored.merge_txid_only(crate::tid(&txid));
+    seed_tx_with_input_beef(&storage, &txid, &stored.to_binary().unwrap(), &raw).await;
+    let tracker = bsv_rs::transaction::AlwaysValidChainTracker::new(950_000);
+    let mut beef = Beef::new();
+    let mut conn = storage.pool().acquire().await.unwrap();
+    beef_bfs_walk(
+        &mut conn,
+        Some(storage.writer()),
+        &mut beef,
+        &mut vec![(txid.clone(), 0)],
+        &mut HashSet::new(),
+        None,
+        Some(&tracker as &dyn ChainTracker),
+    )
+    .await
+    .unwrap();
+    let entry = beef.find_txid(crate::tid(&txid)).expect("a direct input");
+    assert_eq!(entry.raw_tx(), Some(&raw[..]));
+    assert!(entry.bump_index().is_some());
+}
