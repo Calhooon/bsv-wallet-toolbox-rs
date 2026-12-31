@@ -33,17 +33,19 @@ impl StorageSqlx {
     /// Such a row says that the transaction is held, whatever bytes stand in
     /// it, or none (a sync writes a request that came without its bytes with
     /// empty ones); its bytes are the ones that hash to `txid`, from that row
-    /// or another of it, or none (`unread_bytes::bytes_of_on`, #977).
+    /// or another of it, or none (`unread_bytes::bytes_of_on`, #977). A row is
+    /// found by that read's spellings of the txid.
     pub async fn get_proven_or_raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>> {
         let mut conn = self.pool().acquire().await?;
-        let mut held: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(&mut *conn)
-                .await?;
+        let mut held: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT raw_tx FROM proven_txs WHERE txid IN (?1, lower(?1), upper(?1))",
+        )
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
         if held.is_none() {
             held = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? \
+                "SELECT raw_tx FROM proven_tx_reqs WHERE txid IN (?1, lower(?1), upper(?1)) \
                    AND status IN ({RAW_TX_REQ_STATUSES})"
             )))
             .bind(txid)

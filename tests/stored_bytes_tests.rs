@@ -728,7 +728,7 @@ async fn action_listed(coins: &Coins, paid: &str) -> String {
     let served = served.map(|raw| Transaction::from_binary(&raw).unwrap().id());
     let served = match served {
         None => "none",
-        Some(txid) if txid == paid => "its own",
+        Some(txid) if txid.eq_ignore_ascii_case(paid) => "its own",
         Some(_) => "another's",
     };
     let args = r#"{"labels":[],"includeInputs":true,"includeInputUnlockingScripts":true}"#;
@@ -1074,4 +1074,193 @@ async fn an_action_is_listed_from_its_own_row_where_a_proof_or_a_request_stands_
         }
     }
     recorded("an action whose own row alone holds its bytes", &heard);
+}
+
+/// Whether a request of X stands, and in what word.
+async fn request_of_x(coins: &Coins) -> String {
+    let word = request(&coins.store, &coins.x).await;
+    word.unwrap_or_else(|| "no request".to_string())
+}
+
+/// The bytes of X fetched for a listing, X with no request: what is written
+/// where the store holds X's proof, checked or not, and where it holds none,
+/// and what the next proof pass asks for.
+#[tokio::test]
+async fn bytes_fetched_for_a_transaction_whose_proof_is_held() {
+    let mut heard = String::new();
+    for proof in ["checked", "not checked", "not held"] {
+        for held in [Held::Nothing, Held::Anothers] {
+            let coins = Coins::new().await;
+            let own = raw_of(&coins.store, "proven_txs", &coins.x).await.unwrap();
+            hold(&coins.store, &coins.x, held).await;
+            sql(
+                &coins.store,
+                "DELETE FROM proven_tx_reqs WHERE txid = ?",
+                &coins.x,
+            )
+            .await;
+            match proof {
+                "not checked" => {
+                    let statement = "DELETE FROM proof_root_checks WHERE txid = ?";
+                    sql(&coins.store, statement, &coins.x).await;
+                }
+                "not held" => {
+                    for statement in [
+                        "UPDATE transactions SET proven_tx_id = NULL WHERE txid = ?",
+                        "DELETE FROM proven_txs WHERE txid = ?",
+                    ] {
+                        sql(&coins.store, statement, &coins.x).await;
+                    }
+                }
+                _ => {}
+            }
+            let net = Arc::new(Net::with([(coins.x.clone(), own.clone())]));
+            coins.store.set_services(net.clone());
+            let answer = listing(&coins).await;
+            let request = request_of_x(&coins).await;
+            let kept = raw_of(&coins.store, "proven_txs", &coins.x).await == Some(own);
+            // Two days later, in which nobody heard of X.
+            standing::pass(&coins.store, 2 * 24 * 60).await;
+            let pass = coins.store.synchronize_transaction_statuses().await;
+            pass.unwrap();
+            let asked = net.asked_status(&coins.x);
+            let then = request_of_x(&coins).await;
+            let again = listing(&coins).await;
+            heard += &format!(
+                "proof {proof}, {held:?}: {answer}, then {request}, bytes in the proof's row: \
+                 {kept}; the proof pass asks whether it is mined {asked}, then {then}; listed again \
+                 {again}, bytes asked for {}\n",
+                net.asked(&coins.x)
+            );
+        }
+    }
+    recorded(
+        "bytes fetched for a transaction whose proof is held",
+        &heard,
+    );
+}
+
+/// Headers that hold every root but `gone`.
+struct Without {
+    gone: String,
+}
+
+#[async_trait::async_trait]
+impl bsv_rs::transaction::ChainTracker for Without {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        _: u32,
+    ) -> Result<bool, bsv_rs::transaction::ChainTrackerError> {
+        Ok(root != self.gone)
+    }
+    async fn current_height(&self) -> Result<u32, bsv_rs::transaction::ChainTrackerError> {
+        Ok(HEIGHT + 100)
+    }
+}
+
+/// X's held proof is of a block that is gone. One nobody has checked is taken
+/// back by the first listing or action; one checked before is passed over. The
+/// services have the path of the block X is in now, or none; the store holds
+/// nothing of X's parent.
+#[tokio::test]
+async fn a_held_proof_taken_back_as_a_bundle_is_built() {
+    let mut heard = String::new();
+    for (checked, fresh, action) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let coins = Coins::new().await;
+        if !checked {
+            let statement = "DELETE FROM proof_root_checks WHERE txid = ?";
+            sql(&coins.store, statement, &coins.x).await;
+        }
+        standing::pass(&coins.store, 60).await;
+        // The path of a block of one transaction: its root is the txid.
+        let gone = coins.x.clone();
+        coins
+            .store
+            .set_chain_tracker(Arc::new(Without { gone }))
+            .await;
+        let mut net = Net::default();
+        if fresh {
+            let level = [(coins.x.as_str(), 0), (coins.g.as_str(), 1)].map(|(txid, at)| {
+                bsv_rs::transaction::MerklePathLeaf::new_txid(at, txid.parse().unwrap())
+            });
+            let path = MerklePath::new(HEIGHT + 40, vec![level.to_vec()]).unwrap();
+            let root = path.compute_root(Some(coins.x.parse().unwrap())).unwrap();
+            let header = bsv_wallet_toolbox_rs::BlockHeader {
+                version: 1,
+                previous_hash: "00".repeat(32),
+                merkle_root: root.to_string(),
+                time: 0,
+                bits: 0,
+                nonce: 0,
+                hash: "cd".repeat(32),
+                height: HEIGHT + 40,
+            };
+            net = net.and_path(&coins.x, path, header);
+        }
+        let net = Arc::new(net);
+        coins.store.set_services(net.clone());
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            let answer = if action {
+                answer(&coins, Road::Only, true).await
+            } else {
+                listing(&coins).await
+            };
+            said.push(format!(
+                "{answer}, path asked for {}",
+                net.asked_path(&coins.x)
+            ));
+        }
+        let what = if action { "an action" } else { "a listing" };
+        heard += &format!(
+            "checked before: {checked}, a fresh path: {fresh}, {what}: {}; again: {}\n",
+            said[0], said[1]
+        );
+    }
+    recorded("a held proof taken back as a bundle is built", &heard);
+}
+
+/// An action whose rows spell its txid each in its own way, as a peer's sync
+/// may have written them: listed with the input it has.
+#[tokio::test]
+async fn an_action_is_listed_whichever_way_its_rows_spell_its_txid() {
+    let mut heard = String::new();
+    let spelled = [
+        "UPDATE transactions SET txid = upper(txid) WHERE txid = ?",
+        "UPDATE proven_txs SET txid = upper(txid) WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET txid = upper(txid) WHERE txid = ?",
+    ];
+    for upper in [
+        &spelled[..0],
+        &spelled[..1],
+        &spelled[1..],
+        &spelled[1..2],
+        &spelled[..],
+    ] {
+        let coins = Coins::new().await;
+        let paid = pay(&coins.w, 1_000).await;
+        mined(&coins.store, &paid).await;
+        for statement in upper {
+            sql(&coins.store, statement, &paid).await;
+        }
+        let tables: Vec<&str> = upper.iter().map(|s| s.split(' ').nth(1).unwrap()).collect();
+        let asked = if tables.contains(&"transactions") {
+            paid.to_ascii_uppercase()
+        } else {
+            paid.clone()
+        };
+        let answer = action_listed(&coins, &asked).await;
+        heard += &format!("in capitals {tables:?}: {answer}\n");
+    }
+    recorded("an action whose rows spell its txid differently", &heard);
 }

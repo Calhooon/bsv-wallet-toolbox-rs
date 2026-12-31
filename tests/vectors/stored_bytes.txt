@@ -693,6 +693,31 @@ THE REQUEST NotOne, THE ACTION NotOne: answers [Failed]
   then: P nosend, its request nosend; not written as leaving, answers []; heard of P [], of ANOTHER []; coin spent by P, 1 change open; the rows hold not one, not one; its person reads NotSent, may Abort, because None
   aborted: done; coin free, 1 change open
 
+## a held proof taken back as a bundle is built
+checked before: false, a fresh path: false, a listing: G+X+ancestor, path asked for 1; again: G+X+ancestor, path asked for 1
+checked before: false, a fresh path: false, an action: built of X, path asked for 0; again: built of X, path asked for 0
+checked before: false, a fresh path: true, a listing: G+X, path asked for 1; again: G+X, path asked for 1
+checked before: false, a fresh path: true, an action: built of X, path asked for 0; again: built of X, path asked for 0
+checked before: true, a fresh path: false, a listing: G+X+ancestor, path asked for 0; again: G+X+ancestor, path asked for 0
+checked before: true, a fresh path: false, an action: built of X, path asked for 0; again: built of X, path asked for 0
+checked before: true, a fresh path: true, a listing: G+X+ancestor, path asked for 0; again: G+X+ancestor, path asked for 0
+checked before: true, a fresh path: true, an action: built of X, path asked for 0; again: built of X, path asked for 0
+
+## an action whose rows spell its txid differently
+in capitals []: bytes its own, input with its own script
+in capitals ["transactions"]: bytes its own, input with its own script
+in capitals ["proven_txs", "proven_tx_reqs"]: bytes its own, input with its own script
+in capitals ["proven_txs"]: bytes its own, input with its own script
+in capitals ["transactions", "proven_txs", "proven_tx_reqs"]: bytes its own, input with its own script
+
+## bytes fetched for a transaction whose proof is held
+proof checked, Nothing: G+X, then no request, bytes in the proof's row: true; the proof pass asks whether it is mined 0, then no request; listed again G+X, bytes asked for 1
+proof checked, Anothers: G+X, then no request, bytes in the proof's row: true; the proof pass asks whether it is mined 0, then no request; listed again G+X, bytes asked for 1
+proof not checked, Nothing: G+X, then unmined, bytes in the proof's row: true; the proof pass asks whether it is mined 1, then unmined; listed again G+X, bytes asked for 1
+proof not checked, Anothers: G+X, then unmined, bytes in the proof's row: true; the proof pass asks whether it is mined 1, then unmined; listed again G+X, bytes asked for 1
+proof not held, Nothing: G+X, then unmined, bytes in the proof's row: false; the proof pass asks whether it is mined 1, then unmined; listed again G+X, bytes asked for 1
+proof not held, Anothers: G+X, then unmined, bytes in the proof's row: false; the proof pass asks whether it is mined 1, then unmined; listed again G+X, bytes asked for 1
+
 ## two sent together one with anothers bytes
 delayed false, P's rows (Anothers, Own): answers [P Unproven, Q Unproven]
   left: P+Q+coin+other coin for P+Q

@@ -5,18 +5,21 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use bsv_rs::transaction::ChainTracker;
+use bsv_rs::transaction::{ChainTracker, MerklePath};
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::services::*;
 use bsv_wallet_toolbox_rs::{PostBeefResult, Result};
 
 /// Services that answer `bytes` of a txid for it, whatever they are, and have
-/// no other; the rest is the mock's.
+/// no other, and so with `paths`; the rest is the mock's.
 #[derive(Default)]
 pub struct Net {
     inner: MockWalletServices,
     bytes: HashMap<String, Vec<u8>>,
     asked: Mutex<Vec<String>>,
+    paths: HashMap<String, (MerklePath, BlockHeader)>,
+    asked_paths: Mutex<Vec<String>>,
+    asked_of: Mutex<Vec<String>>,
     posted: Mutex<Vec<(Vec<u8>, Vec<String>)>>,
 }
 
@@ -26,6 +29,24 @@ impl Net {
             bytes: bytes.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// The same, that answer the path of `txid` in the block of `header`.
+    pub fn and_path(mut self, txid: &str, path: MerklePath, header: BlockHeader) -> Self {
+        self.paths.insert(txid.to_string(), (path, header));
+        self
+    }
+
+    /// How often the path of `txid` was asked for.
+    pub fn asked_path(&self, txid: &str) -> usize {
+        let asked = self.asked_paths.lock().unwrap();
+        asked.iter().filter(|held| *held == txid).count()
+    }
+
+    /// How often the status of `txid` was asked for.
+    pub fn asked_status(&self, txid: &str) -> usize {
+        let asked = self.asked_of.lock().unwrap();
+        asked.iter().filter(|held| *held == txid).count()
     }
 
     /// How often the bytes of `txid` were asked for.
@@ -78,7 +99,12 @@ impl WalletServices for Net {
         self.inner.hash_to_header(hash).await
     }
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult> {
-        self.inner.get_merkle_path(txid, use_next).await
+        self.asked_paths.lock().unwrap().push(txid.to_string());
+        let mut answer = self.inner.get_merkle_path(txid, use_next).await?;
+        let path = self.paths.get(txid);
+        answer.merkle_path = path.map(|(path, _)| hex::encode(path.to_binary().unwrap()));
+        answer.header = path.map(|(_, header)| header.clone());
+        Ok(answer)
     }
     async fn get_utxo_status(
         &self,
@@ -97,6 +123,7 @@ impl WalletServices for Net {
         txids: &[String],
         use_next: bool,
     ) -> Result<GetStatusForTxidsResult> {
+        self.asked_of.lock().unwrap().extend_from_slice(txids);
         self.inner.get_status_for_txids(txids, use_next).await
     }
     async fn get_bsv_exchange_rate(&self) -> Result<f64> {
