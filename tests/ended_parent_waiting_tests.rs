@@ -445,3 +445,48 @@ async fn one_over_a_payment_the_calls_bundle_alone_brought_is_left_to_its_host()
         assert_eq!(heard.with(marker), Vec::<String>::new());
     }
 }
+
+/// The end of an action cannot be written: what is built on it is left with it,
+/// though its own end could be, and one beside them is ended. Once it can be
+/// written the two end together.
+#[tokio::test]
+async fn what_is_built_on_one_whose_end_cannot_be_written_is_left_with_it() {
+    let (file, run) =
+        scene("UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2").await;
+    let queued = || args(SMALL, false, true, true);
+    let parent = run.offering(queued(), &[KEPT], &[]).await;
+    assert!(parent.txid.is_some(), "{}", parent.answer);
+    let of_parent = "SELECT output_id FROM outputs WHERE transaction_id = 5 AND change = 1 \
+                     ORDER BY satoshis DESC LIMIT 1";
+    let of_parent = sqlx::query_scalar(of_parent).fetch_one(run.store.pool());
+    let of_parent: i64 = of_parent.await.unwrap();
+    // An action is built on it while it reads `unproven`.
+    let reads =
+        |word| format!("UPDATE transactions SET status = '{word}' WHERE transaction_id = 5");
+    write_in(&file, &reads("unproven")).await;
+    for coin in [of_parent, OF_C] {
+        let made = run.offering(queued(), &[coin], &[coin]).await;
+        assert!(made.txid.is_some(), "{}", made.answer);
+    }
+    write_in(&file, &reads("sending")).await;
+    let over = "DELETE FROM proven_tx_reqs WHERE txid = {P}; \
+                UPDATE transactions SET status = 'failed' WHERE transaction_id = 2; \
+                CREATE TRIGGER planted BEFORE UPDATE OF status ON transactions \
+                WHEN NEW.transaction_id = 5 AND NEW.status = 'failed' \
+                BEGIN SELECT RAISE(ABORT, 'planted'); END;";
+    write_in(&file, &of(over)).await;
+    let before = run.stands().await;
+    let family = before.split_once("; T3").unwrap().0;
+    assert!(family.contains("T2 sending/unsent holds T1."), "{before}");
+    let said = run.review().await;
+    assert!(said.contains("planted"), "{said}");
+    let left = format!("{family}; T3 failed/invalid holds nothing");
+    assert_eq!(run.stands().await, left);
+    write_in(&file, "DROP TRIGGER planted").await;
+    assert_eq!(run.review().await, "reviewed");
+    // The coin of the parent's is closed with it.
+    let ended = "T1 failed/invalid holds nothing; T2 failed/invalid holds T1.1; \
+                 T3 failed/invalid holds nothing";
+    assert_eq!(run.stands().await, ended);
+    close(run.store).await;
+}
