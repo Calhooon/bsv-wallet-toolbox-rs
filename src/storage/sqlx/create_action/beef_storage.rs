@@ -78,6 +78,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     // The path of a proof whose transaction no row holds the bytes of: a bundle
     // kept with one of them still may.
     let mut proof = None;
+    let mut failed = false;
     if let Some(row) = proven_row {
         let merkle_path: Vec<u8> = get(&row, "merkle_path")?;
         if let Some(raw_tx) = bytes_of_on(&mut *conn, txid, Some(get(&row, "raw_tx")?)).await? {
@@ -105,7 +106,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(row) = &tx_row {
-        let failed = get::<String>(row, "status")? == "failed";
+        failed = get::<String>(row, "status")? == "failed";
         if failed && proof.is_none() {
             return Err(failed_ancestor());
         }
@@ -131,6 +132,9 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     let mut read = None;
     if let Some(row) = &req_row {
         if let Some(held) = carried(get(row, "input_beef")?, txid, &proof)? {
+            if failed && !crate::proof_leaf::path_can_prove(&held.raw_tx) {
+                return Err(failed_ancestor());
+            }
             return Ok(Some(held));
         }
         read = get(row, "raw_tx")?;

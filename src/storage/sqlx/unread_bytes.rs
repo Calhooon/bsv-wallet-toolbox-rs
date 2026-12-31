@@ -107,8 +107,11 @@ async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
 /// one, whatever else stands there, and the transaction is not stored. It only
 /// reads, and where the row's own copy is right it asks the store nothing.
 ///
-/// `txid` is in lower case, as the index is; a row may spell its own in upper
-/// case (`abort_recovery::held_transaction_on` compares exactly).
+/// THE CASE OF A TXID. This crate writes one in lower case, and a sync's rows
+/// as the peer spelled them, so a row may hold it in upper case; a caller that
+/// read `txid` from such a row (`beef_compaction.rs`) passes it so. Either
+/// finds the other. A row in mixed case is found by its own spelling alone: a
+/// match without case would read each table whole.
 pub(crate) async fn bytes_of_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -118,9 +121,12 @@ pub(crate) async fn bytes_of_on(
         return Ok(Some(read));
     }
     let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0",
+        "SELECT raw_tx FROM proven_tx_reqs \
+           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM transactions \
+           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM proven_txs \
+           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
@@ -233,7 +239,7 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
 pub(crate) async fn right_on(conn: &mut SqliteConnection, txid: &str, raw: &[u8]) -> Result<()> {
     for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
         let store = format!(
-            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (lower(?2), upper(?2)) AND raw_tx <> ?1"
+            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1"
         );
         sqlx::query(sqlx::AssertSqlSafe(store))
             .bind(raw)

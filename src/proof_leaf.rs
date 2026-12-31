@@ -32,8 +32,12 @@ pub(crate) fn path_can_prove(raw_tx: &[u8]) -> bool {
 }
 
 /// Do `raw_tx`'s bytes hash to `txid` (the double SHA-256, displayed
-/// reversed, compared without case)?
+/// reversed, compared without case)? No bytes are no transaction, and hash to
+/// none.
 pub(crate) fn hashes_to(raw_tx: &[u8], txid: &str) -> bool {
+    if raw_tx.is_empty() {
+        return false;
+    }
     let mut hash = bsv_rs::primitives::hash::sha256d(raw_tx);
     hash.reverse();
     hex::encode(hash).eq_ignore_ascii_case(txid)
