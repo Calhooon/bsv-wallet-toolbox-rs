@@ -651,17 +651,82 @@ async fn a_proof_taken_back_leaves_only_the_transactions_own_bytes() {
         }
         let gone = MonitorStorage::demote_stale_proof(&coins.store, &coins.n).await;
         assert!(gone.unwrap());
-        let mut kept = Vec::new();
-        for table in ["transactions", "proven_tx_reqs"] {
-            let raw = raw_of(&coins.store, table, &coins.n).await;
-            kept.push(match raw {
-                None => "none",
-                Some(raw) if raw.is_empty() => "none",
-                Some(raw) if raw == own => "its own",
-                Some(_) => "another's",
-            });
-        }
+        let kept = holds(&coins, &own).await;
+        let kept = kept.map(|held| if held == "empty" { "none" } else { held });
         heard += &format!("{held:?}: {kept:?}\n");
     }
     recorded("a proof taken back", &heard);
+}
+
+/// What the action's row and the request's hold of N, whose bytes are `own`.
+async fn holds(coins: &Coins, own: &[u8]) -> [&'static str; 2] {
+    let mut kept = ["none"; 2];
+    for (at, table) in ["transactions", "proven_tx_reqs"].into_iter().enumerate() {
+        kept[at] = match raw_of(&coins.store, table, &coins.n).await {
+            None => "none",
+            Some(raw) if raw.is_empty() => "empty",
+            Some(raw) if raw == own => "its own",
+            Some(_) => "another's",
+        };
+    }
+    kept
+}
+
+/// Where the proof's row held the right copy, the rows that held another's, or
+/// empty bytes, hold it after; where no row held one, each is left as it was.
+#[tokio::test]
+async fn a_proof_taken_back_gives_the_right_copy_to_the_rows_that_held_anothers() {
+    let mut heard = String::new();
+    for in_proof in ["its own", "another's"] {
+        for in_action in ["none", "empty", "another's", "its own"] {
+            for in_request in ["empty", "another's", "its own"] {
+                let coins = Coins::new().await;
+                let own = coins.bundle.txs()[0].raw_tx().unwrap().to_vec();
+                let raw = |held: &str| match held {
+                    "none" => None,
+                    "empty" => Some(Vec::new()),
+                    "its own" => Some(own.clone()),
+                    _ => Some(anothers()),
+                };
+                for (statement, held) in [
+                    (
+                        "UPDATE transactions SET raw_tx = ?1 WHERE txid = ?2",
+                        in_action,
+                    ),
+                    (
+                        "UPDATE proven_tx_reqs SET raw_tx = ?1 WHERE txid = ?2",
+                        in_request,
+                    ),
+                    (
+                        "UPDATE proven_txs SET raw_tx = ?1 WHERE txid = ?2",
+                        in_proof,
+                    ),
+                ] {
+                    put(&coins.store, statement, raw(held), &coins.n).await;
+                }
+                let before = holds(&coins, &own).await;
+                assert_eq!(before, [in_action, in_request]);
+                let gone = MonitorStorage::demote_stale_proof(&coins.store, &coins.n).await;
+                assert!(gone.unwrap());
+                let after = holds(&coins, &own).await;
+                heard += &format!("the proof's row {in_proof}: {before:?} then {after:?}\n");
+            }
+        }
+    }
+    recorded("the rows of a proof taken back", &heard);
+}
+
+/// Bytes the services gave are kept over the wrong copy the request held: the
+/// next listing asks nobody.
+#[tokio::test]
+async fn bytes_fetched_for_a_listing_are_kept_over_a_wrong_copy() {
+    for held in HELD {
+        let coins = Coins::new().await;
+        let own = raw_of(&coins.store, "proven_txs", &coins.x).await;
+        hold(&coins.store, &coins.x, held).await;
+        with_bytes_of_x(&coins, own);
+        assert_eq!(listing(&coins).await, "G+X", "{held:?}");
+        with_bytes_of_x(&coins, None);
+        assert_eq!(listing(&coins).await, "G+X", "{held:?}: kept");
+    }
 }

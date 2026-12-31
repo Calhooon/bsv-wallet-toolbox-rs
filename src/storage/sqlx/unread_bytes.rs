@@ -227,6 +227,23 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
     Ok(unread)
 }
 
+/// THE ONE PLACE A WRONG COPY IS WRITTEN OVER: every row of `txid` that holds
+/// other bytes than `raw`, or empty ones, holds `raw`, which hashes to `txid`:
+/// the caller has seen to that. A row that holds none (NULL) is left so.
+pub(crate) async fn right_on(conn: &mut SqliteConnection, txid: &str, raw: &[u8]) -> Result<()> {
+    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
+        let store = format!(
+            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (lower(?2), upper(?2)) AND raw_tx <> ?1"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(store))
+            .bind(raw)
+            .bind(txid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// THE BYTES OF A NOTED TRANSACTION ARE HELD: `tx`, which hashes to `txid`. Every
 /// row that held others holds them, what they spend is indexed and is spent
 /// from here on, and what was held for the payment opens.
@@ -236,17 +253,7 @@ pub(crate) async fn read_on(
     tx: Transaction,
 ) -> Result<()> {
     let raw = tx.to_binary();
-    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
-        let store = format!(
-            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, upper(?2)) \
-             AND length(raw_tx) > 0 AND raw_tx <> ?1"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(store))
-            .bind(&raw)
-            .bind(txid)
-            .execute(&mut *conn)
-            .await?;
-    }
+    right_on(conn, txid, &raw).await?;
     record_inputs_on(conn, txid, &raw).await?;
     sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND txid = ?")
         .bind(NO_SOURCE)

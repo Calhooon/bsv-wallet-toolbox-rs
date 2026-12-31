@@ -117,3 +117,29 @@ OwnInOneRow Beside: built of X+G+N
 OwnInOneRow BesideOnly: built of X+N
 OwnInOneRow BesideNamedByTxid: built of X+G+N
 OwnInOneRow BesideOnlyNamedByTxid: built of X+N
+
+## the rows of a proof taken back
+the proof's row its own: ["none", "empty"] then ["its own", "its own"]
+the proof's row its own: ["none", "another's"] then ["its own", "its own"]
+the proof's row its own: ["none", "its own"] then ["its own", "its own"]
+the proof's row its own: ["empty", "empty"] then ["its own", "its own"]
+the proof's row its own: ["empty", "another's"] then ["its own", "its own"]
+the proof's row its own: ["empty", "its own"] then ["its own", "its own"]
+the proof's row its own: ["another's", "empty"] then ["its own", "its own"]
+the proof's row its own: ["another's", "another's"] then ["its own", "its own"]
+the proof's row its own: ["another's", "its own"] then ["its own", "its own"]
+the proof's row its own: ["its own", "empty"] then ["its own", "its own"]
+the proof's row its own: ["its own", "another's"] then ["its own", "its own"]
+the proof's row its own: ["its own", "its own"] then ["its own", "its own"]
+the proof's row another's: ["none", "empty"] then ["none", "empty"]
+the proof's row another's: ["none", "another's"] then ["none", "another's"]
+the proof's row another's: ["none", "its own"] then ["its own", "its own"]
+the proof's row another's: ["empty", "empty"] then ["empty", "empty"]
+the proof's row another's: ["empty", "another's"] then ["empty", "another's"]
+the proof's row another's: ["empty", "its own"] then ["its own", "its own"]
+the proof's row another's: ["another's", "empty"] then ["another's", "empty"]
+the proof's row another's: ["another's", "another's"] then ["another's", "another's"]
+the proof's row another's: ["another's", "its own"] then ["its own", "its own"]
+the proof's row another's: ["its own", "empty"] then ["its own", "its own"]
+the proof's row another's: ["its own", "another's"] then ["its own", "its own"]
+the proof's row another's: ["its own", "its own"] then ["its own", "its own"]
