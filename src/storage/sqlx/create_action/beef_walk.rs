@@ -110,6 +110,13 @@ async fn waiting_ancestors(
     waiting
 }
 
+/// The refusal of a direct input whose bytes are nowhere to be had.
+pub(super) fn no_direct_input(txid: &str) -> Error {
+    Error::TransactionError(format!(
+        "Cannot find raw tx for direct input {txid} — BEEF will be incomplete"
+    ))
+}
+
 /// The stored bundles a walk left out because the tracker did not answer for
 /// a root of theirs, each with the tracker's fault (#1091).
 pub(super) type Unread = Vec<(Beef, ChainTrackerError)>;
@@ -206,29 +213,45 @@ pub(super) async fn walk_noting_unread(
         // Asked of the one map from a txid to the last path that carries it
         // (`gathered.rs`): no path is searched.
         let id = crate::txid_text::txid_of(&txid);
+        let mut path_in_hand = None;
         if let Some((id, bump_idx)) = id.and_then(|id| Some((id, gathered.path_of(id)?))) {
             // Decide from a copy: no borrow of `gathered` may live across the await.
             let existing = gathered
                 .find(id)
                 .map(|held| (held.proven, held.raw.map(<[u8]>::to_vec)));
-            let linked_already = existing.as_ref().is_some_and(|(linked, _)| *linked);
+            let whole_already = matches!(existing, Some((true, Some(_))));
             let raw = match existing {
-                Some((_, raw)) => raw,
-                None => get_tx_with_proof(&mut *conn, &txid)
+                Some((_, Some(raw))) => Some(raw),
+                // An ancestor the bundle names by its txid is proven so.
+                Some((_, None)) if depth > 0 => None,
+                _ => get_tx_with_proof(&mut *conn, &txid)
                     .await?
                     .map(|data| data.raw_tx),
             };
-            if raw.as_deref().is_none_or(crate::proof_leaf::path_can_prove) {
+            // A direct input is spent by its bytes, and the path of a
+            // transaction beside it in its block is no copy of them: with none
+            // it takes the legs below, as one not stored.
+            path_in_hand = Some(bump_idx);
+            let ends_here = match raw.as_deref() {
+                Some(raw) => crate::proof_leaf::path_can_prove(raw),
+                None => depth > 0,
+            };
+            if ends_here {
                 gathered.flag(bump_idx, id);
-                if let (false, Some(raw)) = (linked_already, raw) {
+                if let (false, Some(raw)) = (whole_already, raw) {
                     gathered.add_raw(raw, Some(bump_idx))?;
                 }
                 continue;
             }
         }
 
-        // Check if already in BEEF (from user inputBEEF or previously merged)
-        if id.is_some_and(|id| gathered.find(id).is_some()) {
+        // Check if already in BEEF (from user inputBEEF or previously merged),
+        // a direct input with its bytes.
+        let is_whole = |gathered: &Gathered| {
+            let held = id.and_then(|id| gathered.find(id));
+            held.is_some_and(|held| depth > 0 || held.raw.is_some())
+        };
+        if is_whole(gathered) {
             continue;
         }
 
@@ -311,14 +334,16 @@ pub(super) async fn walk_noting_unread(
                 if stored_beef_valid {
                     gathered.merge(&stored_beef)?;
 
-                    for beef_tx in stored_beef.txs() {
+                    // One named by its txid is walked still where it is a
+                    // direct input, which needs its bytes.
+                    for beef_tx in stored_beef.txs().iter().filter(|tx| !tx.is_txid_only()) {
                         processed_txids.insert(beef_tx.txid().to_string());
                     }
 
                     // Only a structurally complete stored graph can end the
                     // walk. An unsourced stored body is discarded above and
                     // its raw subject takes the recursive input path below.
-                    if id.is_some_and(|id| gathered.find(id).is_some()) {
+                    if is_whole(gathered) {
                         continue;
                     }
                 }
@@ -334,7 +359,7 @@ pub(super) async fn walk_noting_unread(
 
         if let Some(tx_data) = tx_data_opt {
             // If we have a merkle proof, add both tx and proof - no need to recurse
-            let bump_index = if let Some(merkle_path_bytes) = &tx_data.merkle_path {
+            let mut bump_index = if let Some(merkle_path_bytes) = &tx_data.merkle_path {
                 match MerklePath::from_binary(merkle_path_bytes) {
                     Ok(merkle_path) => {
                         // P0-1: a stored proof that was never checked
@@ -414,6 +439,14 @@ pub(super) async fn walk_noting_unread(
                 None
             };
 
+            // The bytes just fetched of one whose path was in hand all along.
+            let path_in_hand =
+                path_in_hand.filter(|_| crate::proof_leaf::path_can_prove(&tx_data.raw_tx));
+            if let (None, Some(at), Some(id)) = (bump_index, path_in_hand, id) {
+                gathered.flag(at, id);
+                bump_index = Some(at);
+            }
+
             // Add the raw transaction to BEEF. Bytes that are not a
             // transaction end the walk: nothing that spends it can be built.
             let not_a_transaction = |e: String| {
@@ -443,10 +476,7 @@ pub(super) async fn walk_noting_unread(
             // Fix 2: Direct inputs (depth 0) MUST be found — error if missing.
             // Deeper ancestors may be proven elsewhere, so just warn.
             if depth == 0 {
-                return Err(Error::TransactionError(format!(
-                    "Cannot find raw tx for direct input {} — BEEF will be incomplete",
-                    txid
-                )));
+                return Err(no_direct_input(&txid));
             }
             tracing::warn!(
                 txid = %txid,

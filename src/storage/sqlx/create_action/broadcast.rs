@@ -8,6 +8,7 @@ use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
 use crate::services::traits::{BlockHeader, WalletServices};
+use crate::storage::sqlx::unread_bytes::right_on;
 use crate::storage::traits::WalletStorageReader;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
 use chrono::Utc;
@@ -352,7 +353,8 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
 }
 
 /// The bytes of `txid` a provider gave, stored as a request that waits for its
-/// proof, with what they spend: one write, both or neither.
+/// proof, with what they spend, and in each row of it that held a wrong copy:
+/// one write, all or nothing.
 async fn store_fetched_bytes(
     storage: &StorageSqlx,
     txid: &str,
@@ -373,6 +375,10 @@ async fn store_fetched_bytes(
     .bind(now)
     .execute(&mut *write)
     .await?;
+    // A row that was there keeps no other bytes beside them.
+    if crate::proof_leaf::hashes_to(raw_tx, txid) {
+        right_on(&mut write, txid, raw_tx).await?;
+    }
     super::super::recovery_records::record_inputs_on(&mut write, txid, raw_tx).await?;
     commit(write).await
 }

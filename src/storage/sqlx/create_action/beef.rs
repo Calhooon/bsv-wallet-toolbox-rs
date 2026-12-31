@@ -1,7 +1,7 @@
 use super::beef_graph::{describe_invalid_beef, needed_by_roots, prune_beef_to_roots};
 use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{one_coin_once, read_once, tracker_fault, Named, ReadOnce};
-use super::beef_walk::{walk_noting_unread, Unread};
+use super::beef_walk::{no_direct_input, walk_noting_unread, Unread};
 use super::gathered::{carried_by, Gathered};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
@@ -125,7 +125,9 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 /// # Errors
 /// * `ValidationError` - If BEEF structure is invalid or merkle roots don't match chain
 /// * `ServiceError`, or the tracker's own transport fault - If the tracker could not answer for a root
-/// * `TransactionError` - If a direct input (depth 0) cannot be found in any source
+/// * `ValidationError` - `inputs[i]`: a coin the caller named whose transaction is
+///   neither stored nor carried by `user_input_beef`
+/// * `TransactionError` - If a change coin's transaction is not stored
 /// * `FailedAncestor` - If an input stands on a payment `failed` in this wallet
 ///   (`over_failed`)
 #[allow(clippy::too_many_arguments)]
@@ -245,7 +247,13 @@ pub(super) async fn assemble_input_beef(
     let mut beef = match (walked, gathered.build()) {
         (Ok(()), built) => built?,
         (Err(refusal), Ok(beef)) => {
-            return Err(fault_for_refusal(refusal, &beef, &unread, &root_txids));
+            let refusal = fault_for_refusal(refusal, &beef, &unread, &root_txids);
+            // A root the walk found no bytes of: the caller's own is named.
+            let named = match refusal {
+                Error::TransactionError(_) => bodiless(&beef, extended_inputs),
+                _ => Vec::new(),
+            };
+            return Err(not_in_hand(&mut *conn, named).await?.unwrap_or(refusal));
         }
         // The walk's refusal came first, and is the call's.
         (Err(refusal), Err(_)) => return Err(refusal),
@@ -292,6 +300,19 @@ pub(super) async fn assemble_input_beef(
             not_stored,
             describe_invalid_beef(&mut beef, &root_txids)
         )));
+    }
+
+    // A coin the caller's BEEF names by its txid and a path alone is signed
+    // over bytes the store must hold.
+    let named = bodiless(&beef, extended_inputs);
+    if let Some(refusal) = not_in_hand(&mut *conn, named).await? {
+        return Err(refusal);
+    }
+    // So is a change coin that BEEF names so: another may be picked.
+    for txid in without_body(&beef, change_inputs.iter().map(|coin| &coin.txid)) {
+        if get_tx_with_proof(&mut *conn, &txid).await?.is_none() {
+            return Err(no_direct_input(&txid));
+        }
     }
 
     // With no caller tracker the caller's own roots are verified against
@@ -623,6 +644,40 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
     hex::decode_to_slice(txid, &mut hash).ok()?;
     hash.reverse();
     Some(hash)
+}
+
+/// Those of `txids` that `beef` holds no bytes of.
+fn without_body<'a>(beef: &Beef, txids: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut txids = txids.peekable();
+    if txids.peek().is_none() {
+        return Vec::new();
+    }
+    let bodies = beef.txs().iter().filter(|tx| !tx.is_txid_only());
+    let bodies: HashSet<Txid> = bodies.map(BeefTx::txid).collect();
+    let held = |txid: &str| crate::txid_text::txid_of(txid).is_some_and(|id| bodies.contains(&id));
+    txids.filter(|txid| !held(txid)).cloned().collect()
+}
+
+/// The coins named in `inputs` whose transaction `beef` holds no bytes of.
+fn bodiless(beef: &Beef, inputs: &[ExtendedInput]) -> Vec<(u32, String)> {
+    let without = without_body(beef, inputs.iter().map(|input| &input.txid));
+    let bodiless = inputs.iter().filter(|input| without.contains(&input.txid));
+    bodiless.map(|i| (i.vin, i.txid.clone())).collect()
+}
+
+/// The refusal of the first of `named` whose bytes the store does not hold.
+async fn not_in_hand(
+    conn: &mut SqliteConnection,
+    named: Vec<(u32, String)>,
+) -> Result<Option<Error>> {
+    for (vin, txid) in named {
+        if get_tx_with_proof(&mut *conn, &txid).await?.is_none() {
+            return Ok(Some(Error::ValidationError(format!(
+                "inputs[{vin}]: the bytes of transaction {txid} are not stored: inputBEEF may carry them"
+            ))));
+        }
+    }
+    Ok(None)
 }
 
 /// The fault that stands where the walk's BEEF for `roots` is not whole: with

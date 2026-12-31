@@ -64,13 +64,16 @@ async fn store_with(
     storage.make_available().await.unwrap();
     let identity = "c".repeat(66);
     let (user, _) = storage.find_or_insert_user(&identity).await.unwrap();
+    // The action's txid is that of its row's bytes, else of its request's.
+    let own = raw.as_ref().or(req.as_ref().map(|(_, raw)| raw));
+    let txid = own.map_or("f".repeat(64), |raw| crate::proof_leaf::txid_of(raw));
     let spender = sqlx::query(
         "INSERT INTO transactions (user_id, status, reference, is_outgoing, description, txid,
                                    raw_tx)
          VALUES (?, 'completed', 'spender', 1, 'spending action', ?, ?)",
     )
     .bind(user.user_id)
-    .bind("f".repeat(64))
+    .bind(&txid)
     .bind(raw)
     .execute(storage.writer())
     .await
@@ -78,7 +81,7 @@ async fn store_with(
     .last_insert_rowid();
     if let Some((status, raw)) = req {
         sqlx::query("INSERT INTO proven_tx_reqs (txid, status, raw_tx) VALUES (?, ?, ?)")
-            .bind("f".repeat(64))
+            .bind(&txid)
             .bind(status)
             .bind(raw)
             .execute(storage.writer())
@@ -308,12 +311,11 @@ async fn a_proven_transaction_wins_over_the_request() {
     let a = spent('1', 0, None);
     let proven = raw_tx(&[(&a, 9, "53")]);
     let req = raw_tx(&[(&a, 5, "52")]);
-    let (storage, auth) = store_with(None, Some(("completed", req)), &[a]).await;
+    let (storage, auth) = store_with(Some(proven.clone()), Some(("completed", req)), &[a]).await;
     sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx)
-         VALUES (?, 1, 0, ?, ?, X'00', ?)",
+         SELECT txid, 1, 0, ?, ?, X'00', ? FROM transactions WHERE reference = 'spender'",
     )
-    .bind("f".repeat(64))
     .bind("b".repeat(64))
     .bind("d".repeat(64))
     .bind(proven)
@@ -365,9 +367,8 @@ async fn a_proof_row_of_empty_bytes_leaves_the_request_read() {
     let (storage, auth) = store_with(None, Some(("completed", raw)), &[a]).await;
     sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx)
-         VALUES (?, 1, 0, ?, ?, X'00', X'')",
+         SELECT txid, 1, 0, ?, ?, X'00', X'' FROM transactions WHERE reference = 'spender'",
     )
-    .bind("f".repeat(64))
     .bind("b".repeat(64))
     .bind("d".repeat(64))
     .execute(storage.writer())

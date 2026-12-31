@@ -50,7 +50,10 @@
 //! - the purge leaves the request of a failed payment that the unfail pass asks
 //!   about (#1097);
 //! - a proof taken back leaves the bytes of its transaction in `spenders`,
-//!   where the store holds no other copy of them (#1000).
+//!   where the store holds no other copy of them (#1000);
+//! - a transaction whose rows hold another's bytes alone is not stored where a
+//!   bundle is built: the services are asked for its own; one of whose rows
+//!   holds its own is read from that row (#977).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1372,6 +1375,8 @@ const NAMED: &[(&str, &str)] = &[
     ("refused: ", HELD),
     ("refused: ", KEPT_TO_ASK),
     ("both in other bytes everywhere: ", KEPT_TO_ASK),
+    ("in other bytes everywhere: ", OWN_BYTES),
+    ("its parent in other bytes: ", RIGHT_COPY),
     ("spends ", "a signed transaction's inputs are its action's"),
     (": given up", "an abort ends the request"),
     (": its parent given up", KEEPS_THE_WORD),
@@ -1406,6 +1411,10 @@ const PROOF_GONE: &str =
     "a received payment whose proof is taken back reads what else is known of it";
 const LAST_COPY: &str =
     "the bytes of a transaction whose proof is taken back are kept where no other copy is";
+const RIGHT_COPY: &str = "of the rows of a transaction the one whose bytes hash to its txid is \
+     read, whatever another holds";
+const OWN_BYTES: &str = "a transaction whose rows hold another's bytes alone is not stored: a \
+     listing's bundle and a post's ask the services for its own";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 

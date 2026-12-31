@@ -163,6 +163,22 @@ pub(super) fn build_test_beef_with_bump(height: u32, _fake_root: &str) -> (Vec<u
     (beef.to_binary().unwrap(), txid.to_string())
 }
 
+/// A transaction that spends output 0 of `parent`, another for each `sequence`,
+/// and its txid.
+pub(super) fn child_of(parent: &str, sequence: u32) -> (Vec<u8>, String) {
+    let mut raw = 1u32.to_le_bytes().to_vec();
+    raw.push(1);
+    raw.extend(hex::decode(parent).unwrap().iter().rev());
+    raw.extend([0; 5]);
+    raw.extend(sequence.to_le_bytes());
+    raw.push(1);
+    raw.extend(1_000u64.to_le_bytes());
+    raw.extend([1, 0x51]);
+    raw.extend([0; 4]);
+    let txid = crate::proof_leaf::txid_of(&raw);
+    (raw, txid)
+}
+
 /// Helper: seed a transaction with input_beef in the DB (simulates stored ancestor BEEF).
 pub(super) async fn seed_tx_with_input_beef(
     storage: &StorageSqlx,

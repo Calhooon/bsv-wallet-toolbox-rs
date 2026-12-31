@@ -9,6 +9,7 @@ use crate::storage::sqlx::internalize_action::{
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
 use crate::storage::sqlx::stored_rows::{counted, flag, get, whole, Unreadable};
+use crate::storage::sqlx::unread_bytes::bytes_of_on;
 use crate::wallet::internalize_args::validate_label;
 
 #[cfg(test)]
@@ -29,26 +30,31 @@ impl StorageSqlx {
     /// of the six served statuses. `transactions.raw_tx` is not read. A row
     /// of empty bytes (a sync writes a request that came without its bytes
     /// so) holds none.
+    ///
+    /// Such a row says that the transaction is held; its bytes are the ones
+    /// that hash to `txid`, from that row or another of it, or none
+    /// (`unread_bytes::bytes_of_on`, #977).
     pub async fn get_proven_or_raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>> {
-        let proven: Option<(Vec<u8>,)> =
-            sqlx::query_as("SELECT raw_tx FROM proven_txs WHERE txid = ? AND length(raw_tx) > 0")
-                .bind(txid)
-                .fetch_optional(self.pool())
-                .await?;
-
-        if let Some((raw_tx,)) = proven {
-            return Ok(Some(raw_tx));
-        }
-
-        let req: Option<(Vec<u8>,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND length(raw_tx) > 0
-               AND status IN ({RAW_TX_REQ_STATUSES})"
-        )))
+        let mut conn = self.pool().acquire().await?;
+        let mut held: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT raw_tx FROM proven_txs WHERE txid = ? AND length(raw_tx) > 0",
+        )
         .bind(txid)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *conn)
         .await?;
-
-        Ok(req.map(|(raw_tx,)| raw_tx))
+        if held.is_none() {
+            held = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND length(raw_tx) > 0
+                   AND status IN ({RAW_TX_REQ_STATUSES})"
+            )))
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+        }
+        match held {
+            None => Ok(None),
+            held => bytes_of_on(&mut conn, txid, held).await,
+        }
     }
 }
 
