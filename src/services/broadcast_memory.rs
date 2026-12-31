@@ -180,6 +180,32 @@ pub const BROADCAST_PROVIDER_NETWORK: &str = "network";
 /// index never saw is not chain evidence (2026-09-02, w0).
 pub const BROADCAST_PROVIDER_CHAIN: &str = "chain";
 
+/// Ahead of a service's name in `broadcast_seen.provider`: the row is a word by
+/// which that service said it has the transaction, kept when a later word of
+/// its own (a refusal, a double spend, "unknown") took the place of it in the
+/// service's own row (`broadcast_seen::keep_word_on`).
+///
+/// TWO KINDS OF READER. What holds a payment (`held_receipts`, `abort_action`,
+/// `held`) reads every row, so a kept word counts as it did. What asks for the
+/// latest word of a service does not see it: [`BroadcastMemory`]'s records, by
+/// which a send leaves bytes out, the re-ask schedule, and the record of why a
+/// payment ended (`end_record`), which keeps each service's last word. The
+/// payment's end takes it away, in the write that ends it (`broadcast_seen::end_words_on`).
+pub(crate) const KEPT_WORD: &str = "kept:";
+
+/// Refuses `provider` where it reads as a kept word ([`KEPT_WORD`]): it names no
+/// service, and its row would be hidden from every reader of the latest word.
+/// Asked by the one write of a service's row, of each memory, so no door writes
+/// one, whatever it does with the error.
+pub(crate) fn refuse_kept_name(provider: &str) -> Result<()> {
+    if provider.starts_with(KEPT_WORD) {
+        return Err(Error::InvalidArgument(format!(
+            "'{provider}' names no service: a name that begins '{KEPT_WORD}' is kept for a word this store keeps"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `provider` is one of the pseudo-providers whose rows count for
 /// every real provider ([`BROADCAST_PROVIDER_NETWORK`],
 /// [`BROADCAST_PROVIDER_CHAIN`]).
@@ -256,6 +282,13 @@ impl BroadcastStatus {
         matches!(self, Self::Seen | Self::Mined)
     }
 
+    /// THE ONE DEFINITION of "this word says that the transaction is held": a
+    /// broadcaster took it (`accepted`), a node has it (`seen`) or a block
+    /// does (`mined`). No later word of the same service takes it back.
+    pub fn says_it_is_held(self) -> bool {
+        matches!(self, Self::Accepted | Self::Seen | Self::Mined)
+    }
+
     /// No word that the network has it (`rejected`, `doubleSpend`,
     /// `unknown`): for the provider that
     /// recorded it, the ancestor goes back into the package whatever the
@@ -314,6 +347,12 @@ pub enum LadderStep {
 /// provider accepting a re-sent package says nothing about a transaction
 /// it rejected or lost, and must not reset the absence clock.
 ///
+/// THE ROW IS A SERVICE'S LATEST WORD, by which a send decides what it may
+/// leave out, and no more: a word that says the transaction is held
+/// ([`BroadcastStatus::says_it_is_held`]) is not lost when a negative one
+/// replaces it. The storage-backed memory keeps it beside the row, in the same
+/// write (`broadcast_seen::KEPT_WORD`), and what holds a payment reads both.
+///
 /// Repeating `unknown` keeps the row untouched so `seen_at` stays the FIRST
 /// observed absence (the absence clock). Repeating `rejected` likewise.
 /// Repeating `accepted` or `seen` refreshes `seen_at` (fresh evidence).
@@ -324,7 +363,7 @@ pub enum LadderStep {
 /// refutes the proof that produced it. A `mined` row was network evidence
 /// of a block; when the block leaves the chain the evidence goes with it,
 /// and a row left behind would make reduced sends omit the transaction as
-/// txid-only while it is unproven again. No other path lowers a status.
+/// txid-only while it is unproven again.
 pub fn ladder_step(existing: Option<BroadcastStatus>, incoming: BroadcastStatus) -> LadderStep {
     use BroadcastStatus::*;
     let Some(existing) = existing else {
@@ -495,7 +534,8 @@ pub trait BroadcastMemory: Send + Sync {
     ) -> Result<Vec<BroadcastSeenRecord>>;
 
     /// Record `status` for `(txid, provider)` through [`ladder_step`]:
-    /// idempotent, never downgrades a positive, `mined` terminal.
+    /// idempotent, a weaker positive never replaces a stronger one, a negative
+    /// word replaces every one but `mined`.
     async fn record_broadcast_status(&self, txid: &str, provider: &str, status: &str)
         -> Result<()>;
 
@@ -635,6 +675,7 @@ impl InMemoryBroadcastMemory {
         status: &str,
         at: DateTime<Utc>,
     ) -> Result<()> {
+        refuse_kept_name(provider)?;
         let key = (txid.to_string(), provider.to_string());
         if status == BROADCAST_STATUS_HANDED {
             // Off the ladder: a row of its own where there is none, a
@@ -1205,5 +1246,27 @@ mod tests {
                 .as_deref(),
             Some(PROVIDER_TAAL_ARC)
         );
+    }
+
+    /// A name that reads as a kept word is refused by the memory of a process
+    /// as by a store's, for every word, and leaves no row.
+    #[tokio::test]
+    async fn a_service_named_as_a_kept_word_has_no_row_in_memory() {
+        let memory = InMemoryBroadcastMemory::default();
+        let txids = ["b0".repeat(32)];
+        for word in ["handed", "unknown", "rejected", "accepted", "seen", "mined"] {
+            let name = "kept:ArcadeV2";
+            for told in [
+                memory.record_broadcast_status(&txids[0], name, word).await,
+                memory
+                    .record_broadcast_status_many(name, word, &txids)
+                    .await,
+                memory.record_broadcast_status_at(&txids[0], name, word, Utc::now()),
+            ] {
+                assert!(matches!(told, Err(Error::InvalidArgument(_))), "{told:?}");
+            }
+        }
+        let rows = memory.broadcast_records(None, &txids).await.unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
     }
 }

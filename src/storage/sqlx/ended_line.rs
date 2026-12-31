@@ -49,10 +49,10 @@ pub(crate) enum With {
 /// commit.
 #[derive(Debug, Default)]
 pub(crate) struct Ended {
-    /// The transactions ended with it: the row, and its txid where it has one.
-    pub with_it: Vec<(i64, Option<String>)>,
+    /// The transactions ended with it.
+    pub with_it: Vec<i64>,
     /// Those of the line that had ended before, but by a checked double spend.
-    pub before: Vec<(i64, Option<String>)>,
+    pub before: Vec<i64>,
     /// Every ended transaction of the line, by row and by txid: a coin of one
     /// is no coin.
     dead: HashSet<i64>,
@@ -66,8 +66,8 @@ impl Ended {
     }
 
     /// The payment `id` itself, for a caller that settles its coins too.
-    pub fn and_itself(&mut self, id: i64, txid: &str) {
-        self.with_it.push((id, Some(txid.to_string())));
+    pub fn and_itself(&mut self, id: i64) {
+        self.with_it.push(id);
     }
 }
 
@@ -83,8 +83,9 @@ pub(crate) struct Settled {
 /// them (`spends::built_on`), and says afterwards that they have ended.
 ///
 /// Of a root: its row `failed`, its request stamped where that reads ended
-/// already, the record that it ended and `why` (`end_record`), and the mark of
-/// each coin it holds that a proof shows lost. Of each one ended
+/// already, the record that it ended and `why` (`end_record`), the mark of
+/// each coin it holds that a proof shows lost, and the end of the words by
+/// which services had it. Of each one ended
 /// with it: also its free outputs closed and its request `invalid`, one that
 /// reads `doubleSpend` or `completed` as it is. One that had ended before is
 /// written the same, but one a checked double spend ended: that proof's marks
@@ -198,13 +199,22 @@ pub(crate) async fn end_rows_on(
         }
     }
     super::contested_change::record_ended_with(conn, line, &all, now).await?;
-
     let txid_of = |id: &i64| line.members.get(id).and_then(|m| m.txid.clone());
+    let of = |ids: &[i64]| -> Vec<String> { ids.iter().filter_map(txid_of).collect() };
+    let (paid, with_it) = (of(roots), of(&closing));
+    let with_it: Vec<&str> = with_it.iter().map(String::as_str).collect();
+    let over: Vec<&str> = paid
+        .iter()
+        .map(String::as_str)
+        .chain(with_it.iter().copied())
+        .collect();
+    super::broadcast_seen::end_words_on(conn, &over).await?;
+    super::broadcast_seen::network_rejects_on(conn, &with_it).await?;
+
     let txids = ended.dead.iter().filter_map(txid_of);
     ended.dead_txids = txids.map(|txid| txid.to_ascii_lowercase()).collect();
-    let named = |ids: &[i64]| ids.iter().map(|id| (*id, txid_of(id))).collect();
-    ended.with_it = named(&ending);
-    ended.before = named(&before);
+    ended.with_it = ending;
+    ended.before = before;
     Ok(ended)
 }
 
@@ -343,8 +353,8 @@ pub(crate) async fn double_spends_of(
 }
 
 impl StorageSqlx {
-    /// AFTER THE COMMIT of an end: no provider skips an ended transaction
-    /// again, and each coin one held from outside the line is asked after. It
+    /// AFTER THE COMMIT of an end: each coin an ended transaction held from
+    /// outside the line is asked after. It
     /// is given back where an explorer lists it unspent, and else stays locked
     /// and is asked again (`locked_inputs`); without `services` every one is.
     ///
@@ -356,11 +366,7 @@ impl StorageSqlx {
         ended: &Ended,
     ) -> Settled {
         let mut settled = Settled::default();
-        for (id, txid) in ended.with_it.iter().chain(&ended.before) {
-            // An action not signed yet has no txid.
-            if let Some(txid) = txid.as_deref().filter(|txid| !txid.is_empty()) {
-                self.mark_broadcast_rejected_quiet(txid).await;
-            }
+        for id in ended.with_it.iter().chain(&ended.before) {
             if let Err(e) = self
                 .settle_coins_of(services, *id, ended, &mut settled)
                 .await

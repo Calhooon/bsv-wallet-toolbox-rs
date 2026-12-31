@@ -10,13 +10,18 @@ mod end_roads;
 #[path = "common/standing.rs"]
 mod standing;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_wallet_toolbox_rs::services::mock::MockResponse;
+use bsv_rs::wallet::AbortActionArgs;
+use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
-use bsv_wallet_toolbox_rs::storage::PurgeParams;
-use bsv_wallet_toolbox_rs::{AuthId, MonitorStorage, StorageSqlx, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::storage::{PurgeParams, RequestSyncChunkArgs, SyncOffset};
+use bsv_wallet_toolbox_rs::{
+    AuthId, MonitorStorage, SentMay, SentState, StorageSqlx, WalletStorageProvider,
+    WalletStorageReader, WalletStorageSync, WalletStorageWriter,
+};
 use end_roads::*;
 use serde_json::{json, Value};
 use standing::*;
@@ -443,7 +448,7 @@ async fn each_road_back_clears_the_record() {
                 let knows = nobody_knows()
                     .get_status_for_txids_response(MockResponse::Success(known))
                     .get_merkle_path_response(MockResponse::Error(
-                        bsv_wallet_toolbox_rs::services::mock::MockErrorKind::ServiceError,
+                        MockErrorKind::ServiceError,
                         "no proof".into(),
                     ));
                 serve(&store, knows.build());
@@ -510,4 +515,501 @@ async fn the_record_outlives_both_purges_and_a_reopening() {
         ];
         assert_eq!(after, before);
     }
+}
+
+/// The rows of the broadcast memory about `txid`.
+async fn memory(store: &StorageSqlx, txid: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT provider || '=' || status FROM broadcast_seen WHERE txid = ? ORDER BY provider",
+    )
+    .bind(txid)
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+/// Those of them that say a node or a service has it.
+async fn says_held(store: &StorageSqlx, txid: &str) -> Vec<String> {
+    let mut rows = memory(store, txid).await;
+    rows.retain(|row| {
+        let word = row.rsplit('=').next().unwrap();
+        ["handed", "accepted", "seen", "mined"].contains(&word)
+    });
+    rows
+}
+
+/// One service said it has the payment and then refused it, a second one has
+/// it, and a block that held it left the chain. The proof of a rival ends it,
+/// on whichever road comes to it first: from then on no row says that a node or
+/// a service has it, and its person is told that it is over. The end and the
+/// words are one write: where the words cannot go, nothing has ended. The road
+/// of an older store's end is not here: that store wrote the end.
+#[tokio::test]
+async fn on_every_road_the_words_that_held_a_payment_go_when_it_ends() {
+    let mut wrong = Vec::new();
+    // Bytes that do not read have no rival, so the words hold them.
+    let left_out = [Road::LeftByAnOlderStore, Road::Unreadable];
+    for road in ROADS.into_iter().filter(|road| !left_out.contains(road)) {
+        for cut in [false, true] {
+            let mut line = line("sending", "unsent").await;
+            line.ready(road).await;
+            let (store, p) = (&line.store, line.p.as_str());
+            for (by, word) in [
+                ("a service", "seen"),
+                ("a service", "rejected"),
+                ("a second", "accepted"),
+                ("replaced-block", "seen"),
+            ] {
+                store.record_broadcast_status(p, by, word).await.unwrap();
+            }
+            let held = [
+                "a second=accepted",
+                "kept:a service=seen",
+                "replaced-block=seen",
+            ];
+            assert_eq!(says_held(store, p).await, held);
+            rival_proven(store, p).await;
+            if cut {
+                let cut = "CREATE TRIGGER cut BEFORE DELETE ON broadcast_seen \
+                           BEGIN SELECT RAISE(ABORT, 'cut'); END";
+                sqlx::query(cut).execute(store.writer()).await.unwrap();
+            }
+            let done = line.take(road).await;
+            let row = word(store, p).await;
+            let left = says_held(store, p).await;
+            let case = format!("{road:?}, cut {cut}: {done:?} {row} {left:?}");
+            if cut {
+                if row == "failed" || left != held {
+                    wrong.push(case);
+                }
+                continue;
+            }
+            if done.is_err() || row != "failed" || !left.is_empty() {
+                wrong.push(case);
+            }
+            if road == Road::HoldEnds {
+                // A received one: the read of a payment sent has none of it.
+                continue;
+            }
+            let auth = AuthId::with_user_id(line.root.public_key().to_hex(), 1);
+            let read = store.sent_standing(&auth, p).await.unwrap().unwrap();
+            let ended = matches!(&read.state, SentState::Ended(end) if end.beaten);
+            if !ended || read.may != SentMay::PayAgain || read.because.is_some() {
+                wrong.push(format!("{road:?}: {read:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A received payment its rival's proof ended, whose rival then left the chain, is
+/// brought back by the unfail pass on the word that pass hears, and on no word
+/// from before its end.
+#[tokio::test]
+async fn a_payment_brought_back_starts_with_the_words_it_then_hears() {
+    let mut line = line("sending", "unsent").await;
+    line.ready(Road::HoldEnds).await;
+    let (store, p) = (&line.store, line.p.as_str());
+    for word in ["seen", "rejected"] {
+        let told = store.record_broadcast_status(p, "a service", word);
+        told.await.unwrap();
+    }
+    let rival = rival_proven(store, p).await;
+    line.take(Road::HoldEnds).await.unwrap();
+    assert_eq!(word(store, p).await, "failed");
+    assert!(store.demote_stale_proof(&rival).await.unwrap());
+    serve(store, known(p));
+    pass(store, 60 * 24).await;
+    MonitorStorage::un_fail(store).await.unwrap();
+    assert_eq!(word(store, p).await, "unproven");
+    assert_eq!(memory(store, p).await, ["a service=rejected", "chain=seen"]);
+}
+
+/// The words are of the transaction, not of one row of it: where the payment's
+/// own row ends and a received one of the same transaction stands, they stay
+/// with that one, and go when it ends too.
+#[tokio::test]
+async fn the_words_stay_while_another_row_of_the_transaction_stands() {
+    let (store, w, _) = funded(1).await;
+    let p = pay(&w, 1000).await;
+    let received = "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, \
+         is_outgoing, satoshis, version, lock_time, description, created_at, updated_at) \
+         SELECT user_id, txid, raw_tx, 'sending', 'received', 0, 0, 1, 0, 'received', \
+         created_at, updated_at FROM transactions WHERE txid = ?";
+    sql(&store, received, &p).await;
+    for word in ["seen", "rejected"] {
+        let told = store.record_broadcast_status(&p, "a service", word);
+        told.await.unwrap();
+    }
+    rival_proven(&store, &p).await;
+    let own = "SELECT reference FROM transactions WHERE txid = ? AND is_outgoing = 1";
+    let own: String = sqlx::query_scalar(own)
+        .bind(&p)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    abort(&w, &own).await;
+    let rows = "SELECT status FROM transactions WHERE txid = ? ORDER BY is_outgoing DESC";
+    let rows: Vec<String> = sqlx::query_scalar(rows)
+        .bind(&p)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, ["failed", "sending"]);
+    assert_eq!(says_held(&store, &p).await, ["kept:a service=seen"]);
+    WalletStorageWriter::mark_internalized_tx_failed(&store, &p)
+        .await
+        .unwrap();
+    assert_eq!(memory(&store, &p).await, ["a service=rejected"]);
+}
+
+/// The last offer of a received payment that no source knows was made. Beside
+/// a word kept of a service that had it, its hold does not end: it stays, with
+/// the word. Where no service ever said so, it ends.
+#[tokio::test]
+async fn a_kept_word_keeps_the_hold_of_a_received_payment() {
+    for first in [None, Some("accepted"), Some("seen")] {
+        let mut line = line("failed", "invalid").await;
+        line.ready(Road::HoldEnds).await;
+        let (store, p) = (&line.store, line.p.as_str());
+        for word in first.into_iter().chain(["rejected"]) {
+            let told = store.record_broadcast_status(p, "a service", word);
+            told.await.unwrap();
+        }
+        let before = memory(store, p).await;
+        line.take(Road::HoldEnds).await.unwrap();
+        let read = (word(store, p).await, request(store, p).await.unwrap());
+        let read = (read.0.as_str(), read.1.as_str());
+        match first {
+            None => assert_eq!(read, ("failed", "invalid")),
+            Some(first) => {
+                assert_eq!(read, ("sending", "unsent"), "{first}");
+                assert_eq!(memory(store, p).await, before, "{first}");
+                let kept = format!("kept:a service={first}");
+                assert_eq!(says_held(store, p).await, [kept]);
+            }
+        }
+    }
+}
+
+/// A received row of the payment `txid` stands beside the wallet's own, with a
+/// coin of its own: the payment's change, as a payer's would be stored.
+async fn received_beside(store: &StorageSqlx, txid: &str) {
+    let row = "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, \
+         is_outgoing, satoshis, version, lock_time, description, created_at, updated_at) \
+         SELECT user_id, txid, raw_tx, 'sending', 'received', 0, 0, 1, 0, 'received', \
+         created_at, updated_at FROM transactions WHERE txid = ?";
+    sql(store, row, txid).await;
+    let coin = "INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, \
+         vout, satoshis, provided_by, purpose, type, txid, locking_script, \
+         derivation_prefix, derivation_suffix) \
+         SELECT o.user_id, t.transaction_id, o.basket_id, 1, 1, o.vout, o.satoshis, \
+         'storage', 'receive', o.type, o.txid, o.locking_script, \
+         o.derivation_prefix, o.derivation_suffix \
+         FROM outputs o JOIN transactions t ON t.txid = o.txid AND t.reference = 'received' \
+         WHERE o.txid = ? AND o.change = 1 AND o.transaction_id <> t.transaction_id";
+    sql(store, coin, txid).await;
+}
+
+/// The words of every row of `txid`, the wallet's own first, and its request's.
+async fn rows_and_request(store: &StorageSqlx, txid: &str) -> Vec<String> {
+    let rows = "SELECT status FROM transactions WHERE txid = ? ORDER BY is_outgoing DESC";
+    let rows = sqlx::query_scalar(rows).bind(txid).fetch_all(store.pool());
+    let mut rows: Vec<String> = rows.await.unwrap();
+    rows.push(request(store, txid).await.unwrap());
+    rows
+}
+
+/// A payment the wallet posted, beaten at the depth, is aborted while a received
+/// row of the same transaction stands. That row keeps the node's word; once the rival's proof is taken back it stands on that word and is
+/// counted.
+#[tokio::test]
+async fn the_abort_of_a_posted_payment_leaves_a_standing_row_its_words() {
+    let (store, w, _) = funded(1).await;
+    let p = pay(&w, 1000).await;
+    set_words(&store, &p, "sending", "unsent").await;
+    received_beside(&store, &p).await;
+    let taken = "UPDATE transactions SET status = 'unproven' \
+                 WHERE txid = ? AND reference = 'received'";
+    sql(&store, taken, &p).await;
+    for word in ["seen", "rejected"] {
+        let told = store.record_broadcast_status(&p, "a service", word);
+        told.await.unwrap();
+    }
+    let words = memory(&store, &p).await;
+    assert_eq!(words, ["a service=rejected", "kept:a service=seen"]);
+    let rival = rival_proven(&store, &p).await;
+    try_abort(&w, &p).await.unwrap();
+    assert_eq!(
+        rows_and_request(&store, &p).await,
+        ["failed", "unproven", "invalid"]
+    );
+    assert_eq!(memory(&store, &p).await, words);
+
+    let auth = AuthId::with_user_id(w.identity_key(), 1);
+    assert!(store.demote_stale_proof(&rival).await.unwrap());
+    let read = store.received_standing(&auth, &p).await.unwrap().unwrap();
+    assert_eq!(
+        format!("{:?} on {:?}", read.state, read.word),
+        "Taken on Node"
+    );
+    assert_eq!(w.balance().await.unwrap().total, 8477);
+    assert_eq!(
+        rows_and_request(&store, &p).await,
+        ["failed", "unproven", "invalid"]
+    );
+}
+
+/// A sync brings a payment `failed`, and nothing of what is built on it here,
+/// which has one row that ended before and one a service holds: that one keeps
+/// its words.
+#[tokio::test]
+async fn the_words_of_a_held_row_stay_when_a_sync_ends_what_it_is_built_on() {
+    let mut line = line("sending", "unsent").await;
+    line.ready(Road::Sync).await;
+    let (store, p, c) = (&line.store, line.p.as_str(), line.c.as_str());
+    received_beside(store, c).await;
+    let own = "UPDATE transactions SET status = 'failed' WHERE txid = ? AND is_outgoing = 1";
+    sql(store, own, c).await;
+    for word in ["seen", "rejected"] {
+        let told = store.record_broadcast_status(c, "a service", word);
+        told.await.unwrap();
+    }
+    let words = memory(store, c).await;
+    assert_eq!(words, ["a service=rejected", "kept:a service=seen"]);
+
+    let other = line.other.as_ref().unwrap();
+    let names = "provenTx outputBasket transaction output provenTxReq";
+    let offsets = names.split_whitespace().map(|name| SyncOffset {
+        name: name.into(),
+        offset: 0,
+    });
+    let args = RequestSyncChunkArgs {
+        from_storage_identity_key: other.storage_identity_key().to_string(),
+        to_storage_identity_key: store.storage_identity_key().to_string(),
+        identity_key: line.root.public_key().to_hex(),
+        since: None,
+        max_rough_size: 10_000_000,
+        max_items: 1000,
+        offsets: offsets.collect(),
+    };
+    let mut chunk = other.get_sync_chunk(args.clone()).await.unwrap();
+    let brought = chunk.transactions.as_mut().unwrap();
+    brought.retain(|tx| tx.txid.as_deref() == Some(p));
+    assert_eq!(brought.len(), 1);
+    chunk.outputs = None;
+    chunk.proven_tx_reqs = None;
+    store.process_sync_chunk(args, chunk).await.unwrap();
+
+    assert_eq!(word(store, p).await, "failed");
+    assert_eq!(
+        rows_and_request(store, c).await,
+        ["failed", "sending", "unsent"]
+    );
+    assert_eq!(memory(store, c).await, words);
+}
+
+/// A broadcaster refuses a payment whose one row was never sent: the refusal
+/// ends no row, and the words stay with the one that stands.
+#[tokio::test]
+async fn a_refusal_that_ends_no_row_leaves_the_words() {
+    let (store, w, _) = funded(1).await;
+    let p = pay(&w, 1000).await;
+    for word in ["seen", "rejected"] {
+        let told = store.record_broadcast_status(&p, "a service", word);
+        told.await.unwrap();
+    }
+    let words = memory(&store, &p).await;
+    rival_proven(&store, &p).await;
+    let told = MonitorStorage::mark_transaction_rejected(&store, &p, false).await;
+    assert!(told.unwrap());
+    assert_eq!(word(&store, &p).await, "nosend");
+    assert_eq!(memory(&store, &p).await, words);
+}
+
+/// A node's word is pushed right behind the abort, ahead of whatever the abort
+/// does after its commit: it brings the payment back, and it stays on record.
+#[tokio::test]
+async fn a_word_pushed_right_behind_the_abort_stays() {
+    let (store, w, _) = funded(1).await;
+    let p = pay(&w, 1000).await;
+    set_words(&store, &p, "sending", "unsent").await;
+    let auth = AuthId::with_user_id(w.identity_key(), 1);
+    // The writer is one connection and serves in turn: the abort first, the
+    // push next, and any other write of the abort's after both.
+    let held = store.write_tx().await.unwrap();
+    let args = AbortActionArgs {
+        reference: p.clone(),
+    };
+    let (aborted, pushed, ()) = tokio::join!(
+        biased;
+        store.abort_action(&auth, args),
+        MonitorStorage::mark_transaction_seen_on_network_by(&store, &p, "a second"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            held.rollback().await.unwrap();
+        },
+    );
+    assert!(aborted.unwrap().aborted && pushed.unwrap());
+    assert_eq!(rows_and_request(&store, &p).await, ["unproven", "unmined"]);
+    assert_eq!(says_held(&store, &p).await, ["a second=seen"]);
+}
+
+/// A payment had a checked proof and its block left; a service then says that it
+/// is mined, and the checked proof of a rival ends it. What each reader answers
+/// of it once it has ended, and once the rival's block has left too and a source
+/// knows it again: the same as of one no service ever called mined.
+#[tokio::test]
+async fn what_a_mined_word_leaves_of_an_ended_payment() {
+    let mut wrong: Vec<String> = Vec::new();
+    for (road, received) in [
+        (Road::AbortSending, false),
+        (Road::Beaten, false),
+        (Road::Retire, false),
+        (Road::Poisoned, false),
+        (Road::Rejected, false),
+        (Road::InvalidWord, false),
+        (Road::Sync, false),
+        (Road::Beaten, true),
+        (Road::HoldEnds, true),
+        (Road::Internalized, true),
+    ] {
+        let mut read = Vec::new();
+        for says in [None, Some("mined")] {
+            let mut told_of = Vec::new();
+            let mut line = line("failed", "invalid").await;
+            let p = line.p.clone();
+            mined(&line.store, &p).await;
+            assert!(line.store.demote_stale_proof(&p).await.unwrap());
+            set_words(&line.store, &p, "sending", "unsent").await;
+            if received {
+                let row = "UPDATE transactions SET is_outgoing = 0 WHERE txid = ?";
+                sql(&line.store, row, &p).await;
+            }
+            line.ready(road).await;
+            let store = &line.store;
+            if let Some(says) = says {
+                let told = store.record_broadcast_status(&p, "a service", says);
+                told.await.unwrap();
+            }
+            let rival = rival_proven(store, &p).await;
+            let done = line.take(road).await;
+            done.unwrap();
+            let auth = AuthId::with_user_id(line.root.public_key().to_hex(), 1);
+            for step in ["ended", "brought back"] {
+                if step == "brought back" {
+                    store.demote_stale_proof(&rival).await.unwrap();
+                    serve(store, known(&p));
+                    pass(store, 60 * 24).await;
+                    MonitorStorage::un_fail(store).await.unwrap();
+                }
+                let rows = rows_and_request(store, &p).await;
+                let any = store.broadcast_seen_any(std::slice::from_ref(&p)).await;
+                // Brought back, the service's own refusal has the payment sent
+                // to it whole, whatever another says.
+                let left_out = store.broadcast_seen_for("a service", std::slice::from_ref(&p));
+                let left_out = match step {
+                    "ended" => left_out.await.unwrap().len(),
+                    _ => 0,
+                };
+                let standing = if received {
+                    let read = store.received_standing(&auth, &p).await.unwrap().unwrap();
+                    format!("{:?} on {:?}", read.state, read.word)
+                } else {
+                    let read = store.sent_standing(&auth, &p).await.unwrap().unwrap();
+                    let ended = matches!(read.state, SentState::Ended(_));
+                    format!("ended {ended} {:?} {:?}", read.may, read.because)
+                };
+                told_of.push(format!(
+                    "{step}: {rows:?} held {} left out of a send {left_out}; \
+                     balance {}, offered {}; {standing}",
+                    any.unwrap().len(),
+                    line.w.balance().await.unwrap().total,
+                    offered(store, &line.w, &p).await,
+                ));
+            }
+            // Two days on no source knows it.
+            serve(store, absent(&p));
+            pass(store, 60 * 48).await;
+            let services = Arc::new(absent(&p));
+            store.set_services(services.clone());
+            let gate = store.set_max_acceptable_proof_height(800_001);
+            gate.await.unwrap();
+            let asked = MonitorStorage::synchronize_transaction_statuses(store).await;
+            asked.unwrap();
+            told_of.push(format!(
+                "two days on: asked {} posted {}",
+                (services.call_history().iter())
+                    .filter(|c| c.method == "get_status_for_txids" && c.args[0].contains(&p))
+                    .count(),
+                services.call_count("post_beef"),
+            ));
+            if !received {
+                told_of.push(format!("abort: {:?}", try_abort(&line.w, &p).await));
+            }
+            read.push(told_of);
+        }
+        for (without, with) in read[0].iter().zip(&read[1]) {
+            println!("{road:?} received {received}\n  without: {without}\n  mined:   {with}");
+        }
+        wrong.extend((read[0] != read[1]).then(|| format!("{road:?} {received}")));
+    }
+    assert!(wrong.is_empty(), "a mined word is read on: {wrong:?}");
+}
+
+/// Every status source knows `txid`, and none has a proof of it.
+fn known(txid: &str) -> MockWalletServices {
+    answered(txid, "known")
+}
+
+/// Every status source answers `word` of `txid`, and none has a proof of it.
+fn answered(txid: &str, word: &str) -> MockWalletServices {
+    let known = GetStatusForTxidsResult {
+        heard: Vec::new(),
+        name: "status".into(),
+        status: "success".into(),
+        error: None,
+        results: vec![TxStatusDetail::new(txid, word, None)],
+    };
+    nobody_knows()
+        .get_status_for_txids_response(MockResponse::Success(known))
+        .get_merkle_path_response(MockResponse::Error(
+            MockErrorKind::ServiceError,
+            "no proof".into(),
+        ))
+        .build()
+}
+
+/// An abort beside a received row of the same transaction that stands, with no
+/// service's word: the request ends, since the abort gave the coins back and
+/// nothing may post the transaction. The standing row waits, and
+/// the transaction is still asked about: a source that knows it brings both
+/// rows back.
+#[tokio::test]
+async fn an_abort_beside_a_standing_row_posts_nothing_and_still_asks() {
+    let (store, w, _) = funded(1).await;
+    let p = pay(&w, 1000).await;
+    set_words(&store, &p, "sending", "unsent").await;
+    received_beside(&store, &p).await;
+    try_abort(&w, &p).await.unwrap();
+    for word in ["unknown", "known"] {
+        assert_eq!(
+            rows_and_request(&store, &p).await,
+            ["failed", "sending", "invalid"]
+        );
+        MonitorStorage::review_status(&store).await.unwrap();
+        pass(&store, 60 * 48).await;
+        let services = Arc::new(answered(&p, word));
+        store.set_services(services.clone());
+        let send = store.send_waiting_transactions(Duration::from_secs(1));
+        send.await.unwrap();
+        store.synchronize_transaction_statuses().await.unwrap();
+        MonitorStorage::un_fail(&store).await.unwrap();
+        assert_eq!(services.call_count("post_beef"), 0, "{word}");
+        assert!(services.call_count("get_status_for_txids") > 0, "{word}");
+    }
+    assert_eq!(
+        rows_and_request(&store, &p).await,
+        ["unproven", "unproven", "unmined"]
+    );
 }

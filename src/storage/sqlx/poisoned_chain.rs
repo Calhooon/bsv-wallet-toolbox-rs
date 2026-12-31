@@ -62,6 +62,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
+use super::broadcast_seen::network_rejects_on;
 use super::competitor_proof::{take_applies_on, TakeRows};
 use super::end_record::{EndCause, Why};
 use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
@@ -676,11 +677,14 @@ impl StorageSqlx {
         };
         let these = (&roots[..], &chain.walked[..]);
         let mut ended = end_these_on(self, &mut write, line, these, with, why, now).await?;
+        if root.is_some() {
+            network_rejects_on(&mut write, &[root_txid]).await?;
+        }
         super::storage_sqlx::commit(write).await?;
 
         ended.and_dead(root_txid);
         if let Some(root) = root {
-            ended.and_itself(root.transaction_id, root_txid);
+            ended.and_itself(root.transaction_id);
         }
         let settled = self.settle_ended(Some(services), &ended).await;
         report.restored = settled.restored;
