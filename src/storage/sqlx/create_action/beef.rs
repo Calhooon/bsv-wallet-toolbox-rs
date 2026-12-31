@@ -309,9 +309,11 @@ pub(super) async fn assemble_input_beef(
         return Err(refusal);
     }
     // So is a change coin that BEEF names so: another may be picked.
-    for txid in without_body(&beef, change_inputs.iter().map(|coin| &coin.txid)) {
-        if get_tx_with_proof(&mut *conn, &txid).await?.is_none() {
-            return Err(no_direct_input(&txid));
+    for coin in change_inputs {
+        if without_body(&beef, &coin.txid)
+            && get_tx_with_proof(&mut *conn, &coin.txid).await?.is_none()
+        {
+            return Err(no_direct_input(&coin.txid));
         }
     }
 
@@ -646,22 +648,15 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
     Some(hash)
 }
 
-/// Those of `txids` that `beef` holds no bytes of.
-fn without_body<'a>(beef: &Beef, txids: impl Iterator<Item = &'a String>) -> Vec<String> {
-    let mut txids = txids.peekable();
-    if txids.peek().is_none() {
-        return Vec::new();
-    }
-    let bodies = beef.txs().iter().filter(|tx| !tx.is_txid_only());
-    let bodies: HashSet<Txid> = bodies.map(BeefTx::txid).collect();
-    let held = |txid: &str| crate::txid_text::txid_of(txid).is_some_and(|id| bodies.contains(&id));
-    txids.filter(|txid| !held(txid)).cloned().collect()
+/// Does `beef` hold no bytes of `txid`: no entry, or one by its txid alone?
+/// Asked of its index of the entries: none is gone over.
+fn without_body(beef: &Beef, txid: &str) -> bool {
+    beef.find_txid_text(txid).is_none_or(BeefTx::is_txid_only)
 }
 
 /// The coins named in `inputs` whose transaction `beef` holds no bytes of.
 fn bodiless(beef: &Beef, inputs: &[ExtendedInput]) -> Vec<(u32, String)> {
-    let without = without_body(beef, inputs.iter().map(|input| &input.txid));
-    let bodiless = inputs.iter().filter(|input| without.contains(&input.txid));
+    let bodiless = inputs.iter().filter(|i| without_body(beef, &i.txid));
     bodiless.map(|i| (i.vin, i.txid.clone())).collect()
 }
 
