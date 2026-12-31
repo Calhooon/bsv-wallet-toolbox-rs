@@ -426,7 +426,7 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 3. Hand a path found to `MonitorStorage::ingest_push_proof`, which checks it and completes the request and every row of the txid, a `failed` one included. A payment aborted here whose request reads `nosend` heals by this alone (#942)
 4. A proof of a block that has not aged is asked for again at the next run; one the store does not take, and an error, go in the result
 
-The first run comes 24 hours after `start()`: a host that starts the monitor again more often than that never reaches it, and may run a `CheckNoSendsTask` of its own.
+Its last run is kept in the store (`MonitorStorage::claim_task_run`, `monitor_state`): five minutes after `start()` it runs where that is absent or a day old, else once the day is over, so a host that restarts every hour runs it once a day. Over a store that keeps none (a remote one) the first run comes 24 hours after `start()`; a proof found there is handed to nobody, and that is no error. `run_once()` runs it whatever the store keeps. Witness `tests/restarted_host_tests.rs`.
 
 #### ReorgTask
 
@@ -638,7 +638,7 @@ for (task_type, result) in results {
 | monitor_call_history | 12 minutes | No |
 | review_status | 15 minutes | No |
 | purge | 1 hour | No |
-| check_no_sends | 24 hours | No |
+| check_no_sends | 24 hours, by the store's record of its last run | No (five minutes after a start at the soonest) |
 
 ## Dependencies
 

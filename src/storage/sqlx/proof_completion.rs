@@ -1,40 +1,39 @@
 //! A CHECKED PROOF COMPLETES EVERY ROW OF ITS TXID IN THE STORE, A
 //! `failed` ONE INCLUDED (the keeper's readings 19 and 20 of section 30).
 //!
-//! The proof is evidence; no word stands against it. A proof its caller has
-//! checked and stored completes through one function,
-//! [`complete_stored_on`]: the proof path (`ingest_merkle_proof`, which the
-//! daily task of `nosend` requests, the stream and a host's push reach),
-//! `internalizeAction` naming a transaction the store holds, and the create
-//! door's broadcast with a proof in hand. It writes the request and calls
+//! The proof is evidence; no word stands against it. THE KEEPING COMPLETES: the
+//! one funnel that stores a checked proof (`store_validated_proof_on`) calls
+//! [`complete_stored_on`] in its write, so no road keeps one and leaves its
+//! transaction as it was. It writes the request and calls
 //! [`complete_on_proof`], which the status review's check 3 calls itself.
 //! That is written only with a [`CheckedProof`]: the one value that names a
 //! stored proof whose root this store checked, made by reading the root-check
 //! record in that write ([`CheckedProof::read_on`]), so a completion on a
 //! proof this store has not checked cannot be written. It writes every row
 //! of the txid `completed` with the proof linked, and for each row that read
-//! `failed` before the proof:
+//! `failed` or `unfail` before the proof (both gave their coins back):
 //!
 //! - its inputs marked spent by it (they are, on chain), through the one
 //!   recovery of a failed transaction's inputs
 //!   (`abort_recovery::remark_inputs_spent_on`): each row at an input
 //!   outpoint still free, or consumed with no spender recorded, becomes
 //!   spent by its owner's own row of the txid;
-//! - an input another action of the wallet spent meanwhile stays with that
-//!   action, which is the loser of a proven conflict: the proven txid is
-//!   queued on that action's request as a competitor (`competitorsQueued`),
-//!   so the competitor proof ask (`ask_queued_competitor_proofs`) retires it
-//!   on this proof through the release rule, the existing conflicted path;
 //! - its own outputs that nothing spent spendable again (counted);
 //! - the cause on the request's history (`provenOverFailed`, the rows).
+//!
+//! Another action of the wallet that spends one of its inputs has lost to the
+//! proof. One on its way (`unsigned`, `unprocessed`, `sending`, `unproven`) ends
+//! in the same write with what is built on it ([`end_what_it_beats_on`]); of any
+//! other, a `nosend` one among them, the proven txid is queued on its request as
+//! a competitor (`competitorsQueued`), and its caller aborts it.
 //!
 //! Every completion, a `failed` row or none, then tells `contested_change`
 //! (`record_standing_on`): the change of whatever shares a coin with it is
 //! withheld, and what it is built on is shown to be in the chain.
 //!
-//! A `failed` row's coins are read from the store's own copy of the
+//! The coins of a row that ended are read from the store's own copy of the
 //! transaction that hashes to the txid (`abort_recovery::
-//! held_transaction_on`). With no such copy the row stays `failed` and the
+//! held_transaction_on`). With no such copy the row stays as it is and the
 //! proof is kept ([`Completion::NoBytes`]: no row, no coin and no request
 //! moves). A row that did not fail holds its coins already: the proof alone
 //! completes it, whatever bytes are held.

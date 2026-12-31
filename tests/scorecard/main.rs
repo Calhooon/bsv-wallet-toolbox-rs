@@ -545,9 +545,11 @@ async fn s10(name: &str, coins: &[u64]) -> Row {
     row
 }
 
-/// Row 11. A `noSend` payment is aborted, as an earlier version left it: its
-/// request reads `nosend` still. Whoever was handed its bytes sends them, and it
-/// is mined.
+/// Row 11. A `noSend` payment was aborted by 0.13.8 or an earlier version, which
+/// left its request `nosend`. Whoever was handed its bytes sends them, and it is
+/// mined. The word is written by SQL: no door of this version leaves it, since
+/// `abortAction` writes the request `invalid` in the write that ends the payment,
+/// and the unfail task asks about that one.
 async fn s11(name: &str, coins: &[u64]) -> Row {
     let (mut w, h) = ready(name, coins).await;
     let (txid, word) = w.pay(&h, 5_000, How::NoSend).await.unwrap();
@@ -558,6 +560,12 @@ async fn s11(name: &str, coins: &[u64]) -> Row {
         .await
         .expect("the bytes");
     println!("NOTE {name} | abortAction: {}", abort(&h, &txid).await);
+    let left: String = sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(h.storage.pool())
+        .await
+        .expect("the request");
+    assert_eq!(left, if happens() { "invalid" } else { "nosend" });
     sqlx::query("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?")
         .bind(&txid)
         .execute(h.storage.writer())
