@@ -453,7 +453,9 @@ async fn abort_broadcast(
     let ended = end_on(storage, &mut db_tx, line, &own, with, mark.why(), now).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
-    // asking for it.
+    // asking for it. Also beside another row of the transaction that stands:
+    // its coins were given back, so nothing may post it. That row waits for a
+    // word or a proof, which the unfail pass goes on asking for.
     sqlx::query(concat!(
         "UPDATE proven_tx_reqs SET status = 'invalid', ",
         one_more_attempt!(),
@@ -465,12 +467,10 @@ async fn abort_broadcast(
     .execute(&mut *db_tx)
     .await?;
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, &mark, now).await?;
+    super::broadcast_seen::network_rejects_on(&mut db_tx, &[txid]).await?;
 
     super::storage_sqlx::commit(db_tx).await?;
 
-    // No provider ever skips it again, and the reconciler treats it as a
-    // rejected root rather than a candidate.
-    storage.mark_broadcast_rejected_quiet(txid).await;
     schedule_lost(storage, &lost).await;
 
     // The outside inputs of what ended with it stay locked, without a network

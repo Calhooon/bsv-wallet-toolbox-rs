@@ -1,6 +1,7 @@
 use super::{Result, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
 use crate::storage::sqlx::stored_rows::{self, counted, get, one_more};
 
+use super::super::broadcast_seen::{end_words_on, network_rejects_on};
 use super::super::competitor_proof::TakeRows;
 use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
@@ -113,8 +114,8 @@ impl StorageSqlx {
     /// service before any lock; the req, the own outputs and the `failed`
     /// status are written in one write transaction (`retire_rows`, with the
     /// held-payment guard when `guard` names the operation), and so is the
-    /// end of what is built on it (`ended_line`); the inputs' re-check
-    /// schedule and the broadcast memory follow its commit.
+    /// end of what is built on it (`ended_line`) and of the words by which
+    /// services had them; the inputs' re-check schedule follows its commit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn retire_undeliverable_tx(
         &self,
@@ -199,10 +200,8 @@ impl StorageSqlx {
         }
         let kept = counted(inputs.len());
 
-        // No provider skips it again. No services: the outside inputs of what
-        // ended with it are kept and scheduled, never released on an
-        // explorer's word.
-        self.mark_broadcast_rejected_quiet(txid).await;
+        // No services: the outside inputs of what ended with it are kept and
+        // scheduled, never released on an explorer's word.
         let settled = self.settle_ended(None, &ended).await;
 
         Ok(RetireOutcome::Retired {
@@ -308,6 +307,7 @@ impl StorageSqlx {
             .filter(|(_, source, vout)| named(source, *vout));
         let lost: Vec<(i64, Lost)> = lost.map(|(id, ..)| (*id, Lost::ToAnother)).collect();
         mark_lost_on(&mut db_tx, &lost).await?;
+        network_rejects_on(&mut db_tx, &[rows.txid]).await?;
         super::commit(db_tx).await?;
         Ok(Some((ended, inputs)))
     }
@@ -624,13 +624,16 @@ impl StorageSqlx {
         let with_them = self
             .fail_rows_on(&mut tx, &ended, "", with, why, now)
             .await?;
+        let updated = req_result.rows_affected() > 0 || !ended.is_empty();
+        if updated {
+            // Where no row ended, the request alone did.
+            end_words_on(&mut tx, &[txid]).await?;
+            network_rejects_on(&mut tx, &[txid]).await?;
+        }
         super::commit(tx).await?;
         self.settle_ended(None, &with_them).await;
 
-        let updated = req_result.rows_affected() > 0 || !ended.is_empty();
         if updated {
-            // No provider skips it again.
-            self.mark_broadcast_rejected_quiet(txid).await;
             tracing::warn!(
                 txid = %txid,
                 double_spend = double_spend,

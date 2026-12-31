@@ -87,7 +87,7 @@ async fn an_ended_payment_gives_back_no_coin_of_no_index() {
         let s = two_coins(held, true).await;
         let services = unspent(&s);
         let mut ended = Ended::default();
-        ended.with_it.push((2, Some("b2".repeat(32))));
+        ended.with_it.push(2);
         let settled = s.settle_ended(Some(services.as_ref()), &ended).await;
         assert_eq!((settled.restored, free(&s).await), (1, vec![2]), "{held}");
     }

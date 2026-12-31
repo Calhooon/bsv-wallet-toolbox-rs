@@ -1052,7 +1052,7 @@ async fn record_moved(
     // The rows it brought were recorded as they were written.
     let why = super::end_record::Why::of(super::end_record::EndCause::NotKnown);
     let ended = super::ended_line::end_on(storage, conn, &mut line, &roots, with, why, now).await?;
-    let with_them: HashSet<i64> = ended.with_it.iter().map(|(id, _)| *id).collect();
+    let with_them: HashSet<i64> = ended.with_it.iter().copied().collect();
     let mut standing = Vec::new();
     for (id, txid, status) in rows {
         if failed(&status) || with_them.contains(&id) {

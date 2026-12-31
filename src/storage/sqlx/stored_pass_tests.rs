@@ -63,7 +63,7 @@ async fn an_ended_payment_gives_back_every_coin_but_the_one_that_cannot_be_read(
         )
         .await;
         let mut ended = Ended::default();
-        ended.with_it.push((2, Some("b2".repeat(32))));
+        ended.with_it.push(2);
         let settled = s.settle_ended(Some(services.as_ref()), &ended).await;
         assert_eq!((settled.restored, settled.kept), (1, 1), "{change}");
         assert_eq!(free(&s).await, [2], "{change}");

@@ -49,10 +49,10 @@ pub(crate) enum With {
 /// commit.
 #[derive(Debug, Default)]
 pub(crate) struct Ended {
-    /// The transactions ended with it: the row, and its txid where it has one.
-    pub with_it: Vec<(i64, Option<String>)>,
+    /// The transactions ended with it.
+    pub with_it: Vec<i64>,
     /// Those of the line that had ended before, but by a checked double spend.
-    pub before: Vec<(i64, Option<String>)>,
+    pub before: Vec<i64>,
     /// Every ended transaction of the line, by row and by txid: a coin of one
     /// is no coin.
     dead: HashSet<i64>,
@@ -66,8 +66,8 @@ impl Ended {
     }
 
     /// The payment `id` itself, for a caller that settles its coins too.
-    pub fn and_itself(&mut self, id: i64, txid: &str) {
-        self.with_it.push((id, Some(txid.to_string())));
+    pub fn and_itself(&mut self, id: i64) {
+        self.with_it.push(id);
     }
 }
 
@@ -199,14 +199,22 @@ pub(crate) async fn end_rows_on(
         }
     }
     super::contested_change::record_ended_with(conn, line, &all, now).await?;
-    end_words_of(conn, &all).await?;
-
     let txid_of = |id: &i64| line.members.get(id).and_then(|m| m.txid.clone());
+    let of = |ids: &[i64]| -> Vec<String> { ids.iter().filter_map(txid_of).collect() };
+    let (paid, with_it) = (of(roots), of(&closing));
+    let with_it: Vec<&str> = with_it.iter().map(String::as_str).collect();
+    let over: Vec<&str> = paid
+        .iter()
+        .map(String::as_str)
+        .chain(with_it.iter().copied())
+        .collect();
+    super::broadcast_seen::end_words_on(conn, &over).await?;
+    super::broadcast_seen::network_rejects_on(conn, &with_it).await?;
+
     let txids = ended.dead.iter().filter_map(txid_of);
     ended.dead_txids = txids.map(|txid| txid.to_ascii_lowercase()).collect();
-    let named = |ids: &[i64]| ids.iter().map(|id| (*id, txid_of(id))).collect();
-    ended.with_it = named(&ending);
-    ended.before = named(&before);
+    ended.with_it = ending;
+    ended.before = before;
     Ok(ended)
 }
 
@@ -237,25 +245,6 @@ async fn stamp_ended_requests_on(
     .execute(&mut *conn)
     .await?;
     Ok(())
-}
-
-/// The words by which services had each of `ids`, ended, go with it
-/// (`broadcast_seen::end_words_on`), once no row of its txid stands.
-async fn end_words_of(conn: &mut SqliteConnection, ids: &[i64]) -> Result<()> {
-    let txids: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT t.txid FROM json_each(?) j \
-         CROSS JOIN transactions t ON t.transaction_id = j.value \
-         WHERE t.txid <> '' AND NOT EXISTS (SELECT 1 FROM transactions s \
-           WHERE s.txid = t.txid AND s.status <> 'failed')",
-    )
-    .bind(serde_json::to_string(ids)?)
-    .fetch_all(&mut *conn)
-    .await?;
-    if txids.is_empty() {
-        return Ok(());
-    }
-    let txids: Vec<&str> = txids.iter().map(String::as_str).collect();
-    super::broadcast_seen::end_words_on(conn, &txids).await
 }
 
 /// The free outputs of `ids` closed and their requests ended, one while no row
@@ -364,8 +353,8 @@ pub(crate) async fn double_spends_of(
 }
 
 impl StorageSqlx {
-    /// AFTER THE COMMIT of an end: no provider skips an ended transaction
-    /// again, and each coin one held from outside the line is asked after. It
+    /// AFTER THE COMMIT of an end: each coin an ended transaction held from
+    /// outside the line is asked after. It
     /// is given back where an explorer lists it unspent, and else stays locked
     /// and is asked again (`locked_inputs`); without `services` every one is.
     ///
@@ -377,11 +366,7 @@ impl StorageSqlx {
         ended: &Ended,
     ) -> Settled {
         let mut settled = Settled::default();
-        for (id, txid) in ended.with_it.iter().chain(&ended.before) {
-            // An action not signed yet has no txid.
-            if let Some(txid) = txid.as_deref().filter(|txid| !txid.is_empty()) {
-                self.mark_broadcast_rejected_quiet(txid).await;
-            }
+        for id in ended.with_it.iter().chain(&ended.before) {
             if let Err(e) = self
                 .settle_coins_of(services, *id, ended, &mut settled)
                 .await

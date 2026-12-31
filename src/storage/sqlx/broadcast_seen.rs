@@ -301,17 +301,19 @@ pub(crate) async fn record_broadcast_status_on(
 
 /// THE PAYMENTS `txids` HAVE ENDED, on the write that ends them: no row says any
 /// more that a service or a node has one. The words kept ([`KEPT_WORD`]) go,
-/// and every other row reads `rejected`, but for a `mined` one, which the
-/// ladder never lowers. A row that stays says that the payment was once out
+/// every other row but a `mined` one reads `rejected`. A row
+/// that stays says that the payment was once out
 /// (`abort_recovery::never_posted_on`). One that is brought back starts with
 /// the words it then hears.
 pub(crate) async fn end_words_on(conn: &mut SqliteConnection, txids: &[&str]) -> Result<()> {
-    let txids = serde_json::to_string(txids)?;
+    let Some(over) = over_on(conn, txids).await? else {
+        return Ok(());
+    };
     sqlx::query(
         "DELETE FROM broadcast_seen WHERE txid IN (SELECT value FROM json_each(?)) \
          AND provider GLOB ? || '*'",
     )
-    .bind(&txids)
+    .bind(&over)
     .bind(KEPT_WORD)
     .execute(&mut *conn)
     .await?;
@@ -320,7 +322,47 @@ pub(crate) async fn end_words_on(conn: &mut SqliteConnection, txids: &[&str]) ->
          WHERE txid IN (SELECT value FROM json_each(?)) AND status NOT IN ('mined', 'rejected')",
     )
     .bind(BROADCAST_STATUS_REJECTED)
-    .bind(&txids)
+    .bind(&over)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// THE ONE RULE OF WHOSE WORDS END: the words are of the transaction, not of
+/// one row of it, so of `txids` those that no row stands of. A JSON list;
+/// `None` where there are none.
+async fn over_on(conn: &mut SqliteConnection, txids: &[&str]) -> Result<Option<String>> {
+    if txids.is_empty() {
+        return Ok(None);
+    }
+    let over: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT value FROM json_each(?) WHERE value <> '' AND NOT EXISTS \
+         (SELECT 1 FROM transactions t WHERE t.txid = value AND t.status <> 'failed')",
+    )
+    .bind(serde_json::to_string(txids)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    if over.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&over)?))
+}
+
+/// The network's own `rejected` row of each of `txids` that has ended, on the
+/// write that ends it: of a payment that was being sent and was aborted, retired
+/// or refused, and of what ended with another. No rule reads it.
+pub(crate) async fn network_rejects_on(conn: &mut SqliteConnection, txids: &[&str]) -> Result<()> {
+    let Some(over) = over_on(conn, txids).await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+         SELECT value, ?, ?, CURRENT_TIMESTAMP FROM json_each(?) WHERE true \
+         ON CONFLICT(txid, provider) DO NOTHING",
+    )
+    .bind(BROADCAST_PROVIDER_NETWORK)
+    .bind(BROADCAST_STATUS_REJECTED)
+    .bind(&over)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -465,22 +507,15 @@ impl SqlxBroadcastMemory {
         Ok(out)
     }
 
-    /// `end_words_on` of `txid`, and the network pseudo-provider gets a
-    /// `rejected` row of its own, so no provider ever skips the txid again.
-    /// The retire paths call this once the end is committed.
+    /// The words by which services had `txid` end, as in the write that ends a
+    /// payment, where no row of it stands: beside one that does, nothing is
+    /// written. This crate's own ends do not call it.
     pub async fn mark_rejected(&self, txid: &str) -> Result<()> {
         self.ensure_schema().await?;
         let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
         end_words_on(&mut tx, &[txid]).await?;
-        record_broadcast_status_on(
-            &mut tx,
-            txid,
-            BROADCAST_PROVIDER_NETWORK,
-            BROADCAST_STATUS_REJECTED,
-        )
-        .await?;
-        super::storage_sqlx::commit(tx).await?;
-        Ok(())
+        network_rejects_on(&mut tx, &[txid]).await?;
+        super::storage_sqlx::commit(tx).await
     }
 }
 
@@ -608,14 +643,6 @@ impl StorageSqlx {
                 error = %e,
                 "broadcast_seen: record failed"
             );
-        }
-    }
-
-    /// Every memory row of `txid` turns `rejected` (except `mined`) and the
-    /// network gets a `rejected` row. Logged, never failing.
-    pub(crate) async fn mark_broadcast_rejected_quiet(&self, txid: &str) {
-        if let Err(e) = self.sqlx_broadcast_memory().mark_rejected(txid).await {
-            tracing::warn!(txid = %txid, error = %e, "broadcast_seen: mark rejected failed");
         }
     }
 
