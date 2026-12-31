@@ -673,3 +673,32 @@ async fn the_words_stay_while_another_row_of_the_transaction_stands() {
         .unwrap();
     assert_eq!(memory(&store, &p).await, ["a service=rejected"]);
 }
+
+/// The last offer of a received payment that no source knows was made. Beside
+/// a word kept of a service that had it, its hold does not end: it stays, with
+/// the word. Where no service ever said so, it ends.
+#[tokio::test]
+async fn a_kept_word_keeps_the_hold_of_a_received_payment() {
+    for first in [None, Some("accepted"), Some("seen")] {
+        let mut line = line("failed", "invalid").await;
+        line.ready(Road::HoldEnds).await;
+        let (store, p) = (&line.store, line.p.as_str());
+        for word in first.into_iter().chain(["rejected"]) {
+            let told = store.record_broadcast_status(p, "a service", word);
+            told.await.unwrap();
+        }
+        let before = memory(store, p).await;
+        line.take(Road::HoldEnds).await.unwrap();
+        let read = (word(store, p).await, request(store, p).await.unwrap());
+        let read = (read.0.as_str(), read.1.as_str());
+        match first {
+            None => assert_eq!(read, ("failed", "invalid")),
+            Some(first) => {
+                assert_eq!(read, ("sending", "unsent"), "{first}");
+                assert_eq!(memory(store, p).await, before, "{first}");
+                let kept = format!("kept:a service={first}");
+                assert_eq!(says_held(store, p).await, [kept]);
+            }
+        }
+    }
+}

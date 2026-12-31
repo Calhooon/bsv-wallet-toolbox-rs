@@ -57,6 +57,38 @@ async fn of_two_received_payments_of_one_coin_the_one_whose_word_stood_first_is_
     }
 }
 
+/// (i) The same where the node whose word stood first says after it that it
+/// refuses the payment, that it keeps a rival too, or that it does not know it:
+/// its first word is kept with its time, and the order with it. The kept row
+/// alone says so, without the time the store keeps beside it.
+#[tokio::test]
+async fn the_payment_whose_word_stood_first_stays_first_when_its_node_takes_the_word_back() {
+    for order in orders(2) {
+        for later in ["rejected", "doubleSpend", "unknown"] {
+            for time_kept in [true, false] {
+                let mut scene = Scene::new().await;
+                for _ in 0..2 {
+                    scene.received(&[1], &[]).await;
+                }
+                for (minute, at) in order.iter().enumerate() {
+                    scene.node_word(*at, minute).await;
+                }
+                let first = scene.txid(order[0]);
+                let told = scene.store.record_broadcast_status(&first, "a node", later);
+                told.await.unwrap();
+                if !time_kept {
+                    let time = "DELETE FROM monitor_state WHERE key = 'first_node_word:' || ?";
+                    let gone = sqlx::query(time).bind(&first);
+                    let gone = gone.execute(scene.store.writer()).await.unwrap();
+                    assert_eq!(gone.rows_affected(), 1);
+                }
+                let told = format!("{later} after it, words {order:?}, time {time_kept}");
+                scene.offers(&order[..1], &told).await;
+            }
+        }
+    }
+}
+
 /// (ii), (iii) Payments linked by the coins they share, in every order of
 /// their words: they are walked in that order and each is offered that shares
 /// no coin with one offered before it.

@@ -1420,3 +1420,75 @@ async fn scene_7_the_unfail_pass_and_the_reviews_beside_a_kept_word() {
         "Seen, unproven/unmined: unfail [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; reviews [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
     ]);
 }
+
+// ---------------------------------------------------------------- scene 8
+
+impl Scene {
+    /// The wallet has a coin of its own of 9500 beside the payment.
+    async fn has_a_coin(&self) {
+        let identity = self.root.public_key().to_hex();
+        let (user, _) = self.store.find_or_insert_user(&identity).await.unwrap();
+        seed::seed_coins(&self.store, &self.root, user.user_id, 1, 9_500).await;
+    }
+
+    /// How many coins the payment holds, and whether the wallet's own is free.
+    async fn coins_held(&self) -> String {
+        let (held, free): (i64, bool) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM outputs o JOIN transactions t \
+                     ON t.transaction_id = o.spent_by WHERE t.txid = ?), \
+                    (SELECT spendable = 1 AND spent_by IS NULL FROM outputs \
+                     WHERE satoshis = 9500)",
+        )
+        .bind(&self.txid)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        let free = if free { "free" } else { "held" };
+        format!("holds {held} coins, the wallet's own {free}")
+    }
+}
+
+/// A received payment that a service took and then refused, and that no source
+/// knows: it is kept, in no balance, and offered again day after day, whatever
+/// is refused. It costs the wallet no coin. A node's word or its proof takes it.
+#[tokio::test]
+async fn scene_8_a_received_payment_refused_after_accepted_waits_and_locks_no_coin() {
+    let of = |ends| async move {
+        let scene = Scene::new(Received, Accepted).await;
+        scene.has_a_coin().await;
+        scene.tell(A, Later::Refusal).await;
+        let now = || async { format!("{}; {}", scene.all().await, scene.coins_held().await) };
+        let mut read = vec![format!("refused: {}", now().await)];
+        for day in 1..=3 {
+            let pass = scene.monitor_pass("unknown").await;
+            read.push(format!("day {day} ({pass}): {}", now().await));
+        }
+        if ends == "a node's word" {
+            let told = scene
+                .store
+                .mark_transaction_seen_on_network_by(&scene.txid, B);
+            told.await.unwrap();
+        } else {
+            scene.mined().await;
+        }
+        read.push(format!("{ends}: {}", now().await));
+        read
+    };
+    let ends = ["a node's word", "its proof"];
+    let read = side_by_side(ends.into_iter().map(of)).await;
+    let waits = "[ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; \
+                 balance 9500, offered; holds 0 coins, the wallet's own free";
+    let words = [
+        "[ArcadeV2=rejected Bitails=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined",
+        "[ArcadeV2=rejected chain=mined kept:ArcadeV2=accepted] node 1 taken 1, completed/completed",
+    ];
+    for ((read, ends), words) in read.iter().zip(ends).zip(words) {
+        let mut want = vec![format!("refused: {waits}")];
+        want.extend((1..=3).map(|day| format!("day {day} (asked 1, posts 1): {waits}")));
+        want.push(format!(
+            "{ends}: {words}; balance 14000, offered; holds 0 coins, the wallet's own free"
+        ));
+        let want: Vec<&str> = want.iter().map(String::as_str).collect();
+        told(read, &want);
+    }
+}
