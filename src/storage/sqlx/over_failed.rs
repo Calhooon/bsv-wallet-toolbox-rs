@@ -209,7 +209,7 @@ async fn any_failed(conn: &mut SqliteConnection) -> Result<bool> {
 struct Under {
     /// Each failed payment its action stands on.
     failed: Vec<String>,
-    /// The bundle, where the proofs that came since cut a failed payment off.
+    /// The bundle, where a proof that came since cut it.
     cut: Option<Beef>,
 }
 
@@ -234,10 +234,10 @@ async fn failed_under(
     if !roots.iter().any(carries) || failed_among(conn, &beef).await?.is_empty() {
         return Ok(Under::default());
     }
-    let whole = beef.txs().len();
+    let unproven = beef.unproven_txids().len();
     cut_at_proofs(conn, Proofs::default(), &mut beef, roots).await?;
     let failed = failed_below(conn, &beef, roots).await?;
-    let is_cut = failed.is_empty() && beef.txs().len() < whole;
+    let is_cut = failed.is_empty() && beef.unproven_txids().len() < unproven;
     Ok(Under {
         failed,
         cut: is_cut.then_some(beef),
