@@ -716,6 +716,55 @@ async fn a_proof_taken_back_gives_the_right_copy_to_the_rows_that_held_anothers(
     recorded("the rows of a proof taken back", &heard);
 }
 
+/// An action's inputs are listed from its own bytes: another transaction's that
+/// spends the same coin gives neither its unlocking script nor its sequence.
+#[tokio::test]
+async fn a_listing_of_actions_reads_an_actions_own_bytes() {
+    let mut heard = String::new();
+    for held in HELD {
+        let coins = Coins::new().await;
+        let paid = pay(&coins.w, 1_000).await;
+        let spent = "SELECT txid FROM outputs WHERE spent_by IS NOT NULL ORDER BY output_id";
+        let spent: String = sqlx::query_scalar(spent)
+            .fetch_one(coins.store.pool())
+            .await
+            .unwrap();
+        let other = common::competitor_of(&spent, 0).to_binary();
+        let (in_request, in_action) = match held {
+            Held::Nothing => (Vec::new(), None),
+            Held::Anothers => (other.clone(), Some(other)),
+            Held::OwnInOneRow => (other, raw_of(&coins.store, "transactions", &paid).await),
+        };
+        let request = "UPDATE proven_tx_reqs SET raw_tx = ?1 WHERE txid = ?2";
+        put(&coins.store, request, Some(in_request), &paid).await;
+        let action = "UPDATE transactions SET raw_tx = ?1 WHERE txid = ?2";
+        put(&coins.store, action, in_action, &paid).await;
+        let served = coins.store.get_proven_or_raw_tx(&paid).await.unwrap();
+        let served = served.map(|raw| Transaction::from_binary(&raw).unwrap().id());
+        let served = match served {
+            None => "none",
+            Some(txid) if txid == paid => "its own",
+            Some(_) => "another's",
+        };
+        let args = r#"{"labels":[],"includeInputs":true,"includeInputUnlockingScripts":true}"#;
+        let args: ListActionsArgs = serde_json::from_str(args).unwrap();
+        let listed = coins.w.list_actions(args, APP).await.unwrap();
+        let mut actions = listed.actions.into_iter();
+        let paid: bsv_rs::Txid = paid.parse().unwrap();
+        let action = actions.find(|action| action.txid == paid);
+        let input = action.unwrap().inputs.unwrap().remove(0);
+        let script = input.unlocking_script.map_or(0, |script| script.len());
+        let script = match script {
+            0 => "no script",
+            // A signature and a key.
+            100.. => "its own script",
+            _ => "another's script",
+        };
+        heard += &format!("{held:?}: bytes {served}, input with {script}\n");
+    }
+    recorded("a listing of actions", &heard);
+}
+
 /// Bytes the services gave are kept over the wrong copy the request held: the
 /// next listing asks nobody.
 #[tokio::test]

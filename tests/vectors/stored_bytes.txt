@@ -143,3 +143,8 @@ the proof's row another's: ["another's", "its own"] then ["its own", "its own"]
 the proof's row another's: ["its own", "empty"] then ["its own", "its own"]
 the proof's row another's: ["its own", "another's"] then ["its own", "its own"]
 the proof's row another's: ["its own", "its own"] then ["its own", "its own"]
+
+## a listing of actions
+Nothing: bytes none, input with no script
+Anothers: bytes none, input with no script
+OwnInOneRow: bytes its own, input with its own script
