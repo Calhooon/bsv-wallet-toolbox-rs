@@ -1322,3 +1322,93 @@ async fn scene_6_a_double_spend_word_is_kept_the_same_pushed_or_in_a_posts_answe
         "in the answer, RefusalPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
     ]);
 }
+
+// ---------------------------------------------------------------- scene 7
+
+/// A payment no service ever said it has is given up as before, whatever
+/// refusal or "unknown" is on record.
+#[tokio::test]
+async fn scene_7_a_payment_no_service_said_it_has_is_aborted() {
+    let mut read = Vec::new();
+    for later in [
+        None,
+        Some(Later::Refusal),
+        Some(Later::RefusalPushed),
+        Some(Later::Unknown),
+        Some(Later::UnknownPushed),
+    ] {
+        let scene = Scene::new(OwnMemoryAlone, NoWord).await;
+        if let Some(later) = later {
+            scene.tell(A, later).await;
+        }
+        let words = scene.words().await;
+        read.push(format!("{later:?}: {words}; {}", scene.abort().await));
+    }
+    told(&read, &[
+        "None: [] node 0 taken 0, sending/unsent; abort granted, coin free",
+        "Some(Refusal): [ArcadeV2=rejected] node 0 taken 0, sending/unsent; abort granted, coin free",
+        "Some(RefusalPushed): [ArcadeV2=rejected] node 0 taken 0, sending/unsent; abort granted, coin free",
+        "Some(Unknown): [ArcadeV2=unknown] node 0 taken 0, sending/unsent; abort granted, coin free",
+        "Some(UnknownPushed): [] node 0 taken 0, sending/unsent; abort granted, coin free",
+    ]);
+}
+
+/// The passes that bring a payment back or write it off, over one whose
+/// service said it has it and then refused it, beside one it only refused.
+#[tokio::test]
+async fn scene_7_the_unfail_pass_and_the_reviews_beside_a_kept_word() {
+    let mut read = Vec::new();
+    for first in [NoWord, Accepted, Seen] {
+        for (row, asks) in [
+            ("failed", "unfail"),
+            ("failed", "invalid"),
+            ("sending", "invalid"),
+            ("unproven", "unmined"),
+        ] {
+            let scene = Scene::new(OwnMemoryAlone, first).await;
+            scene.tell(A, Later::Refusal).await;
+            for (statement, word) in [
+                ("UPDATE transactions SET status = ? WHERE txid = ?", row),
+                ("UPDATE proven_tx_reqs SET status = ? WHERE txid = ?", asks),
+            ] {
+                let set = sqlx::query(statement).bind(word).bind(&scene.txid);
+                set.execute(scene.store.writer()).await.unwrap();
+            }
+            scene.a_day_passes().await;
+            let no_proof = GetMerklePathResult {
+                name: Some("a source".to_string()),
+                merkle_path: None,
+                header: None,
+                error: None,
+                notes: vec![],
+            };
+            let answer = mock_answer(&scene.txid, "unknown");
+            let services = MockWalletServices::builder()
+                .get_status_for_txids_response(MockResponse::Success(answer))
+                .get_merkle_path_response(MockResponse::Success(no_proof))
+                .build();
+            scene.store.set_services(Arc::new(services));
+            scene.store.un_fail().await.unwrap();
+            let unfail = scene.words().await;
+            scene.reviews().await;
+            let words = scene.words().await;
+            read.push(format!(
+                "{first:?}, {row}/{asks}: unfail {unfail}; reviews {words}"
+            ));
+        }
+    }
+    told(&read, &[
+        "NoWord, failed/unfail: unfail [ArcadeV2=rejected] node 0 taken 0, failed/invalid; reviews [ArcadeV2=rejected] node 0 taken 0, failed/invalid",
+        "NoWord, failed/invalid: unfail [ArcadeV2=rejected] node 0 taken 0, failed/invalid; reviews [ArcadeV2=rejected] node 0 taken 0, failed/invalid",
+        "NoWord, sending/invalid: unfail [ArcadeV2=rejected] node 0 taken 0, sending/invalid; reviews [ArcadeV2=rejected] node 0 taken 0, failed/invalid",
+        "NoWord, unproven/unmined: unfail [ArcadeV2=rejected] node 0 taken 0, unproven/unmined; reviews [ArcadeV2=rejected] node 0 taken 0, unproven/unmined",
+        "Accepted, failed/unfail: unfail [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, failed/invalid; reviews [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, failed/invalid",
+        "Accepted, failed/invalid: unfail [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, failed/invalid; reviews [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, failed/invalid",
+        "Accepted, sending/invalid: unfail [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/invalid; reviews [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unmined",
+        "Accepted, unproven/unmined: unfail [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined; reviews [ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, unproven/unmined",
+        "Seen, failed/unfail: unfail [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, failed/invalid; reviews [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, failed/invalid",
+        "Seen, failed/invalid: unfail [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, failed/invalid; reviews [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, failed/invalid",
+        "Seen, sending/invalid: unfail [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, sending/invalid; reviews [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, sending/unmined",
+        "Seen, unproven/unmined: unfail [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; reviews [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined",
+    ]);
+}
