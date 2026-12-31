@@ -7,14 +7,15 @@
 //! stores the purpose its source sent. A payment merged into the wallet's own
 //! action is that action's. Once that transaction is `completed` it is any
 //! coin. Before, the answer is the store's setting ([`ReceivedTake`]), the
-//! payment's word, whether the action names the rule (the label
-//! `underReceivedRule`), and how the payment arrived:
+//! payment's word, whether the action names the rule for it ([`Named`]: the
+//! label `underReceivedRule`, for every payment, or `underReceivedRule:<txid>`,
+//! for that one), and how the payment arrived:
 //!
 //! - below a node's word no action reaches it
 //!   ([`super::held_receipts::spendable_condition`]);
-//! - from a node's word on, an action that names the rule spends it, however
-//!   the payment arrived and whatever the setting;
-//! - so does one that names none where the setting is `Node`, unless the
+//! - from a node's word on, an action that names the rule for it spends it,
+//!   however the payment arrived and whatever the setting;
+//! - so does one that does not where the setting is `Node`, unless the
 //!   payment arrived over a parent with no proof, or its arrival is not known
 //!   (`arrivals.rs`): that one, and every one at the other two settings, waits
 //!   for the payment's own proof;
@@ -32,10 +33,11 @@
 //! action given one has the label written on it. What it makes is the
 //! wallet's own change. At the other two settings the change built on such a
 //! coin is held to the label too, to any depth: by the pick, its count and the
-//! must-spend list ([`ReceivedRule::offered_clause`]). A coin of the wallet's
-//! own action kept in a basket and named in `inputs` is no change and asks for
-//! no label at any setting: [`ReceivedRule::ask_on`] asks of it only that what
-//! it is built on is neither lost nor held.
+//! must-spend list ([`ReceivedRule::offered_clause`]). A label for some payments
+//! opens the change under which every such payment is named. A coin of the
+//! wallet's own action kept in a basket and named in `inputs` is no change and
+//! asks for no label at any setting: [`ReceivedRule::ask_on`] asks of it only
+//! that what it is built on is neither lost nor held.
 //!
 //! A HOST'S READ OF IT (`received_standing.rs`) is this predicate too:
 //! [`spend_columns`] asks it of a payment, and [`spends_of`] says why not.
@@ -49,10 +51,61 @@ use super::held_receipts::{
 };
 use super::stored_rows::get;
 use crate::storage::{ReceivedSpend, ReceivedTake, ReceivedWait, ReceivedWord};
+use crate::wallet::label::{is_txid, normalize_label, received_rule_names, RECEIVED_RULE};
 use crate::Result;
 
-/// The label as it is stored, by which an action names the rule.
-pub(super) const RECEIVED_RULE: &str = "underreceivedrule";
+/// What the labels of an action say of the rule, read once, by [`Self::of`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Named {
+    /// No label of it.
+    #[default]
+    Nothing,
+    /// `underReceivedRule`: the word is for the whole action, whatever other
+    /// form stands beside it.
+    Whole,
+    /// `underReceivedRule:<txid>`, one label a payment: the word is for these,
+    /// by their txids in lower case, and for no other. One the store holds no
+    /// received payment of names nothing.
+    Payments(Vec<String>),
+}
+
+impl Default for &Named {
+    fn default() -> Self {
+        &Named::Nothing
+    }
+}
+
+impl Named {
+    /// The labels of a call whose arguments are validated: a form with no txid
+    /// after it was refused there (`src/wallet/create_args.rs`).
+    pub(super) fn of(labels: &[String]) -> Self {
+        let mut payments = Vec::new();
+        for label in labels.iter().map(|label| normalize_label(label)) {
+            if label == RECEIVED_RULE {
+                return Self::Whole;
+            }
+            payments.extend(
+                received_rule_names(&label)
+                    .filter(|txid| is_txid(txid))
+                    .map(str::to_string),
+            );
+        }
+        if payments.is_empty() {
+            Self::Nothing
+        } else {
+            Self::Payments(payments)
+        }
+    }
+
+    /// Does the word cover the received payment `txid`?
+    pub(super) fn covers(&self, txid: &str) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Whole => true,
+            Self::Payments(payments) => payments.iter().any(|p| p.eq_ignore_ascii_case(txid)),
+        }
+    }
+}
 
 /// The SQL condition "a coin of the transaction `t` is a received coin below
 /// its proof".
@@ -100,11 +153,11 @@ const BUILT_ON_NO_GROUND: &str = "is built on a received payment that no node ho
 
 /// The rule one action is read under.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ReceivedRule {
+pub(super) struct ReceivedRule<'a> {
     /// What the store asks.
     pub(super) least: ReceivedTake,
-    /// The action names the rule.
-    pub(super) named: bool,
+    /// What the action names of the rule.
+    pub(super) named: &'a Named,
     /// A received payment is [`lost_or_held`], so what is built on one is
     /// asked of each coin: nearly every wallet holds none and pays nothing.
     pub(super) any_lost_or_held: bool,
@@ -112,9 +165,9 @@ pub(super) struct ReceivedRule {
     pub(super) no_confiscation: bool,
 }
 
-impl ReceivedRule {
-    /// The rule of an action that names it or not, at the store's setting now.
-    pub(super) async fn read_on(conn: &mut SqliteConnection, named: bool) -> Result<Self> {
+impl<'a> ReceivedRule<'a> {
+    /// The rule of an action by what it names, at the store's setting now.
+    pub(super) async fn read_on(conn: &mut SqliteConnection, named: &'a Named) -> Result<Self> {
         let least = received_take(conn).await?;
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM transactions r WHERE r.is_outgoing = 0 \
@@ -137,32 +190,70 @@ impl ReceivedRule {
         self.least == ReceivedTake::Node
     }
 
-    /// Does the action spend a received coin from a node's word on?
-    fn spends_on_a_nodes_word(self) -> bool {
-        self.named || self.is_default()
+    /// Does the action spend any received coin from a node's word on, whichever
+    /// payment it is of?
+    pub(super) fn spends_on_a_nodes_word(self) -> bool {
+        *self.named == Named::Whole || self.is_default()
+    }
+
+    /// Why a coin is refused by name where the word does not cover it.
+    pub(super) fn not_named(self) -> &'static str {
+        match self.named {
+            Named::Payments(_) => "the action names underReceivedRule for other payments",
+            _ => "the action does not name underReceivedRule",
+        }
+    }
+
+    /// The payments the action names, as SQL's list. Each is 64 hexadecimal
+    /// digits ([`Named::of`]).
+    fn payments(self) -> Option<String> {
+        match self.named {
+            Named::Payments(payments) => Some(format!("'{}'", payments.join("','"))),
+            _ => None,
+        }
     }
 
     /// The clause "the action may be offered the coin `o` of `t`", for a query
     /// that joins the two: every coin of a `completed` transaction, the
     /// wallet's own change, and the received coins the predicate gives.
     pub(super) fn offered_clause(self) -> String {
-        format!(
-            "AND {}",
-            self.offers(&spendable_condition(self.named, self.no_confiscation))
-        )
+        let on = |named| spendable_condition(named, self.no_confiscation);
+        let spendable = match self.payments() {
+            None => on(*self.named == Named::Whole),
+            Some(payments) => {
+                let named = format!("(lower(t.txid) IN ({payments}) AND {})", on(true));
+                if self.is_default() {
+                    format!("({named} OR {})", on(false))
+                } else {
+                    named
+                }
+            }
+        };
+        format!("AND {}", self.offers(&spendable))
     }
 
     /// The condition of [`Self::offered_clause`]; `spendable` says of a
-    /// received coin below its proof that an action may reach it.
+    /// received coin below its proof that an action may reach it, and of one
+    /// whose payment the action names, where it names payments.
+    ///
+    /// THE WORD FOR SOME PAYMENTS, at the two settings that wait for the proof:
+    /// the coins of those, and the wallet's own change where every received
+    /// payment below its proof that it is built on, at any depth, is one of
+    /// them.
     fn offers(self, spendable: &str) -> String {
+        let on_ground = if self.any_lost_or_held {
+            format!("AND NOT {}", built_on_no_ground())
+        } else {
+            String::new()
+        };
         if self.spends_on_a_nodes_word() {
+            return format!("(NOT {RECEIVED_BELOW_PROOF} OR {spendable}) {on_ground}");
+        }
+        if let Some(payments) = self.payments() {
             return format!(
-                "(NOT {RECEIVED_BELOW_PROOF} OR {spendable}) {}",
-                if self.any_lost_or_held {
-                    format!("AND NOT {}", built_on_no_ground())
-                } else {
-                    String::new()
-                }
+                "(t.status = 'completed' OR (t.is_outgoing = 0 AND {spendable}) \
+                 OR (t.is_outgoing <> 0 AND lower(t.txid) NOT IN ({}))) {on_ground}",
+                built_on(&format!("lower(r.txid) NOT IN ({payments})"))
             );
         }
         format!(
@@ -192,12 +283,13 @@ impl ReceivedRule {
         }
     }
 
-    /// May the action spend a coin of the row `transaction_id`, asked after
-    /// [`super::held_receipts::refuse_unreachable`]? `Err` is why not.
+    /// May the action spend a coin of `txid`, the row `transaction_id`, asked
+    /// after [`super::held_receipts::refuse_unreachable`]? `Err` is why not.
     pub(super) async fn ask_on(
         self,
         conn: &mut SqliteConnection,
         transaction_id: i64,
+        txid: &str,
     ) -> Result<std::result::Result<(), String>> {
         let sql = format!(
             "SELECT t.transaction_id, t.status, COALESCE({}, 0) AS no_ground, \
@@ -216,13 +308,14 @@ impl ReceivedRule {
         if get(&row, "no_ground")? {
             return Ok(Err(BUILT_ON_NO_GROUND.to_string()));
         }
-        if !get::<bool>(&row, "waits")? || self.spends_on_a_nodes_word() {
+        let spends = self.spends_on_a_nodes_word() || self.named.covers(txid);
+        if !get::<bool>(&row, "waits")? || spends {
             return Ok(Ok(()));
         }
         let status: String = get(&row, "status")?;
         Ok(Err(format!(
-            "is a received coin whose transaction is {status}, not completed; \
-             the action does not name underReceivedRule"
+            "is a received coin whose transaction is {status}, not completed; {}",
+            self.not_named()
         )))
     }
 }
@@ -237,16 +330,20 @@ fn may_be_lost_or_held() -> String {
 }
 
 /// The columns by which [`spends_of`] says who may spend the coin of the
-/// received payment `t`: [`ReceivedRule::offers`] itself, for an action that
-/// names no rule and for one that names it where each spends on a node's word,
-/// asked again as it would answer were a node's word on record, and for one
-/// that waits for the proof.
+/// received payment `t`: [`ReceivedRule::offers`] itself, for an action whose
+/// word does not cover the payment and for one whose word does (of the
+/// payment's own coin the two forms of it answer the same) where each spends on
+/// a node's word, asked again as it would answer were a node's word on record,
+/// and for one that waits for the proof.
 pub(super) fn spend_columns() -> String {
     let on_a_nodes_word = |named| ReceivedRule {
         named,
         ..ReceivedRule::default()
     };
-    let (plain, named) = (on_a_nodes_word(false), on_a_nodes_word(true));
+    let (plain, named) = (
+        on_a_nodes_word(&Named::Nothing),
+        on_a_nodes_word(&Named::Whole),
+    );
     let on_its_proof = ReceivedRule {
         least: ReceivedTake::NodeCounted,
         ..ReceivedRule::default()
@@ -275,7 +372,7 @@ pub(super) fn spend_columns() -> String {
 /// What `row` ([`spend_columns`], with `status`, `beaten` and `withheld`, the
 /// store holding its change back, `contested_change.rs`) says of a
 /// payment that stands on `word`, where the store asks `least`: for an action
-/// that names no rule, and for one that names it.
+/// whose word does not cover the payment, and for one whose word does.
 pub(super) fn spends_of(
     row: &SqliteRow,
     least: ReceivedTake,
@@ -331,12 +428,12 @@ pub(super) fn spends_of(
     };
     Ok((
         spend(
-            false,
+            &Named::Nothing,
             get(row, "plain_offered")?,
             get(row, "plain_were_it_held")?,
         ),
         spend(
-            true,
+            &Named::Whole,
             get(row, "named_offered")?,
             get(row, "named_were_it_held")?,
         ),

@@ -6,6 +6,7 @@
 
 use super::super::*;
 use super::*;
+use crate::storage::beef_verification::Named;
 use crate::storage::sqlx::internalize_action::a8_beef_bytes_tests::{
     census_beef, census_beef_signed_by, census_store, corpus, stored_rows, Path, CENSUS_MEGABYTES,
 };

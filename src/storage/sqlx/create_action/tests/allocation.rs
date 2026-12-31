@@ -395,6 +395,7 @@ mod sync_received {
     use crate::storage::entities::{
         TableOutput, TableOutputBasket, TableTransaction, TransactionStatus,
     };
+    use crate::storage::sqlx::received_rule::Named;
     use crate::storage::sqlx::sync::{
         entity_names, get_sync_chunk_internal, process_sync_chunk_internal,
     };
@@ -540,7 +541,11 @@ mod sync_received {
             }
             let rule = ReceivedRule {
                 least: crate::ReceivedTake::NodeCounted,
-                named: allow_received,
+                named: if allow_received {
+                    &Named::Whole
+                } else {
+                    &Named::Nothing
+                },
                 any_lost_or_held: false,
                 no_confiscation: false,
             };

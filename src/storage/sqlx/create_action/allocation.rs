@@ -71,7 +71,7 @@ pub(super) async fn count_change_inputs_under_rule(
     conn: &mut SqliteConnection,
     user_id: i64,
     basket_id: i64,
-    rule: ReceivedRule,
+    rule: ReceivedRule<'_>,
     withheld: &mut WithheldOnce,
 ) -> Result<usize> {
     // The records of withheld change are asked in the count itself: a wallet
@@ -132,14 +132,14 @@ pub(in crate::storage::sqlx) enum ChangePick<'a> {
         reserved: &'a mut PickReservation,
         skip: &'a [i64],
         offer: Option<&'a [i64]>,
-        rule: ReceivedRule,
+        rule: ReceivedRule<'a>,
         must_spend: &'a [i64],
     },
     /// Under the write lock: allocate, but only from the coins the pre-check
     /// read. A coin taken meanwhile is skipped as any allocated coin is.
     Within {
         allowed: &'a [i64],
-        rule: ReceivedRule,
+        rule: ReceivedRule<'a>,
         must_spend: &'a [i64],
     },
 }
@@ -154,7 +154,7 @@ impl<'a> ChangePick<'a> {
         }
     }
 
-    pub(super) fn rule(&self) -> ReceivedRule {
+    pub(super) fn rule(&self) -> ReceivedRule<'a> {
         match self {
             #[cfg(any(test, feature = "bench-support"))]
             Self::Allocate => ReceivedRule::default(),
@@ -597,7 +597,7 @@ impl Door<'_> {
     /// the named coins ahead of it (#353).
     fn dry_run<'b>(
         &'b self,
-        rule: ReceivedRule,
+        rule: ReceivedRule<'b>,
         reserved: &'b mut PickReservation,
         skip: &'b [i64],
     ) -> ChangePick<'b> {
@@ -629,7 +629,7 @@ impl Door<'_> {
         let mut conn = self.storage.pool().acquire().await?;
         let mut withheld = WithheldOnce::default();
         let extended_outputs = validate_and_extend_outputs(self.args)?;
-        let rule = self.received_rule(&mut conn).await?;
+        let rule = ReceivedRule::read_on(&mut conn, &self.named).await?;
         let extended_inputs = validate_and_extend_inputs(
             self.storage,
             &mut conn,
@@ -804,14 +804,19 @@ mod tests;
 mod received_rule_tests {
     use super::*;
     use crate::storage::sqlx::create_action::test_support::seed_change_output_with_status;
+    use crate::storage::sqlx::received_rule::Named;
     use crate::storage::WalletStorageWriter;
     use crate::StorageSqlx;
 
     /// The rule where the store spends a received coin on its proof.
-    fn strict(named: bool) -> ReceivedRule {
+    fn strict(named: bool) -> ReceivedRule<'static> {
         ReceivedRule {
             least: crate::ReceivedTake::NodeCounted,
-            named,
+            named: if named {
+                &Named::Whole
+            } else {
+                &Named::Nothing
+            },
             any_lost_or_held: false,
             no_confiscation: false,
         }

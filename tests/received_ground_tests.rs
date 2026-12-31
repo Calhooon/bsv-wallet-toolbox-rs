@@ -102,15 +102,24 @@ impl World {
     /// None of `roads` reaches the coin of [`World::paid`], the label named or
     /// not: a coin that is named is refused as `why`.
     async fn asserts_refused(&self, roads: &[Road], why: Did, name: &str) {
+        // The label of every received payment of the store, one a payment.
+        let named: Vec<String> = sqlx::query_scalar(
+            "SELECT 'underReceivedRule:' || txid FROM transactions WHERE is_outgoing = 0",
+        )
+        .fetch_all(self.store().pool())
+        .await
+        .unwrap();
+        let named: Vec<&str> = named.iter().map(String::as_str).collect();
+        assert!(!named.is_empty());
         for &road in roads {
-            for labels in [&[][..], &[RULE]] {
+            for labels in [&[][..], &[RULE], &named] {
                 let refused = if road.picks() {
                     Did::NotOffered
                 } else {
                     why.clone()
                 };
                 let did = self.does(road, labels).await;
-                println!("CELL {name} {road:?} named={}: {did:?}", !labels.is_empty());
+                println!("CELL {name} {road:?} {labels:?}: {did:?}");
                 assert_eq!(did, refused, "{name} {road:?} {labels:?}");
             }
         }

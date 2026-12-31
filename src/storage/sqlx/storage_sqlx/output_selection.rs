@@ -3,12 +3,12 @@ use crate::storage::sqlx::amounts::IS_COIN;
 use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{record_received_rule, MANAGED_CHANGE_CLAUSE};
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
+use crate::storage::sqlx::received_rule::{Named, ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::get;
 
 /// The public allocator's signature names no received rule (R1 (d)), so it
 /// is read as the create door reads an action that names none (#304).
-const NAMES_THE_RULE: bool = false;
+const NAMES_THE_RULE: &Named = &Named::Nothing;
 
 impl StorageSqlx {
     /// Find a spendable change output suitable for use as input.
@@ -168,7 +168,7 @@ impl StorageSqlx {
     }
 
     /// The received rule the two calls here are read under.
-    async fn unnamed_rule(&self) -> Result<ReceivedRule> {
+    async fn unnamed_rule(&self) -> Result<ReceivedRule<'static>> {
         ReceivedRule::read_on(&mut *self.pool().acquire().await?, NAMES_THE_RULE).await
     }
 
