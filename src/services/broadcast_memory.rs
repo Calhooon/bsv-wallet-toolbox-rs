@@ -256,6 +256,13 @@ impl BroadcastStatus {
         matches!(self, Self::Seen | Self::Mined)
     }
 
+    /// THE ONE DEFINITION of "this word says that the transaction is held": a
+    /// broadcaster took it (`accepted`), a node has it (`seen`) or a block
+    /// does (`mined`). No later word of the same service takes it back.
+    pub fn says_it_is_held(self) -> bool {
+        matches!(self, Self::Accepted | Self::Seen | Self::Mined)
+    }
+
     /// No word that the network has it (`rejected`, `doubleSpend`,
     /// `unknown`): for the provider that
     /// recorded it, the ancestor goes back into the package whatever the
@@ -314,6 +321,12 @@ pub enum LadderStep {
 /// provider accepting a re-sent package says nothing about a transaction
 /// it rejected or lost, and must not reset the absence clock.
 ///
+/// THE ROW IS A SERVICE'S LATEST WORD, by which a send decides what it may
+/// leave out, and no more: a word that says the transaction is held
+/// ([`BroadcastStatus::says_it_is_held`]) is not lost when a negative one
+/// replaces it. The storage-backed memory keeps it beside the row, in the same
+/// write (`broadcast_seen::KEPT_WORD`), and what holds a payment reads both.
+///
 /// Repeating `unknown` keeps the row untouched so `seen_at` stays the FIRST
 /// observed absence (the absence clock). Repeating `rejected` likewise.
 /// Repeating `accepted` or `seen` refreshes `seen_at` (fresh evidence).
@@ -324,7 +337,7 @@ pub enum LadderStep {
 /// refutes the proof that produced it. A `mined` row was network evidence
 /// of a block; when the block leaves the chain the evidence goes with it,
 /// and a row left behind would make reduced sends omit the transaction as
-/// txid-only while it is unproven again. No other path lowers a status.
+/// txid-only while it is unproven again.
 pub fn ladder_step(existing: Option<BroadcastStatus>, incoming: BroadcastStatus) -> LadderStep {
     use BroadcastStatus::*;
     let Some(existing) = existing else {
@@ -495,7 +508,8 @@ pub trait BroadcastMemory: Send + Sync {
     ) -> Result<Vec<BroadcastSeenRecord>>;
 
     /// Record `status` for `(txid, provider)` through [`ladder_step`]:
-    /// idempotent, never downgrades a positive, `mined` terminal.
+    /// idempotent, a weaker positive never replaces a stronger one, a negative
+    /// word replaces every one but `mined`.
     async fn record_broadcast_status(&self, txid: &str, provider: &str, status: &str)
         -> Result<()>;
 

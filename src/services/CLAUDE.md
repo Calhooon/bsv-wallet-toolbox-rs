@@ -889,8 +889,14 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   its answer names `accepted` and the package's other transactions `handed`. Witnesses:
   `tests/memory_word_tests.rs`, `tests/broadcast_memory_tests.rs`. SSE/webhook seen reports record `seen` for
   the reporting plane; proofs record `mined` for `network` (counts for every provider).
-- A double-spend word heard in a post's answer or a status read is `doubleSpend` in the memory,
-  neither `rejected` nor a take: the broadcaster keeps both transactions. The ancestor goes back
-  into the package beside it. The same word pushed by an event stream is `doubleSpend` too
-  (`MonitorStorage::hear_pushed_word`); a `REJECTED` is `rejected`, with code 466 too.
+- A double-spend word of a status read, or pushed by an event stream
+  (`MonitorStorage::hear_pushed_word`), is `doubleSpend` in the memory, neither `rejected` nor a
+  take: the broadcaster keeps both transactions, and the ancestor goes back into the package
+  beside it. A `REJECTED` is `rejected`, with code 466 too. The answer to a post writes no
+  negative word here: it is on the post record (`storage/sqlx/post_record.rs`), and a pushed
+  double spend is there too.
+- A provider's row is its latest word, and only what a send may leave out goes by it. A word that
+  says it has the transaction (`BroadcastStatus::says_it_is_held`) is not lost when a refusal, a
+  double spend or an "unknown" takes its place: `StorageSqlx` keeps it beside the row under
+  `kept:<provider>`, which no record of this trait shows, and what holds a payment reads it.
 - No memory attached = full package, static order: nothing changes for existing callers.

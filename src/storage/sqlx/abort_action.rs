@@ -67,8 +67,10 @@ use sqlx::sqlite::SqliteConnection;
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
 use super::abort_recovery::AbortMark;
+use super::broadcast_seen::service_of;
 use super::ended_line::{end_on, With};
 use super::held::{lost_on, Held, Lost};
+use super::held_receipts::HELD_WORDS;
 use super::locked_inputs::LOCKED_VERDICT_UNKNOWN;
 use super::spends::{built_on_rows_of, Line};
 use super::StorageSqlx;
@@ -556,15 +558,16 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
 /// or that records it handed to a broadcaster in a post the broadcaster
 /// took: the bytes left the wallet, so the abort is refused as it is for
 /// an acceptance. The row is read here as "may have left", never as a take.
+/// A word kept from before the broadcaster's latest one is read as it was.
 async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
-    let memory: Option<(String, String)> = sqlx::query_as(
+    let memory: Option<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT provider, status FROM broadcast_seen \
-         WHERE txid = ? AND status IN ('accepted', 'handed', 'seen', 'mined') LIMIT 1",
-    )
+         WHERE txid = ? AND status IN ({HELD_WORDS}, 'handed') LIMIT 1"
+    )))
     .bind(txid)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(memory.map(|(provider, status)| format!("{provider} recorded '{status}'")))
+    Ok(memory.map(|(provider, status)| format!("{} recorded '{status}'", service_of(&provider))))
 }
 
 /// A stored merkle proof for the transaction.

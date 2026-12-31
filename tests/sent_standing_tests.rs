@@ -1157,8 +1157,10 @@ async fn a_mined_payment() {
         .await;
     assert_eq!(read.services.len(), 1);
     store.demote_stale_proof(&txid).await.unwrap();
+    // That a block held it is a node's word of it.
     let held = held_by(&["Arcade"]);
-    s.reads("its block left", &txid, "taken", SentMay::Wait, held)
+    let row = "its block left";
+    s.reads(row, &txid, "seen by a node", SentMay::Wait, held)
         .await;
     mined(&store, &txid).await;
     purged(&s).await;
