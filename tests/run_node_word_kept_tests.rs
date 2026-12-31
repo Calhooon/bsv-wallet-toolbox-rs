@@ -36,7 +36,9 @@ use bsv_wallet_toolbox_rs::benchmark_support::{LoopbackAnswer as Answer, Loopbac
 use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
-use bsv_wallet_toolbox_rs::services::{Said, Services, StatusWord, TxStatusDetail};
+use bsv_wallet_toolbox_rs::services::{
+    GetMerklePathResult, Said, Services, StatusWord, TxStatusDetail,
+};
 use bsv_wallet_toolbox_rs::{
     AuthId, BroadcastOutcome, GetStatusForTxidsResult, Monitor, MonitorOptions, MonitorStorage,
     ReceivedTake, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
@@ -67,8 +69,10 @@ use Kind::{OwnMemoryAlone, OwnPosted, Received};
 enum First {
     Seen,
     Accepted,
+    /// None: of the wallet's own payment alone.
+    NoWord,
 }
-use First::{Accepted, Seen};
+use First::{Accepted, NoWord, Seen};
 
 /// The word told after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,7 +122,15 @@ fn net(txid: &str, a: Option<Answer>, b: Option<Answer>) -> (Services, Arc<Loopb
 /// Mock services with headers: the status sources answer `status` of `txid`,
 /// and no broadcaster answers a post.
 fn mock(txid: &str, status: &str) -> MockWalletServices {
-    let answer = GetStatusForTxidsResult {
+    MockWalletServices::builder()
+        .get_status_for_txids_response(MockResponse::Success(mock_answer(txid, status)))
+        .post_beef_response(MockResponse::Success(vec![]))
+        .build()
+}
+
+/// The status sources answer `status` of `txid`.
+fn mock_answer(txid: &str, status: &str) -> GetStatusForTxidsResult {
+    GetStatusForTxidsResult {
         heard: Vec::new(),
         name: "a source".to_string(),
         status: "success".to_string(),
@@ -128,11 +140,7 @@ fn mock(txid: &str, status: &str) -> MockWalletServices {
             status: status.to_string(),
             ..Default::default()
         }],
-    };
-    MockWalletServices::builder()
-        .get_status_for_txids_response(MockResponse::Success(answer))
-        .post_beef_response(MockResponse::Success(vec![]))
-        .build()
+    }
 }
 
 impl Scene {
@@ -155,6 +163,7 @@ impl Scene {
         let word = match first {
             Seen => "SEEN_ON_NETWORK",
             Accepted => "RECEIVED",
+            NoWord => "",
         };
         if kind == Received {
             let paid = Payment::to(&scene.root);
@@ -173,6 +182,9 @@ impl Scene {
         scene.txid = scene
             .one("SELECT txid FROM transactions WHERE is_outgoing = 1")
             .await;
+        if first == NoWord {
+            return scene;
+        }
         if kind == OwnPosted {
             // The answer names the payment, so it is posted once its txid is
             // known: by the pass that posts what waits.
@@ -1215,5 +1227,98 @@ async fn scene_5_e_no_record_the_kept_bundle_decides_once_the_store_is_opened_ag
         "  Allocator, naming Nothing: Spent { labelled: true }",
         "  Pick, naming Whole: Spent { labelled: true }",
         "  Pick, naming ThisPayment: Spent { labelled: true }",
+    ]);
+}
+
+// ---------------------------------------------------------------- scene 6
+
+impl Scene {
+    /// The pass that posts what waits, alone: A answers `a`, and both
+    /// explorers refuse with nothing kept.
+    async fn posted_and_refused(&self, a: Says) {
+        self.a_day_passes().await;
+        let table = LoopbackTable::new();
+        for (host, path, says) in [
+            (ARCADE, "/tx", a),
+            (BITAILS, "/tx/broadcast/multi", Says::Refuses),
+            (WOC, "/v1/bsv/main/tx/raw", Says::Refuses),
+        ] {
+            table.on("POST", host, path, recorded(host, says, &self.txid));
+        }
+        self.store.set_services(Arc::new(over(ALL, &table)));
+        let pass = self
+            .store
+            .send_waiting_transactions(std::time::Duration::from_secs(1));
+        pass.await.unwrap();
+        assert_eq!(posts(&table), 3);
+    }
+
+    /// What the post record keeps of A, and what the abort then answers.
+    async fn kept_of_a(&self) -> String {
+        let history = "SELECT history FROM proven_tx_reqs WHERE txid = ?";
+        let history: serde_json::Value = serde_json::from_str(&self.one(history).await).unwrap();
+        let word = &history["posts"]["words"][A];
+        let (answer, nothing) = (word["answer"].as_str(), &word["keepsNothing"]);
+        let answer = answer.unwrap_or("null");
+        let abort = self.abort().await;
+        format!("answer {answer}, keeps nothing {nothing}; {abort}")
+    }
+}
+
+/// `DOUBLE_SPEND_ATTEMPTED` says that the service keeps both transactions. It
+/// holds the payment the same whichever way it is heard, and the report of a
+/// later post, out alone, settles it the same.
+#[tokio::test]
+async fn scene_6_a_double_spend_word_is_kept_the_same_pushed_or_in_a_posts_answer() {
+    let mut read = Vec::new();
+    for how in ["never posted", "refused", "in the answer"] {
+        for pushed in [
+            None,
+            Some(Later::DoubleSpendPushed),
+            Some(Later::RefusalPushed),
+        ] {
+            for again in [false, true] {
+                let scene = Scene::new(OwnMemoryAlone, NoWord).await;
+                match how {
+                    "refused" => scene.posted_and_refused(Says::Refuses).await,
+                    "in the answer" => scene.posted_and_refused(Says::DoubleSpend).await,
+                    _ => {}
+                }
+                if let Some(pushed) = pushed {
+                    scene.tell(A, pushed).await;
+                }
+                if again {
+                    scene.posted_and_refused(Says::Refuses).await;
+                }
+                let then = if again {
+                    ", then a post refused by all"
+                } else {
+                    ""
+                };
+                let pushed = pushed.map_or("nothing".to_string(), |p| format!("{p:?}"));
+                let kept = scene.kept_of_a().await;
+                read.push(format!("{how}, {pushed}{then}: {kept}"));
+            }
+        }
+    }
+    told(&read, &[
+        "never posted, nothing: answer null, keeps nothing null; abort granted, coin free",
+        "never posted, nothing, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "never posted, DoubleSpendPushed: answer doubleSpend, keeps nothing false; abort refused, coin held",
+        "never posted, DoubleSpendPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "never posted, RefusalPushed: answer null, keeps nothing null; abort granted, coin free",
+        "never posted, RefusalPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "refused, nothing: answer serviceError, keeps nothing true; abort granted, coin free",
+        "refused, nothing, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "refused, DoubleSpendPushed: answer doubleSpend, keeps nothing false; abort refused, coin held",
+        "refused, DoubleSpendPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "refused, RefusalPushed: answer serviceError, keeps nothing true; abort granted, coin free",
+        "refused, RefusalPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "in the answer, nothing: answer doubleSpend, keeps nothing false; abort refused, coin held",
+        "in the answer, nothing, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "in the answer, DoubleSpendPushed: answer doubleSpend, keeps nothing false; abort refused, coin held",
+        "in the answer, DoubleSpendPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
+        "in the answer, RefusalPushed: answer doubleSpend, keeps nothing false; abort refused, coin held",
+        "in the answer, RefusalPushed, then a post refused by all: answer serviceError, keeps nothing true; abort granted, coin free",
     ]);
 }

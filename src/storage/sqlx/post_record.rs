@@ -48,6 +48,8 @@
 //! "keeps nothing" sets it (an answer, an error, silence, no entry for T),
 //! from any post, one of T or one that carried it. "Keeps nothing" about T
 //! in the report of a solo post of T clears it.
+//! A DOUBLE-SPEND WORD A BROADCASTER'S STREAM PUSHES is such a word from no
+//! post ([`double_spend_pushed`]): the broadcaster keeps both transactions.
 //! A SOLO POST OF T is one made for T (each member of a batch is), with no
 //! other post that carries T in flight in this process from its guard to its
 //! report: a fact of the post's OWN guard, which its report presents
@@ -167,6 +169,9 @@ pub(crate) const SUBMISSION_STARTED: &str = "submissionStarted";
 /// The key of a request's history this module keeps.
 const POSTS: &str = "posts";
 
+/// The answer kept of a double-spend word.
+const DOUBLE_SPEND: &str = "doubleSpend";
+
 /// The longest answer kept, in bytes.
 const ANSWER_KEPT: usize = 120;
 
@@ -197,7 +202,7 @@ fn answer_of(word: &PostBeefResult, txid: &str) -> Option<String> {
     let held = entries_of(word, txid).find(|r| r.holding != Holding::DoesNotHold);
     let entry = held.or_else(|| entries_of(word, txid).next())?;
     let answer = match entry {
-        entry if entry.double_spend => "doubleSpend",
+        entry if entry.double_spend => DOUBLE_SPEND,
         entry if entry.orphan_mempool => "orphanMempool",
         entry if entry.service_error => "serviceError",
         entry => entry.status.as_str(),
@@ -334,6 +339,23 @@ fn hold(words: &mut std::collections::BTreeMap<String, Word>, broadcaster: &str,
     if !(holding && word.keeps_nothing) {
         words.insert(broadcaster.to_string(), word);
     }
+}
+
+/// `history` with the double-spend word a stream of `broadcaster` pushed: kept
+/// as one heard in the answer to a post that was not alone, so it holds, and
+/// the report of a solo post settles it. Not a start: DIRTY is as it was.
+pub(super) fn double_spend_pushed(history: &str, broadcaster: &str) -> String {
+    let mut history = history_object(history);
+    let mut posts = Posts::read(&history).unwrap_or_default();
+    posts.one_word_a_service();
+    let word = Word {
+        answer: Some(DOUBLE_SPEND.to_string()),
+        keeps_nothing: false,
+        at: Some(Utc::now()),
+    };
+    hold(&mut posts.words, result_name(broadcaster), word);
+    posts.write(&mut history);
+    serde_json::Value::Object(history).to_string()
 }
 
 /// `history` with the mark of a post's start: dirty, and the reference's
