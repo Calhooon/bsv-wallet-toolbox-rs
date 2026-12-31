@@ -249,7 +249,7 @@ async fn a_damaged_request_ends_only_when_a_status_source_does_not_know_it() {
 }
 
 /// The walk over the ancestors of a coin comes to P, whose stored bytes are
-/// damaged: an error that names P, nothing written, and a coin of another
+/// damaged, and so not stored: an error that names P, nothing written, and a coin of another
 /// chain is spent as before.
 #[tokio::test]
 async fn create_action_answers_an_error_for_a_chain_with_damaged_bytes_and_goes_on() {
@@ -276,14 +276,14 @@ async fn create_action_answers_an_error_for_a_chain_with_damaged_bytes_and_goes_
 
         let refused = WalletStorageWriter::create_action(&s, &auth, spend_args(&d, 1)).await;
         match refused {
-            Err(Error::TransactionError(why)) => assert!(
-                why.starts_with(&format!(
-                    "the stored bytes of {} are not a transaction",
+            Err(Error::ValidationError(why)) => assert!(
+                why.contains(&format!(
+                    "ancestor(s) not stored, and createAction fetches none: [{}]",
                     l.p
                 )),
                 "{what}: {why}"
             ),
-            other => panic!("{what}: expected a transaction error, got {other:?}"),
+            other => panic!("{what}: expected P not stored, got {other:?}"),
         }
         assert_eq!(action_rows(&s).await, 0, "{what}");
 
