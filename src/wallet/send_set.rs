@@ -22,7 +22,8 @@ use crate::storage::broadcast::{classify_broadcast_results, classify_for_txid, B
 use crate::storage::{FindProvenTxReqsArgs, SendWithResult, WalletStorageProvider};
 
 /// The named transactions the process step moved to `sending` in this call:
-/// an entry `sending` whose request carries the action's own batch.
+/// an entry `sending` whose request carries the action's own batch. One whose
+/// request holds other bytes than its own stays queued.
 async fn moved_in_this_call<S: WalletStorageProvider>(
     storage: &S,
     txid: &str,
@@ -65,7 +66,8 @@ async fn moved_in_this_call<S: WalletStorageProvider>(
             let req = reqs
                 .iter()
                 .find(|req| req.txid == named && req.batch.as_deref() == Some(batch.as_str()))?;
-            let raw = req.raw_tx.clone().filter(|raw| !raw.is_empty())?;
+            let own = |raw: &Vec<u8>| crate::proof_leaf::hashes_to(raw, &named);
+            let raw = req.raw_tx.clone().filter(own)?;
             let input = req.input_beef.clone().filter(|beef| !beef.is_empty())?;
             Some((named, raw, input))
         })
@@ -283,6 +285,8 @@ fn action_last(beef: &mut Beef, txid: &str) -> bsv_rs::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{action_last, the_set};
+    #[cfg(feature = "sqlite")]
+    use super::{moved_in_this_call, SendWithResult};
     use bsv_rs::script::{LockingScript, UnlockingScript};
     use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
 
@@ -298,6 +302,37 @@ mod tests {
             change: false,
         });
         tx
+    }
+
+    /// Of two named payments this call queued, the one whose request holds
+    /// another transaction's bytes is not carried.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_named_payment_is_carried_by_its_own_bytes_alone() {
+        use crate::WalletStorageWriter;
+        let store = crate::StorageSqlx::in_memory().await.unwrap();
+        store.migrate("test", &"0".repeat(64)).await.unwrap();
+        let [action, good, other] = ["11", "22", "33"].map(|s| spending(&s.repeat(32)));
+        let wrong = "44".repeat(32);
+        for (txid, raw) in [
+            (action.id(), action.to_binary()),
+            (good.id(), good.to_binary()),
+            (wrong.clone(), other.to_binary()),
+        ] {
+            let request = "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef, batch, \
+                 history, notify, created_at, updated_at) \
+                 VALUES (?, 'unsent', ?, x'01', 'b', '{}', '{}', ?3, ?3)";
+            let request = sqlx::query(request).bind(txid).bind(raw);
+            let request = request.bind(chrono::Utc::now());
+            request.execute(store.writer()).await.unwrap();
+        }
+        let entry = |txid: &str| SendWithResult {
+            txid: txid.to_string(),
+            status: "sending".to_string(),
+        };
+        let results = [entry(&good.id()), entry(&wrong)];
+        let moved = moved_in_this_call(&store, &action.id(), Some(&results)).await;
+        assert_eq!(moved, vec![(good.id(), good.to_binary(), vec![1])]);
     }
 
     /// The action ends the BEEF, the subject a broadcaster reads, after a

@@ -441,6 +441,60 @@ async fn table(test: &str, road: Road, rows: &[Rows]) {
     recorded(test, &said);
 }
 
+/// P and Q, two payments of the wallet's that wait for a `sendWith`, named in
+/// one with nothing beside them, P's rows as given.
+#[tokio::test]
+async fn two_sent_together_one_with_anothers_bytes() {
+    let mut said = String::new();
+    for (delayed, rows) in [
+        (false, (Anothers, Own)),
+        (false, (Anothers, Anothers)),
+        (true, (Anothers, Own)),
+        (true, (Anothers, Anothers)),
+    ] {
+        let mut world = World::new(Road::SendWithAlone).await;
+        let mut args = payment_of(1000, true, true);
+        args.options.as_mut().unwrap().no_send = Some(true);
+        let q = world.w.create_action(args, APP).await.unwrap();
+        let q = q.txid.unwrap().to_string();
+        world.names.insert(q.clone(), "Q".to_string());
+        world.plant(rows).await;
+        let mut args = payment_of(1000, false, true);
+        (args.outputs, args.labels) = (None, None);
+        let mut options = sending(&world.p, delayed);
+        options.send_with.as_mut().unwrap().push(q.parse().unwrap());
+        args.options = Some(options);
+        let answer = match world.w.create_action(args, APP).await {
+            Ok(made) => {
+                let entries = made.send_with_results.unwrap_or_default().into_iter();
+                let entries = entries.map(|e| format!("{} {:?}", e.txid, e.status));
+                entries.collect::<Vec<_>>().join(", ")
+            }
+            Err(e) => e.to_string(),
+        };
+        let answer = world.named(answer);
+        writeln!(
+            said,
+            "delayed {delayed}, P's rows {rows:?}: answers [{answer}]"
+        )
+        .unwrap();
+        writeln!(said, "  left: {}", world.left()).unwrap();
+        for txid in [&world.p, &q] {
+            let (word, request) = (
+                standing::word(&world.store, txid).await,
+                standing::request(&world.store, txid).await.unwrap(),
+            );
+            let name = world.name(txid);
+            writeln!(said, "  {name}: {word}, its request {request}").unwrap();
+        }
+        if delayed {
+            world.pass().await;
+            writeln!(said, "  after the pass, left: {}", world.left()).unwrap();
+        }
+    }
+    recorded("two sent together one with anothers bytes", &said);
+}
+
 /// Two tests a road: another's bytes, and none.
 macro_rules! roads {
     ($($road:ident: $wrong:ident, $missing:ident;)*) => {$(
