@@ -24,10 +24,10 @@ async fn test_beef_bfs_walk_discards_corrupt_stored_beef_and_falls_through() {
 
     // The child transaction that spends the parent
     // (simple tx spending output 0 of parent)
-    let child_txid = format!("{:0>64}", "child01");
+    let (child_raw_tx, child_txid) = child_of(parent_txid, 1);
 
     // Seed the corrupt stored BEEF on the child transaction
-    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &parent_raw_tx).await;
+    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &child_raw_tx).await;
 
     // Also seed the parent in proven_txs with a VALID proof
     // (this is the fallback path — individual tx lookup should find it)
@@ -332,17 +332,14 @@ async fn test_beef_bfs_walk_merges_valid_stored_beef() {
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
 
-    let parent_raw_tx = hex::decode(
-            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000"
-        ).unwrap();
     let parent_txid = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
 
     // Build valid stored BEEF
     let (valid_beef_bytes, _) = build_test_beef_with_bump(100, "");
 
-    let child_txid = format!("{:0>64}", "child02");
+    let (child_raw_tx, child_txid) = child_of(parent_txid, 2);
 
-    seed_tx_with_input_beef(&storage, &child_txid, &valid_beef_bytes, &parent_raw_tx).await;
+    seed_tx_with_input_beef(&storage, &child_txid, &valid_beef_bytes, &child_raw_tx).await;
 
     // AlwaysValidChainTracker accepts any root
     let tracker = AlwaysValidChainTracker::new(950000);
@@ -378,17 +375,14 @@ async fn test_beef_bfs_walk_no_tracker_skips_validation() {
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
 
-    let parent_raw_tx = hex::decode(
-            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000"
-        ).unwrap();
     let parent_txid = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
 
     // Corrupt BEEF — but no tracker, so it should still be merged
     let (corrupt_beef_bytes, _) = build_test_beef_with_bump(942926, "");
 
-    let child_txid = format!("{:0>64}", "child03");
+    let (child_raw_tx, child_txid) = child_of(parent_txid, 3);
 
-    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &parent_raw_tx).await;
+    seed_tx_with_input_beef(&storage, &child_txid, &corrupt_beef_bytes, &child_raw_tx).await;
 
     let mut beef = Beef::new();
     let mut pending_txids = vec![(child_txid.clone(), 0)];
@@ -498,4 +492,71 @@ async fn test_walk_keeps_the_closure_of_the_inputs_when_the_stored_beef_lacks_it
         !kept.contains(&stray),
         "a stored transaction outside the inputs' closure is pruned"
     );
+}
+
+/// A direct input that a stored bundle names by its txid beside its path is
+/// walked still, and carried with its bytes, in either order.
+#[tokio::test]
+async fn a_direct_input_a_stored_bundle_names_by_txid_is_carried_with_its_bytes() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("by-txid", "000000").await.unwrap();
+    storage.make_available().await.unwrap();
+    let (parent_raw, parent) = child_of(&"11".repeat(32), 1);
+    let (child_raw, child) = child_of(&parent, 1);
+    seed_proven_chain_tx(&storage, &parent, &parent_raw, 900_000).await;
+    let mut stored = Beef::new();
+    stored.merge_bump(synth_bump(900_000, &parent));
+    stored.merge_txid_only(crate::tid(&parent));
+    seed_tx_with_input_beef(&storage, &child, &stored.to_binary().unwrap(), &child_raw).await;
+    let tracker = bsv_rs::transaction::AlwaysValidChainTracker::new(950_000);
+    for roots in [[&child, &parent], [&parent, &child]] {
+        let mut beef = Beef::new();
+        let mut pending = roots.map(|txid| (txid.clone(), 0)).to_vec();
+        let mut conn = storage.pool().acquire().await.unwrap();
+        beef_bfs_walk(
+            &mut conn,
+            Some(storage.writer()),
+            &mut beef,
+            &mut pending,
+            &mut HashSet::new(),
+            None,
+            Some(&tracker as &dyn ChainTracker),
+        )
+        .await
+        .unwrap();
+        for txid in roots {
+            let entry = beef.find_txid(crate::tid(txid)).expect("a direct input");
+            assert!(entry.raw_tx().is_some(), "{roots:?}: {txid} has its bytes");
+        }
+    }
+}
+
+/// So is one whose own stored bundle names it so.
+#[tokio::test]
+async fn a_direct_input_its_own_bundle_names_by_txid_is_carried_with_its_bytes() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("own", "000000").await.unwrap();
+    storage.make_available().await.unwrap();
+    let (raw, txid) = child_of(&"11".repeat(32), 1);
+    let mut stored = Beef::new();
+    stored.merge_bump(synth_bump(900_000, &txid));
+    stored.merge_txid_only(crate::tid(&txid));
+    seed_tx_with_input_beef(&storage, &txid, &stored.to_binary().unwrap(), &raw).await;
+    let tracker = bsv_rs::transaction::AlwaysValidChainTracker::new(950_000);
+    let mut beef = Beef::new();
+    let mut conn = storage.pool().acquire().await.unwrap();
+    beef_bfs_walk(
+        &mut conn,
+        Some(storage.writer()),
+        &mut beef,
+        &mut vec![(txid.clone(), 0)],
+        &mut HashSet::new(),
+        None,
+        Some(&tracker as &dyn ChainTracker),
+    )
+    .await
+    .unwrap();
+    let entry = beef.find_txid(crate::tid(&txid)).expect("a direct input");
+    assert_eq!(entry.raw_tx(), Some(&raw[..]));
+    assert!(entry.bump_index().is_some());
 }

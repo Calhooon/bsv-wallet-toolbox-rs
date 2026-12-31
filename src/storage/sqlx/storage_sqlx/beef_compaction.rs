@@ -1,6 +1,7 @@
 use super::WriteOne;
 use super::{parse_input_txids, prune_beef_to_roots, Result, StorageSqlx};
 use crate::storage::sqlx::stored_rows::{get, readable};
+use crate::storage::sqlx::unread_bytes::bytes_of_on;
 
 impl StorageSqlx {
     pub(super) async fn compact_input_beefs_impl(&self) -> Result<u32> {
@@ -10,7 +11,7 @@ impl StorageSqlx {
         // Process in batches of 50 to avoid holding the connection too long.
         let rows = sqlx::query(
             r#"
-            SELECT proven_tx_req_id, input_beef, raw_tx
+            SELECT proven_tx_req_id, txid, input_beef, raw_tx
             FROM proven_tx_reqs
             WHERE status = 'completed'
               AND input_beef IS NOT NULL
@@ -27,13 +28,15 @@ impl StorageSqlx {
         }
 
         let mut compacted = 0u32;
-        let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = readable(&rows, |row| {
+        type Request = (i64, String, Vec<u8>, Option<Vec<u8>>);
+        let rows: Vec<Request> = readable(&rows, |row| {
             let id = get(row, "proven_tx_req_id")?;
-            Ok((id, get(row, "input_beef")?, get(row, "raw_tx")?))
+            let txid = get(row, "txid")?;
+            Ok((id, txid, get(row, "input_beef")?, get(row, "raw_tx")?))
         })?;
 
-        for (req_id, beef_bytes, raw_tx) in &rows {
-            let mut beef = match Beef::from_binary(beef_bytes) {
+        for (req_id, txid, beef_bytes, raw_tx) in rows {
+            let mut beef = match Beef::from_binary(&beef_bytes) {
                 Ok(b) => b,
                 Err(_) => continue,
             };
@@ -121,8 +124,13 @@ impl StorageSqlx {
             // (`Beef::trim_known_proven` is root-blind: it walks from whichever
             // transactions nothing else spends, which can drop an unproven input
             // that a proven sibling happens to descend from.)
+            // With no copy of its own bytes held, what it spends is not known
+            // and nothing is dropped.
+            let mut conn = self.pool().acquire().await?;
+            let raw_tx = bytes_of_on(&mut conn, &txid, raw_tx).await?;
+            drop(conn);
             if let Some(raw) = raw_tx {
-                if let Ok(roots) = parse_input_txids(raw) {
+                if let Ok(roots) = parse_input_txids(&raw) {
                     if let Err(e) = prune_beef_to_roots(&mut beef, &roots) {
                         tracing::warn!(
                             req_id,

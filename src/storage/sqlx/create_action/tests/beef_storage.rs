@@ -8,8 +8,9 @@ async fn test_get_tx_with_proof_from_proven_txs() {
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
 
-    let txid = "3333333333333333333333333333333333333333333333333333333333333333";
     let raw_tx = vec![1, 2, 3, 4, 5];
+    let txid = crate::proof_leaf::txid_of(&raw_tx);
+    let txid = txid.as_str();
     let merkle_path = vec![6, 7, 8, 9, 10];
 
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
@@ -32,8 +33,9 @@ async fn test_get_tx_with_proof_from_transactions() {
     let (user, _) = storage.find_or_insert_user("02abcd").await.unwrap();
 
     let now = Utc::now();
-    let txid = "4444444444444444444444444444444444444444444444444444444444444444";
     let raw_tx = vec![11, 12, 13, 14, 15];
+    let txid = crate::proof_leaf::txid_of(&raw_tx);
+    let txid = txid.as_str();
 
     sqlx::query(
             r#"
@@ -176,4 +178,71 @@ fn input_txids_are_read_only_from_one_whole_transaction() {
     }
     let whole = [header(1), input(&[0]), vec![0xff; 4], vec![0; 5]].concat();
     assert_eq!(parse_input_txids(&whole).unwrap(), ["11".repeat(32)]);
+}
+
+/// A proof row whose bytes are not the transaction's, a `failed` action, and a
+/// bundle that carries the transaction, kept with the action or its request:
+/// the proof outranks the word `failed`, but for a transaction of 64 bytes.
+#[tokio::test]
+async fn a_path_outranks_failed_by_the_length_of_the_bytes_whichever_row_keeps_them() {
+    for (len, given) in [(64, false), (65, true)] {
+        for table in ["transactions", "proven_tx_reqs"] {
+            let storage = StorageSqlx::in_memory().await.unwrap();
+            storage.migrate("failed", "000000").await.unwrap();
+            storage.make_available().await.unwrap();
+            let raw = crate::proof_leaf::tx_of_len(len, 0x42);
+            let txid = crate::proof_leaf::txid_of(&raw);
+            let mut bundle = Beef::new();
+            bundle.merge_raw_tx(raw, None).unwrap();
+            seed_proven_tx(&storage, &txid, &[1, 2, 3], &[6, 7]).await;
+            seed_tx_with_input_beef(&storage, &txid, &[], &[1, 2, 3]).await;
+            for sql in [
+                "UPDATE transactions SET status = 'failed', input_beef = NULL",
+                "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history, notify) \
+                 SELECT txid, 'invalid', x'', '{}', '{}' FROM transactions",
+            ] {
+                sqlx::query(sql).execute(storage.writer()).await.unwrap();
+            }
+            let keep = format!("UPDATE {table} SET input_beef = ?");
+            sqlx::query(sqlx::AssertSqlSafe(keep))
+                .bind(bundle.to_binary().unwrap())
+                .execute(storage.writer())
+                .await
+                .unwrap();
+            let mut conn = storage.pool().acquire().await.unwrap();
+            let read = get_tx_with_proof(&mut conn, &txid).await;
+            match read {
+                Ok(held) => assert!(given && held.is_some(), "{len} bytes, {table}"),
+                Err(Error::FailedAncestor { .. }) => assert!(!given, "{len} bytes, {table}"),
+                Err(other) => panic!("{len} bytes, {table}: {other}"),
+            }
+        }
+    }
+}
+
+/// The one read of a txid's bytes: no bytes are no transaction, whatever they
+/// hash to, and a txid finds its rows in either case, whichever of the two a
+/// row holds and whichever the caller passes.
+#[tokio::test]
+async fn the_bytes_of_a_txid_are_found_in_either_case_and_are_never_empty() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("case", "000000").await.unwrap();
+    storage.make_available().await.unwrap();
+    let mut conn = storage.pool().acquire().await.unwrap();
+    let nothing = crate::proof_leaf::txid_of(&[]);
+    let read = bytes_of_on(&mut conn, &nothing, Some(Vec::new())).await;
+    assert_eq!(read.unwrap(), None, "no bytes");
+
+    for (fill, upper_row) in [(0x42, false), (0x43, true)] {
+        let raw = crate::proof_leaf::tx_of_len(65, fill);
+        let lower = crate::proof_leaf::txid_of(&raw);
+        let upper = lower.to_uppercase();
+        assert_ne!(lower, upper);
+        let row = if upper_row { &upper } else { &lower };
+        seed_proven_tx(&storage, row, &raw, &[6, 7]).await;
+        for asked in [&lower, &upper] {
+            let read = bytes_of_on(&mut conn, asked, None).await.unwrap();
+            assert_eq!(read.as_ref(), Some(&raw), "{row} asked as {asked}");
+        }
+    }
 }

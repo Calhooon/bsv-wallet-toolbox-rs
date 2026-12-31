@@ -570,10 +570,10 @@ async fn a_fetched_transactions_inputs_are_recorded_whole_or_not_at_all() {
             .await
             .unwrap();
         }
-        let fetched = super::super::broadcast::try_network_fallback(Some(&storage), &txid)
-            .await
-            .unwrap();
-        assert_eq!(fetched.unwrap().raw_tx, raw);
+        let mut read = storage.pool().acquire().await.unwrap();
+        let fetched = try_network_fallback(&mut read, Some(&storage), &txid).await;
+        assert_eq!(fetched.unwrap().unwrap().raw_tx, raw);
+        drop(read);
 
         let mut c = storage.writer().acquire().await.unwrap();
         let (last, other, rows) = if refused {
