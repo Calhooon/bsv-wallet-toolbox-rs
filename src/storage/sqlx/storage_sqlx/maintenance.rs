@@ -12,6 +12,7 @@ use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,
 };
+use crate::services::WalletServices;
 use crate::storage::sqlx::stored_rows::counted;
 
 #[path = "ended_roots.rs"]
@@ -497,24 +498,27 @@ impl StorageSqlx {
         // asked of it, and only the change it made is withheld, until a
         // proof settles it. Which roots: `ended_roots`. Outside inputs are
         // released only on verification.
-        let roots = self.ended_roots().await?;
-        if !roots.is_empty() {
-            let mut retired = 0usize;
-            for (transaction_id, txid) in &roots {
-                if !self.root_is_over(txid).await? {
-                    continue;
-                }
-                let ended = self
-                    .retire_poisoned_descendants(services.as_deref(), *transaction_id)
-                    .await?;
-                retired = retired.saturating_add(usize::from(ended > 0));
-            }
-            if retired > 0 {
-                log.push_str(&format!(
-                    "Retired the unproven descendants of {} failed transactions\n",
-                    retired
-                ));
-            }
+        let retired = self.retire_what_stands_on_the_ended(services.as_deref());
+        let retired = retired.await;
+
+        // Check 5: an action no broadcaster was given that stands on a failed
+        // payment that is over, where check 4 came to none: by its bundle, and
+        // with no request of that payment asked for. Nothing signs or posts it
+        // (`over_failed`), so nothing else would end it. It is asked even
+        // where check 4 met a fault, which is the one answered after.
+        let unsent = self.end_unsent_over_failed(services.as_deref()).await;
+        let (retired, unsent) = (retired?, unsent?);
+        if retired > 0 {
+            log.push_str(&format!(
+                "Retired the unproven descendants of {} failed transactions\n",
+                retired
+            ));
+        }
+        if unsent > 0 {
+            let _ = writeln!(
+                log,
+                "Ended {unsent} unsent transactions built on a failed one"
+            );
         }
 
         if log.is_empty() {
@@ -522,6 +526,25 @@ impl StorageSqlx {
         }
 
         Ok(ReviewStatusResult { log })
+    }
+
+    /// Check 4 of the review: how many failed transactions had something ended
+    /// that was built on them.
+    async fn retire_what_stands_on_the_ended(
+        &self,
+        services: Option<&dyn WalletServices>,
+    ) -> Result<usize> {
+        let mut retired = 0usize;
+        for (transaction_id, txid) in &self.ended_roots().await? {
+            if !self.root_is_over(txid).await? {
+                continue;
+            }
+            let ended = self
+                .retire_poisoned_descendants(services, *transaction_id)
+                .await?;
+            retired = retired.saturating_add(usize::from(ended > 0));
+        }
+        Ok(retired)
     }
 
     pub(super) async fn purge_data_impl(&self, params: PurgeParams) -> Result<PurgeResults> {

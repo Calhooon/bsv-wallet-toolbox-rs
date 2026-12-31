@@ -185,10 +185,7 @@ impl World {
         let auth = AuthId::with_user_id(&identity, user.user_id);
         let (mut local, mut far) = (None, None);
         if door == Wallet {
-            let inner = Forwarding {
-                inner: store.clone(),
-                internalized: Arc::new(AtomicUsize::new(0)),
-            };
+            let inner = Forwarding::new(store.clone(), Arc::new(AtomicUsize::new(0)));
             far = Some(Wallet::new(Some(root), inner, services).await.unwrap());
         } else {
             local = Some(

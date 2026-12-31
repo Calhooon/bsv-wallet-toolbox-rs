@@ -286,6 +286,10 @@ impl Scene {
     /// The action `reference` of [`Self::starts_own`] or [`Self::starts_over`]
     /// signed: its txid.
     pub async fn signs_own(&self, reference: &str, no_send: bool) -> String {
+        self.tries_to_sign(reference, no_send).await.unwrap()
+    }
+
+    pub async fn tries_to_sign(&self, reference: &str, no_send: bool) -> Result<String, String> {
         let spend = SignActionSpend {
             unlocking_script: anyone_unlock().to_binary(),
             sequence_number: None,
@@ -299,8 +303,9 @@ impl Scene {
             reference: reference.into(),
             options: Some(options),
         };
-        let made = self.w.sign_action(args, APP).await.unwrap();
-        made.txid.unwrap().to_string()
+        let made = self.w.sign_action(args, APP).await;
+        made.map(|made| made.txid.unwrap().to_string())
+            .map_err(|e| e.to_string())
     }
 
     /// An action of the wallet that spends the coins the wallet offers and

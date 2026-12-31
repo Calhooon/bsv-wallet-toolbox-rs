@@ -298,7 +298,18 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
 
     let mut kept: Vec<usize> = needed.into_iter().collect();
     kept.sort_unstable();
+    rebuild_of(beef, kept)
+}
 
+/// Drops each path of `beef` that no entry names: a receiver asks the headers
+/// for the root of every path a bundle carries.
+pub(in crate::storage::sqlx) fn drop_unnamed_paths(beef: &mut Beef) -> Result<()> {
+    let all = (0..beef.txs().len()).collect();
+    rebuild_of(beef, all)
+}
+
+/// `beef` of its entries `kept`, in their order, and the paths these name.
+fn rebuild_of(beef: &mut Beef, kept: Vec<usize>) -> Result<()> {
     let mut bump_indices: Vec<usize> = kept
         .iter()
         .filter_map(|&i| beef.txs()[i].bump_index())

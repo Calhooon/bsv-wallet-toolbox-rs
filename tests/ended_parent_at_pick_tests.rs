@@ -97,24 +97,33 @@ async fn a_read_ahead_of_the_first_action_writes_nothing_and_counts_the_change()
     close(store).await;
 }
 
-/// A coin of C's that the action must spend is refused by name, as it is
-/// where the opening wrote the records.
+/// A coin of C's that the action must spend is refused by the payment it stands
+/// on, and the refusal writes nothing. Once an action that is made wrote the
+/// records, the refusal names the coin.
 #[tokio::test]
 async fn a_coin_of_it_that_must_be_spent_is_refused_by_name() {
     let file = owing(PROVEN).await;
     let store = file.opened_beside_a_writer().await;
+    let [_, p, ..] = names(&store).await;
     let w = wallet(&store).await;
-    let must = [OF_C];
-    let made = w.create_action_offering(at_once(1_000), APP, &[OF_C, OF_G], &must);
-    let refused = made.await.unwrap_err().to_string();
-    assert!(refused.contains("built on one that ended"), "{refused}");
-    assert_eq!(records(&store).await.len(), 2);
+    let before = rows(&store).await;
+    let refused = || async {
+        let made = w.create_action_offering(at_once(1_000), APP, &[OF_C, OF_G], &[OF_C]);
+        made.await.unwrap_err().to_string()
+    };
+    let said = refused().await;
+    assert!(said.contains(&format!("{p} is failed")), "{said}");
+    assert_eq!(rows(&store).await, before);
     assert_eq!(w.services().call_count("post_beef"), 0);
+    pay(&w, 1_000).await;
+    assert_eq!(records(&store).await.len(), 2);
+    let said = refused().await;
+    assert!(said.contains("built on one that ended"), "{said}");
     close(store).await;
 }
 
-/// Where the records cannot be written the action goes on as it did, none of
-/// them is left in part, and the next action writes them.
+/// Where the records cannot be written the action pays from the good coin, none
+/// of them is left in part, and the next action writes them.
 #[tokio::test]
 async fn a_fault_of_the_records_stops_no_action() {
     let (heard, _guard) = warnings::Warnings::heard();
@@ -129,6 +138,11 @@ async fn a_fault_of_the_records_stops_no_action() {
     let [_, _, _, g] = names(&store).await;
     let w = wallet(&store).await;
     let paid = pay(&w, 1_000).await;
+    let held = "SELECT DISTINCT txid FROM outputs WHERE spent_by = \
+                (SELECT transaction_id FROM transactions WHERE txid = ?)";
+    let held = sqlx::query_scalar(held).bind(&paid);
+    let held: Vec<String> = held.fetch_all(store.pool()).await.unwrap();
+    assert_eq!(held, [g.as_str()]);
     let said = heard.with(NOT_WRITTEN);
     assert!(said.len() == 1 && said[0].contains("planted"), "{said:?}");
     assert!(records(&store).await.is_empty());

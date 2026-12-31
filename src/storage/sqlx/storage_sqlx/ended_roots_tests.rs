@@ -169,15 +169,17 @@ async fn pausing(store: &StorageSqlx) {
     panic!("no pass was run");
 }
 
-/// Whether the next action runs the pass again: it writes what is missing.
-/// Where it runs none, the change nothing withholds now pays for it.
+/// Whether the next action runs the pass again: it writes what is missing. The
+/// good coin is free for it, for an action that is refused writes nothing.
 async fn runs_again(store: &StorageSqlx, other: &mut SqliteConnection) -> bool {
-    let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
-    sqlx::query(delete).execute(&mut *other).await.unwrap();
-    let paid = pays(store).await;
-    let again = !records(store).await.is_empty();
-    assert!(again || paid);
-    again
+    for sql in [
+        "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'",
+        "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE output_id = 8",
+    ] {
+        sqlx::query(sql).execute(&mut *other).await.unwrap();
+    }
+    assert!(pays(store).await);
+    !records(store).await.is_empty()
 }
 
 /// An action that waits for the writer behind the one whose pass runs finds it
@@ -210,7 +212,9 @@ async fn a_pass_that_failed_asks_for_none_after_a_whole_one() {
         pausing(&store).await;
         let mend = sqlx::query("DROP TRIGGER planted");
         mend.execute(&mut other).await.unwrap();
-        pays(&store).await;
+        // The pass of an action beside it, whose coin is not the one good one
+        // that the first holds.
+        assert!(store.record_what_was_left().await.unwrap());
         assert_eq!(records(&store).await.len(), 2);
     });
     assert!(!runs_again(&store, &mut other).await);

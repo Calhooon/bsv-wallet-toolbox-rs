@@ -302,6 +302,12 @@ pub struct StorageProcessActionResults {
     pub send_with_results: Option<Vec<SendWithResult>>,
     pub not_delayed_results: Option<Vec<ReviewActionResult>>,
     pub log: Option<String>,
+    /// The bundle of the action just signed, where the store cut the one it was
+    /// made with at a proof that came since: what is handed on and posted in
+    /// its place. `None`: that one stands. Never on the wire, so a remote store
+    /// says nothing of it.
+    #[serde(skip)]
+    pub input_beef: Option<Vec<u8>>,
 }
 
 /// The signer `createAction` runs inside its one write transaction

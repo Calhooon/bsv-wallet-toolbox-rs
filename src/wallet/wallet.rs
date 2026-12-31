@@ -393,10 +393,14 @@ impl LeftOut {
     /// The store's BEEF of a deferred action's inputs as its caller asked
     /// it; an empty one where there is none.
     fn of_inputs(&self, input_beef: Option<&[u8]>) -> Result<bsv_rs::transaction::Beef> {
-        let mut beef = match input_beef {
+        self.of_read(match input_beef {
             Some(bytes) if !bytes.is_empty() => bsv_rs::transaction::Beef::from_binary(bytes)?,
             _ => bsv_rs::transaction::Beef::new(),
-        };
+        })
+    }
+
+    /// [`Self::of_inputs`], of the BEEF as it was parsed.
+    fn of_read(&self, mut beef: bsv_rs::transaction::Beef) -> Result<bsv_rs::transaction::Beef> {
         if self.all {
             return Ok(bsv_rs::transaction::Beef::new());
         }
@@ -2730,12 +2734,22 @@ where
             }
         };
 
+        // The BEEF of its inputs, as it leaves: the one the action was made
+        // with, or what the store cut of it at a proof that came since.
+        let posts = !is_no_send && !is_delayed;
+        let cut = process_result.input_beef.take();
+        let input_beef = cut
+            .as_deref()
+            .or(pending_tx.input_beef.as_deref())
+            .filter(|bytes| !bytes.is_empty())
+            .map(bsv_rs::transaction::Beef::from_binary);
+
         // If not no_send and not delayed, broadcast the transaction
         // BUG-002/BUG-003 FIX: Update status AFTER broadcast attempt, not before
-        if !is_no_send && !is_delayed {
-            let broadcast_beef = if let Some(ref input_beef_bytes) = pending_tx.input_beef {
+        if posts {
+            let broadcast_beef = if let Some(ref read) = input_beef {
                 // Create a new BEEF that includes both the signed tx and its ancestors
-                match bsv_rs::transaction::Beef::from_binary(input_beef_bytes) {
+                match read.clone() {
                     Ok(mut broadcast_beef) => 'post: {
                         if let Err(e) = broadcast_beef.merge_raw_tx(signed_tx.clone(), None) {
                             break 'post Err(format!(
@@ -2841,8 +2855,11 @@ where
         // create_action's inline branch: the cached input_beef plus the signed
         // subject merged in.
         let atomic_tx = {
-            let input_beef = pending_tx.input_beef.as_deref();
-            let mut beef = left_out.of_inputs(input_beef).map_err(|e| {
+            let read = input_beef.unwrap_or_else(|| Ok(bsv_rs::transaction::Beef::new()));
+            let read = read
+                .map_err(Error::from)
+                .and_then(|beef| left_out.of_read(beef));
+            let mut beef = read.map_err(|e| {
                 internal_fault(format!(
                     "sign_action: failed to parse cached input_beef: {e}"
                 ))
