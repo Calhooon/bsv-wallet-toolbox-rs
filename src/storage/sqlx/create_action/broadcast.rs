@@ -9,7 +9,7 @@ use super::StorageSqlx;
 use crate::error::Result;
 use crate::proof_leaf::hashes_to;
 use crate::services::traits::{BlockHeader, WalletServices};
-use crate::storage::sqlx::proof_completion::{complete_stored_on, Completion};
+use crate::storage::sqlx::proof_completion::Completion;
 use crate::storage::sqlx::unread_bytes::right_on;
 use crate::storage::traits::WalletStorageReader;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
@@ -154,9 +154,9 @@ async fn fetch_and_store_merkle_path(
             return None;
         }
     };
-    let proven_tx_id = match stored {
-        StoreProofOutcome::Stored { proven_tx_id, .. }
-        | StoreProofOutcome::Unchanged { proven_tx_id } => proven_tx_id,
+    let completion = match stored {
+        StoreProofOutcome::Stored { completion, .. }
+        | StoreProofOutcome::Unchanged { completion, .. } => completion,
         StoreProofOutcome::Deferred {
             block_height,
             processed_height,
@@ -175,18 +175,14 @@ async fn fetch_and_store_merkle_path(
             return None;
         }
     };
-    let now = Utc::now();
 
-    // The completion `ingest_merkle_proof` makes, so a later monitor pass
-    // finds nothing to do. It runs in this one write: an error, or a stored
-    // row whose own path is not the one checked, rolls the whole write back
-    // (the proof is not stored) and the walk continues raw, as on any failed
-    // write here.
-    let completed = complete_stored_on(&mut wtx, txid, proven_tx_id, now).await;
-    if !matches!(completed, Ok(Completion::Completed | Completion::NoBytes)) {
+    // Kept, it is completed too, so a later monitor pass finds nothing to do.
+    // A stored row whose own path is not the one checked rolls the whole
+    // write back (the proof is not stored) and the walk continues raw, as on
+    // any failed write here.
+    if completion == Completion::NotTheOneChecked {
         tracing::warn!(
             txid = %txid,
-            completed = ?completed,
             marker = "fetched_proof_completion_failed",
             "beef walk: the fetched proof's completion failed; nothing stored, the raw-tx leg is walked"
         );

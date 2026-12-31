@@ -39,7 +39,7 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer;
 use super::post_record::PostStart;
-use super::proof_completion::{complete_stored_on, Completion};
+use super::proof_completion::Completion;
 use super::recovery_records;
 use super::storage_sqlx::{
     history_when_taken, store_validated_proof_on, InstanceNote, StoreProofOutcome,
@@ -185,7 +185,7 @@ pub async fn internalize_action_internal(
             .as_ref()
             .filter(|_| etx.status != TransactionStatus::Completed)
         {
-            proof_stored = take_proof(&mut tx, &txid, &raw_tx, vb).await?;
+            proof_stored = keep_proof(&mut tx, &txid, &raw_tx, vb).await?.is_some();
         }
         if !proof_stored {
             validate_merge_status(&etx.status)?;
@@ -473,7 +473,7 @@ pub async fn internalize_action_internal(
         // validated proof the LAG gate defers stores no row: the transaction
         // is then born 'unproven' with an 'unmined' request (below).
         let new_proven_tx_id = match validated_bump {
-            Some(ref vb) => insert_proven_tx_from_bump(&mut tx, &txid, &raw_tx, vb).await?,
+            Some(ref vb) => keep_proof(&mut tx, &txid, &raw_tx, vb).await?,
             None => None,
         };
         proof_stored = new_proven_tx_id.is_some();
@@ -1233,7 +1233,8 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 }
 
 /// Stores the `proven_txs` row for a ChainTracker-validated BUMP through the
-/// ONE proof-store funnel (`store_validated_proof_on`) and returns its
+/// ONE proof-store funnel (`store_validated_proof_on`), which completes every
+/// row of the txid and its request that are here, and returns its
 /// `proven_tx_id`, or `None` when the proof was DEFERRED above the proof LAG
 /// gate (the block's header has not stayed the chain tip for a full cycle,
 /// or no header has been processed yet). The caller then lands the
@@ -1251,7 +1252,7 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 ///
 /// Runs on the caller's connection so it commits atomically with the
 /// transaction row that links to it.
-async fn insert_proven_tx_from_bump(
+async fn keep_proof(
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
@@ -1272,8 +1273,15 @@ async fn insert_proven_tx_from_bump(
     )
     .await?
     {
-        StoreProofOutcome::Stored { proven_tx_id, .. }
-        | StoreProofOutcome::Unchanged { proven_tx_id } => Ok(Some(proven_tx_id)),
+        StoreProofOutcome::Stored {
+            proven_tx_id,
+            completion,
+            ..
+        }
+        | StoreProofOutcome::Unchanged {
+            proven_tx_id,
+            completion,
+        } => Ok((completion == Completion::Completed).then_some(proven_tx_id)),
         StoreProofOutcome::Deferred {
             block_height,
             processed_height,
@@ -1295,23 +1303,6 @@ async fn insert_proven_tx_from_bump(
             Ok(None)
         }
     }
-}
-
-/// Take the checked proof a transaction of the store is presented with, on
-/// the call's own write: the proof stored, every row of the txid and its
-/// request `completed`. Returns whether it is; one the proof gate defers
-/// is not.
-async fn take_proof(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    raw_tx: &[u8],
-    vb: &ValidatedBump,
-) -> Result<bool> {
-    let Some(id) = insert_proven_tx_from_bump(conn, txid, raw_tx, vb).await? else {
-        return Ok(false);
-    };
-    let completion = complete_stored_on(conn, txid, id, Utc::now()).await?;
-    Ok(completion == Completion::Completed)
 }
 
 /// A received payment presented again with a checked proof the proof gate

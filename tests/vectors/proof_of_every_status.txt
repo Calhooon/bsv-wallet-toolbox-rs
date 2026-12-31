@@ -74,12 +74,12 @@ nonfinal [doubleSpend]: T nonfinal/doubleSpend, change open and not counted, A T
 nonfinal [unfail]: T nonfinal/unfail, change open and not counted, A T
 nonfinal [unmined]: T completed/completed, change counted, A T, offered
 nonfinal [none]: T nonfinal/none, change open and not counted, A T
-unfail [nosend]: T unfail/nosend, change open and not counted, A T
-unfail [invalid]: T unfail/invalid, change open and not counted, A T
-unfail [doubleSpend]: T unfail/doubleSpend, change open and not counted, A T
-unfail [unfail]: T unfail/unfail, change open and not counted, A T
+unfail [nosend]: T unfail/nosend, change open and not counted, A free
+unfail [invalid]: T unfail/invalid, change open and not counted, A free
+unfail [doubleSpend]: T unfail/doubleSpend, change open and not counted, A free
+unfail [unfail]: T unfail/unfail, change open and not counted, A free
 unfail [unmined]: T completed/completed, change counted, A T, offered
-unfail [none]: T unfail/none, change open and not counted, A T
+unfail [none]: T unfail/none, change open and not counted, A free
 ## proof task, a later payment
 L unsigned [nosend]: T failed/nosend, change open and not counted, A L | L unsigned/none, change none, B L
     then T completed/completed, change counted, A T | L failed/none, change none, B free
@@ -116,7 +116,7 @@ L sending [unfail]: T failed/unfail, change open and not counted, A L | L sendin
 L sending [unmined]: T completed/completed, change counted, A L | L sending/unsent, change open and not counted, B L
     then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
 L sending [none]: T failed/none, change open and not counted, A L | L sending/unsent, change counted, B L
-    then T failed/none, change closed, A L | L failed/doubleSpend, change closed, B free
+    then T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free
 L unproven [nosend]: T failed/nosend, change open and not counted, A L | L unproven/unmined, change counted, B L
     then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
 L unproven [invalid]: T failed/invalid, change open and not counted, A L | L unproven/unmined, change counted, B L
@@ -128,7 +128,7 @@ L unproven [unfail]: T failed/unfail, change open and not counted, A L | L unpro
 L unproven [unmined]: T completed/completed, change counted, A L | L unproven/unmined, change open and not counted, B L
     then T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
 L unproven [none]: T failed/none, change open and not counted, A L | L unproven/unmined, change counted, B L
-    then T failed/none, change closed, A L | L failed/doubleSpend, change closed, B free
+    then T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free
 ## stream
 failed [nosend invalid doubleSpend unfail unmined]: T completed/completed, change counted, A T, offered
 failed [none]: T completed/none, change counted, A T, offered
@@ -215,8 +215,8 @@ nonfinal [nosend doubleSpend unfail unmined]: T completed/completed, change coun
 nonfinal [invalid]: T nonfinal/invalid, change open and not counted, A T
 nonfinal [none]: T nonfinal/none, change open and not counted, A T
 unfail [nosend doubleSpend unfail unmined]: T completed/completed, change counted, A T, offered
-unfail [invalid]: T unfail/invalid, change open and not counted, A T
-unfail [none]: T unfail/none, change open and not counted, A T
+unfail [invalid]: T unfail/invalid, change open and not counted, A free
+unfail [none]: T unfail/none, change open and not counted, A free
 ## two days, a later payment
 L unsigned [nosend invalid unfail unmined]: T completed/completed, change counted, A T | L failed/none, change none, B free
 L unsigned [doubleSpend]: T failed/doubleSpend, change closed, A T | L failed/none, change none, B free
@@ -224,6 +224,6 @@ L unsigned [none]: T failed/none, change closed, A free | L failed/none, change 
 L nosend [nosend invalid doubleSpend unfail unmined]: T completed/completed, change counted, A L | L nosend/nosend, change open and not counted, B L
 L nosend [none]: T failed/none, change closed, A L | L nosend/nosend, change counted, B L
 L sending [nosend invalid doubleSpend unfail unmined]: T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L sending [none]: T failed/none, change closed, A L | L failed/doubleSpend, change closed, B free
+L sending [none]: T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free
 L unproven [nosend invalid doubleSpend unfail unmined]: T completed/completed, change counted, A L | L failed/doubleSpend, change closed, B free
-L unproven [none]: T failed/none, change closed, A L | L failed/doubleSpend, change closed, B free
+L unproven [none]: T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free

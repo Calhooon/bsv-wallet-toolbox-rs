@@ -75,9 +75,10 @@ pub async fn scene() -> Scene {
 
 impl Scene {
     /// T's row reads `status` and its request `request`, with nothing else said
-    /// of either. One that failed has given A back, by its abort.
+    /// of either. One that failed, or that reads `unfail` after it did, has given
+    /// A back, by its abort.
     pub async fn reads(&self, status: &str, request: &str) {
-        if status == "failed" {
+        if matches!(status, "failed" | "unfail") {
             abort(&self.w, &self.t).await;
         }
         sqlx::query("UPDATE transactions SET status = ? WHERE txid = ?")

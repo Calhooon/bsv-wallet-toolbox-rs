@@ -13,7 +13,10 @@
 //! - LINKED: a row that is not `completed` links the proof row, beside no
 //!   request or one whose word no proof, send or unfail task asks
 //!   (`nosend`, `doubleSpend`, `notFound`, `invalid` beside a `failed` row);
-//!   or a row that reads `unproven` has no request at all, linked or not.
+//!   or a row that reads `unproven`, `failed` or `unfail` has no request at
+//!   all, linked or not (an earlier version left a `failed` one so when it
+//!   ended a later payment on its proof). A row that ended is completed only
+//!   on a block the proof gate has let through.
 //!
 //! Each proof is checked the way this line checks an unchecked stored proof
 //! everywhere (`proof_root_checks::check_unchecked_stored_proof_on`): the
@@ -57,7 +60,9 @@ use std::sync::Arc;
 use bsv_rs::transaction::{ChainTracker, MerklePath};
 
 use super::super::super::abort_recovery::note_request_on;
-use super::super::super::monitor_state::{read_review_cursor_on, write_review_cursor_on};
+use super::super::super::monitor_state::{
+    read_proof_gate_on, read_review_cursor_on, write_review_cursor_on,
+};
 use super::super::super::proof_completion::{complete_on_proof, CheckedProof, Completion};
 use super::super::super::proof_root_checks::{
     check_unchecked_stored_proof_on, confirm_held_root_on, ReadCheck,
@@ -91,7 +96,8 @@ const CANDIDATES: &str = "SELECT * FROM ( \
         AND EXISTS (SELECT 1 FROM transactions t \
                     WHERE t.txid = p.txid AND t.status <> 'completed' \
                       AND (t.proven_tx_id = p.proven_tx_id \
-                           OR (r.status IS NULL AND t.status = 'unproven'))) THEN 'linked' \
+                           OR (r.status IS NULL \
+                               AND t.status IN ('unproven', 'failed', 'unfail')))) THEN 'linked' \
        END AS kind \
      FROM proven_txs p LEFT JOIN proven_tx_reqs r ON r.txid = p.txid \
    ) WHERE kind IS NOT NULL";
@@ -293,6 +299,12 @@ impl StorageSqlx {
         let Some(proof) = CheckedProof::read_on(&mut tx, txid, read.proven_tx_id).await? else {
             return Ok(());
         };
+        // Nothing that ended is brought back on a block that has not aged; that
+        // its root was checked stands.
+        let ended = |(_, word): &(i64, String)| matches!(word.as_str(), "failed" | "unfail");
+        if read.rows.iter().any(ended) && read.height > read_proof_gate_on(&mut tx).await? {
+            return commit(tx).await;
+        }
         if complete_on_proof(&mut tx, &proof, now).await? == Completion::NoBytes {
             // That its root was checked stands.
             return commit(tx).await;

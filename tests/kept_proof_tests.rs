@@ -346,3 +346,74 @@ async fn internalize_action_takes_a_received_payment_that_failed_here() {
     assert_eq!(s.holder(&s.b).await, "free");
     assert_eq!(s.w.balance().await.unwrap().total, balance + 9500);
 }
+
+/// T failed and has no request; its later rival L is posted, refused by the
+/// network that names T, and ended on T's checked proof. The write that keeps
+/// that proof completes T: its change is counted, and A stays closed.
+#[tokio::test]
+async fn the_proof_that_ends_a_later_payment_completes_the_one_it_is_of() {
+    for status in ["failed", "unfail"] {
+        for word_of_l in ["sending", "unproven"] {
+            let mut s = scene().await;
+            s.store.set_services(s.net.clone());
+            s.reads(status, "none").await;
+            s.pay_later(word_of_l).await;
+            s.two_days().await;
+            assert_eq!(
+                s.read().await,
+                "T completed/none, change counted, A L | L failed/doubleSpend, change closed, B free",
+                "T {status}, L {word_of_l}"
+            );
+            assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]));
+        }
+    }
+}
+
+/// `internalizeAction` brings T with a checked proof where the store holds a
+/// request of it and no row: the write that keeps the proof ends the asking.
+#[tokio::test]
+async fn internalize_action_completes_a_request_that_was_there() {
+    for request_word in ["nosend", "invalid", "unmined"] {
+        let s = scene().await;
+        s.reads("failed", request_word).await;
+        for gone in [
+            "DELETE FROM tx_labels_map WHERE transaction_id = \
+             (SELECT transaction_id FROM transactions WHERE txid = ?)",
+            "DELETE FROM outputs WHERE transaction_id = \
+             (SELECT transaction_id FROM transactions WHERE txid = ?)",
+            "DELETE FROM transactions WHERE txid = ?",
+        ] {
+            sql(&s.store, gone, &s.t).await;
+        }
+        assert_eq!(s.internalized().await, "accepted");
+        assert_eq!(word(&s.store, &s.t).await, "completed");
+        assert_eq!(request(&s.store, &s.t).await.unwrap(), "completed");
+        assert_eq!(s.holder(&s.a).await, "T");
+    }
+}
+
+/// A store in which an earlier version ended L on T's proof and left T `failed`,
+/// with the proof beside it and no request: the next status review completes T.
+#[tokio::test]
+async fn the_review_completes_a_failed_payment_beside_its_proof() {
+    for status in ["failed", "unfail"] {
+        let s = scene().await;
+        s.reads(status, "none").await;
+        push(&s).await;
+        let undone =
+            "UPDATE transactions SET status = 'failed', proven_tx_id = NULL WHERE txid = ?";
+        sql(&s.store, undone, &s.t).await;
+        let closed = "UPDATE outputs SET spendable = 0 WHERE transaction_id = \
+                      (SELECT transaction_id FROM transactions WHERE txid = ?)";
+        sql(&s.store, closed, &s.t).await;
+        let free = "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE txid = ?";
+        sql(&s.store, free, &s.a).await;
+        let set = format!("UPDATE transactions SET status = '{status}' WHERE txid = ?");
+        let set = sqlx::query(sqlx::AssertSqlSafe(set)).bind(&s.t);
+        set.execute(s.store.writer()).await.unwrap();
+        MonitorStorage::review_status(&s.store).await.unwrap();
+        let read = s.read().await;
+        assert!(read.starts_with("T completed/none"), "{status}: {read}");
+        assert_eq!(s.holder(&s.a).await, "T", "{status}");
+    }
+}

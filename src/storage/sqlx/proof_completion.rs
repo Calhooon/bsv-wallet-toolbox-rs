@@ -99,7 +99,7 @@ impl CheckedProof {
 pub(crate) enum Completion {
     /// Its rows are completed.
     Completed,
-    /// Every row of it reads `failed` and the store holds no copy of it that
+    /// Every row of it failed and the store holds no copy of it that
     /// hashes to its txid: the proof is kept, and nothing else is written.
     NoBytes,
     /// The stored row is not the proof that was checked; nothing written.
@@ -152,7 +152,7 @@ pub(crate) async fn complete_on_proof(
         None => "1",
     };
     let rows: Vec<(i64, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT transaction_id, status = 'failed', {touched} AS touched FROM transactions \
+        "SELECT transaction_id, status IN ('failed', 'unfail'), {touched} AS touched FROM transactions \
          WHERE txid = +?3 ORDER BY transaction_id"
     )))
     .bind(coins)
@@ -184,7 +184,7 @@ pub(crate) async fn complete_on_proof(
             return Ok(Completion::NoBytes);
         }
         failed.clear();
-        rows = "WHERE txid = ? AND status <> 'failed'";
+        rows = "WHERE txid = ? AND status NOT IN ('failed', 'unfail')";
     }
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? {rows}"
