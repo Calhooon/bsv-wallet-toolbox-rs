@@ -80,6 +80,7 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
         status: "sending",
         raw_tx: Some(child_raw),
         input_beef: Some(input_beef.to_binary().unwrap()),
+        to_right: false,
     };
     let (emitted, _) = stored_post_beef(&post_storage, &[post]).await.unwrap();
     let mut received = Beef::from_binary(&emitted).unwrap();
@@ -164,6 +165,7 @@ async fn the_post_names_no_path_on_a_64_byte_ancestor() {
             status: "sending",
             raw_tx: Some(child),
             input_beef: Some(input_beef.to_binary().unwrap()),
+            to_right: false,
         };
         let (bytes, _) = stored_post_beef(&s, &[post]).await.unwrap();
         let posted = Beef::from_binary(&bytes).unwrap();

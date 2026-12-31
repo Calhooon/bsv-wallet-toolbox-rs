@@ -1,0 +1,12 @@
+### Fixed
+
+- **A post sends only bytes that hash to the txid it records (#977).** Every road that posts (the send-waiting task, `sendWith` alone or beside an action, a payment offered again, the announce of a lost proof, a host's own post) takes a transaction's bytes by the rule a bundle is built by: the copy that hashes to the txid, from whichever row holds one. So:
+  - Where a row holds the right copy, that one is posted, and it is written over the other bytes the rows held. A `sendWith` alone over a request that held others was refused with `txid mismatch`; it is sent.
+  - Where none does, nothing is posted for that txid and no post of it is recorded. The send-waiting task ends such a payment as it ends one whose bytes are no transaction: raised where a status source holds it, else `failed`, its request `invalid`, its coin kept from other payments until the chain is asked about it; and where a source cannot be asked it waits. `sent_standing` then reads that it ended and is not to be paid again. One with no bytes in any row waits, as before.
+  - `sendWith` answers `failed` for such a payment and writes nothing: it stays as it was, not sent, and may be aborted, which gives back its coin. Beside an action the action is posted without it. As before, a `sendWith` alone sends none of its payments where one is `failed`.
+  - `announce_lost_proof` refuses such a payment as not found, and records nothing.
+  - `host_post` refuses a bundle that names a payment this store holds and does not carry its bytes (`Error::ValidationError`, `a host's post is made for <txid>, whose bytes its bundle does not carry`): start no post there.
+  - A fetch of bytes for a transaction whose checked proof the store holds leaves no request: one asked, pass after pass, whether the transaction is mined.
+  - Where the headers refuse a coin's stored proof as a bundle is built, the bundle is built from what else the store holds, with a fresh proof where one was asked for and found. The first action over such a coin was refused as an ancestor not stored, and every one until the reorg task's pass where the proof had been checked before; and a listing's bundle was not whole.
+  - `StorageSqlx::get_proven_or_raw_tx`, and so `listActions` with inputs, finds the row of a txid spelled in capitals, or in small letters, whichever way it is asked.
+  - Not changed here: a sync or a received payment stores the bytes it brings beside a right copy as before.

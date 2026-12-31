@@ -812,7 +812,8 @@ impl super::StorageSqlx {
     /// (`WalletStorageProvider::host_post`): what the bundle carries whole is
     /// read from its bytes, as for every path here. The post is made for
     /// those of `txids` the wallet holds, read in the write of the start; one
-    /// it does not is only carried, the guard over it as its bytes leave.
+    /// it does not is only carried, the guard over it as its bytes leave. One
+    /// it holds and the bundle does not carry whole refuses the post.
     pub(super) async fn start_host_post(
         &self,
         beef: &[u8],
@@ -824,7 +825,8 @@ impl super::StorageSqlx {
             ));
         }
         let beef = bsv_rs::transaction::Beef::from_binary(beef)?;
-        let mut carried = super::recovery_records::carried_whole(&beef);
+        let whole = super::recovery_records::carried_whole(&beef);
+        let mut carried = whole.clone();
         let named: Vec<String> = txids.iter().map(|txid| txid.to_ascii_lowercase()).collect();
         for txid in &named {
             if !carried.contains(txid) {
@@ -837,6 +839,12 @@ impl super::StorageSqlx {
         let standings = standings_on(&mut tx, &named).await?.of.into_iter();
         let held = standings.filter(|(_, standing)| standing.rows > 0);
         let held: Vec<String> = held.map(|(txid, _)| txid).collect();
+        // Its words would be recorded of a transaction whose bytes never left.
+        if let Some(txid) = held.iter().find(|txid| !whole.contains(txid)) {
+            return Err(crate::Error::ValidationError(format!(
+                "a host's post is made for {txid}, whose bytes its bundle does not carry"
+            )));
+        }
         let start = self.start_post_on(&mut tx, own, &held, &carried).await?;
         self.mark_on(&mut tx, &start.or_failed_ancestor()?).await?;
         super::storage_sqlx::commit(tx).await?;
