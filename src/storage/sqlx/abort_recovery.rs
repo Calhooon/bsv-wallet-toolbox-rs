@@ -225,7 +225,8 @@ pub(crate) struct FailedRow {
     pub(crate) state: FailedState,
 }
 
-/// Every `failed` outgoing row of `txid` with its state, read on the
+/// Every `failed` outgoing row of `txid` with its state, and every one that
+/// reads `unfail`, which gave its coins back as a `failed` one did, read on the
 /// take's write. `outpoints` are the outpoints the txid's bytes spend.
 pub(crate) async fn failed_outgoing_rows(
     conn: &mut SqliteConnection,
@@ -234,7 +235,8 @@ pub(crate) async fn failed_outgoing_rows(
 ) -> Result<Vec<FailedRow>> {
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT transaction_id FROM transactions \
-         WHERE txid = ? AND status = 'failed' AND is_outgoing = 1 ORDER BY transaction_id",
+         WHERE txid = ? AND status IN ('failed', 'unfail') AND is_outgoing = 1 \
+         ORDER BY transaction_id",
     )
     .bind(txid)
     .fetch_all(&mut *conn)

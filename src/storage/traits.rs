@@ -1490,6 +1490,18 @@ pub struct HeaderTrackerState {
     pub ring: Vec<(u32, String)>,
 }
 
+/// Whether a monitor task whose last run the store keeps runs now, as
+/// [`MonitorStorage::claim_task_run`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskTurn {
+    /// The store keeps no last run: the task's host has its own schedule alone.
+    NotKept,
+    /// It runs now, and that is on record.
+    Taken,
+    /// It ran less than its interval ago, and is due after this long.
+    DueIn(Duration),
+}
+
 /// Storage operations used by the monitor daemon.
 ///
 /// This trait provides dedicated methods for background monitoring tasks.
@@ -1527,6 +1539,15 @@ pub trait MonitorStorage: WalletStorageProvider {
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
         let _ = state;
         Ok(())
+    }
+
+    /// Takes the next run of `task`, one that runs once in `every` however often
+    /// its host restarts and however many hosts there are: where its last run is
+    /// absent or that long ago, now is written as its last run, in the write
+    /// that reads it.
+    async fn claim_task_run(&self, task: &str, every: Duration) -> Result<TaskTurn> {
+        let _ = (task, every);
+        Ok(TaskTurn::NotKept)
     }
 
     /// Every stored proof anchored to `block_hash` (M19 R1: the reorg task's

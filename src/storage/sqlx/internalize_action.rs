@@ -39,6 +39,7 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer;
 use super::post_record::PostStart;
+use super::proof_completion::{complete_stored_on, Completion};
 use super::recovery_records;
 use super::storage_sqlx::{
     history_when_taken, store_validated_proof_on, InstanceNote, StoreProofOutcome,
@@ -171,9 +172,27 @@ pub async fn internalize_action_internal(
     let existing_tx = find_existing_transaction(&mut tx, user_id, &txid).await?;
     let is_merge = existing_tx.is_some();
 
-    // Validate existing transaction status if merging
+    // Whether a `proven_txs` row was actually WRITTEN for this transaction
+    // (a validated proof the LAG gate defers writes none): the status and
+    // the request below follow the row, never the claim.
+    let mut proof_stored = false;
+    let mut new_proven_tx_id = None;
+
+    // Merging: a checked proof completes the transaction, whatever it reads
+    // (`proof_completion`). With none, or one the gate defers, its status is
+    // asked.
     if let Some(ref etx) = existing_tx {
-        validate_merge_status(&etx.status)?;
+        if let Some(vb) = validated_bump
+            .as_ref()
+            .filter(|_| etx.status != TransactionStatus::Completed)
+        {
+            proof_stored = keep_proof(storage, &mut tx, &txid, &raw_tx, vb)
+                .await?
+                .is_some();
+        }
+        if !proof_stored {
+            validate_merge_status(&etx.status)?;
+        }
     }
 
     let is_refuted = competitor.as_ref().is_some_and(|c| c.standing.is_some());
@@ -326,10 +345,6 @@ pub async fn internalize_action_internal(
     // and never creating a req, so the tx was unreachable by every
     // proof-linking path forever (Calgooon/bsv-wallet-toolbox-rs#8).
     let has_proof = validated_bump.is_some();
-    // Whether a `proven_txs` row was actually WRITTEN for this transaction
-    // (a validated proof the LAG gate defers writes none): the status and
-    // the request below follow the row, never the claim.
-    let mut proof_stored = false;
     // Whether the door posts this presentation (DECISIONS 30, reading 11): a
     // new row of this user written held (no checked proof, no recorded
     // take), whatever request the store already holds for the txid.
@@ -369,71 +384,41 @@ pub async fn internalize_action_internal(
         // allocate_change_input), so the merged outputs would be permanently
         // unselectable — 'nosend' has no other retirement path.
         //
-        // With a VALIDATED BUMP: record the proven_txs row, promote tx ->
-        // 'completed' WITH `proven_tx_id` linked, and retire req 'nosend' ->
-        // 'completed' (also carrying `proven_tx_id`). TS parity:
-        // internalizeAction.ts:547-556 — `findOrInsertProvenTxFromBump` then
-        // `updateTransaction({ provenTxId, status: 'completed' })` and
-        // `req.provenTxId = proven.provenTxId; req.status = 'completed'`.
-        // Retiring the req to 'completed' takes it out of the CheckForProofs
-        // eligible set, so the proof MUST be linked here or it never will be.
-        // Without a validated BUMP (no BUMP at all, or one the ChainTracker
-        // would not confirm): promote tx -> 'unproven' and advance the req to
-        // 'unmined' (creating it if absent) so CheckForProofs owns it.
+        // With a stored proof every row and the request are completed above.
+        // Without one (no BUMP at all, one the ChainTracker would not
+        // confirm, or one the gate defers): promote tx -> 'unproven' and
+        // advance the req to 'unmined' (creating it if absent) so
+        // CheckForProofs owns it.
         //
-        // Other statuses are intentionally left alone ('sending' is owned by
-        // SendWaiting; 'unproven'/'completed' by CheckForProofs) — this
-        // mirrors the TS `wasNoSend` gate exactly.
-        if etx.status == TransactionStatus::NoSend {
-            let stored_proof = match validated_bump {
-                Some(ref vb) => insert_proven_tx_from_bump(&mut tx, &txid, &raw_tx, vb).await?,
-                None => None,
-            };
-            proof_stored = stored_proof.is_some();
-            if let Some(proven_tx_id) = stored_proof {
-                sqlx::query(
-                    "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?",
-                )
-                .bind(proven_tx_id)
-                .bind(now)
-                .bind(tx_id)
-                .execute(&mut *tx)
-                .await?;
+        // Other statuses are left alone ('sending' is owned by SendWaiting;
+        // 'unproven'/'completed' by CheckForProofs), as the TS `wasNoSend`
+        // gate leaves them.
+        if proof_stored {
+            // Completed.
+        } else if etx.status == TransactionStatus::NoSend {
+            sqlx::query(
+                "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
+            )
+            .bind(now)
+            .bind(tx_id)
+            .execute(&mut *tx)
+            .await?;
 
-                sqlx::query(
-                    "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ? AND status = 'nosend'",
-                )
-                .bind(proven_tx_id)
-                .bind(now)
-                .bind(&txid)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
-                )
-                .bind(now)
-                .bind(tx_id)
-                .execute(&mut *tx)
-                .await?;
+            let advanced = sqlx::query(
+                "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
+            )
+            .bind(now)
+            .bind(&txid)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
 
-                let advanced = sqlx::query(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
-                )
-                .bind(now)
-                .bind(&txid)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-
-                if advanced == 0 {
-                    // No 'nosend' req to advance. If a req exists in another
-                    // status its current owner keeps it (create is a no-op);
-                    // if none exists, create one as 'unmined' so
-                    // CheckForProofs tracks this now-broadcast txid.
-                    create_proven_tx_req(&mut tx, &txid, (&raw_tx, &args.tx, None), "unmined")
-                        .await?;
-                }
+            if advanced == 0 {
+                // No 'nosend' req to advance. If a req exists in another
+                // status its current owner keeps it (create is a no-op);
+                // if none exists, create one as 'unmined' so
+                // CheckForProofs tracks this now-broadcast txid.
+                create_proven_tx_req(&mut tx, &txid, (&raw_tx, &args.tx, None), "unmined").await?;
             }
         } else if !etx.is_outgoing
             && matches!(
@@ -441,12 +426,10 @@ pub async fn internalize_action_internal(
                 TransactionStatus::Sending | TransactionStatus::Unproven
             )
         {
-            // A received payment presented again with its checked proof: the
-            // proof is taken in this write, whatever word the payment stood
-            // on. The reference moves a `nosend` target alone
-            // (`storage/methods/internalizeAction.ts:547-556`).
-            if let Some(vb) = &validated_bump {
-                proof_stored = take_repeated_proof(&mut tx, &txid, &raw_tx, vb, now).await?;
+            // A received payment presented again with a checked proof the
+            // gate defers.
+            if has_proof {
+                hold_deferred_proof(&mut tx, &txid, now).await?;
             } else if etx.status == TransactionStatus::Sending {
                 // Answered by what is known now: a word on record that takes
                 // it lifts it in this write. Short of a node's word the
@@ -492,8 +475,8 @@ pub async fn internalize_action_internal(
         // (no window where a 'completed' tx has a NULL proven_tx_id). A
         // validated proof the LAG gate defers stores no row: the transaction
         // is then born 'unproven' with an 'unmined' request (below).
-        let new_proven_tx_id = match validated_bump {
-            Some(ref vb) => insert_proven_tx_from_bump(&mut tx, &txid, &raw_tx, vb).await?,
+        new_proven_tx_id = match validated_bump {
+            Some(ref vb) => keep_proof(storage, &mut tx, &txid, &raw_tx, vb).await?,
             None => None,
         };
         proof_stored = new_proven_tx_id.is_some();
@@ -800,6 +783,10 @@ pub async fn internalize_action_internal(
     super::beaten::withhold_on(&mut tx, &txid, &input_outpoints).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
+    if let (false, Some(proven_tx_id)) = (is_merge, new_proven_tx_id) {
+        // Born `completed`: what it beats ends in this write, now that it is here.
+        complete_stored_on(storage, &mut tx, &txid, proven_tx_id, Utc::now()).await?;
+    }
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.
@@ -1253,7 +1240,8 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 }
 
 /// Stores the `proven_txs` row for a ChainTracker-validated BUMP through the
-/// ONE proof-store funnel (`store_validated_proof_on`) and returns its
+/// ONE proof-store funnel (`store_validated_proof_on`), which completes every
+/// row of the txid and its request that are here, and returns its
 /// `proven_tx_id`, or `None` when the proof was DEFERRED above the proof LAG
 /// gate (the block's header has not stayed the chain tip for a full cycle,
 /// or no header has been processed yet). The caller then lands the
@@ -1271,13 +1259,15 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 ///
 /// Runs on the caller's connection so it commits atomically with the
 /// transaction row that links to it.
-async fn insert_proven_tx_from_bump(
+async fn keep_proof(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
     vb: &ValidatedBump,
 ) -> Result<Option<i64>> {
     match store_validated_proof_on(
+        storage,
         conn,
         &ValidatedProofRow {
             txid,
@@ -1292,8 +1282,15 @@ async fn insert_proven_tx_from_bump(
     )
     .await?
     {
-        StoreProofOutcome::Stored { proven_tx_id, .. }
-        | StoreProofOutcome::Unchanged { proven_tx_id } => Ok(Some(proven_tx_id)),
+        StoreProofOutcome::Stored {
+            proven_tx_id,
+            completion,
+            ..
+        }
+        | StoreProofOutcome::Unchanged {
+            proven_tx_id,
+            completion,
+        } => Ok(matches!(completion, Completion::Completed(_)).then_some(proven_tx_id)),
         StoreProofOutcome::Deferred {
             block_height,
             processed_height,
@@ -1317,38 +1314,15 @@ async fn insert_proven_tx_from_bump(
     }
 }
 
-/// Take the checked proof a received payment is presented again with, on the
-/// call's own write: the proof stored, every row of the txid `completed` with
-/// it linked and the request with them. Returns whether it is stored. One the
-/// proof gate defers is not: its root was checked all the same, so the payment
-/// is `unproven` and its request `unmined`, as a payment first presented with
-/// it is, and the proof pass stores the proof once the header has aged.
-async fn take_repeated_proof(
+/// A received payment presented again with a checked proof the proof gate
+/// defers: its root was checked all the same, so the payment is `unproven`
+/// and its request `unmined`, as a payment first presented with it is, and
+/// the proof pass stores the proof once the header has aged.
+async fn hold_deferred_proof(
     conn: &mut SqliteConnection,
     txid: &str,
-    raw_tx: &[u8],
-    vb: &ValidatedBump,
     now: chrono::DateTime<Utc>,
-) -> Result<bool> {
-    use super::proof_completion::{complete_on_proof, CheckedProof};
-    let checked = match insert_proven_tx_from_bump(conn, txid, raw_tx, vb).await? {
-        Some(id) => CheckedProof::read_on(conn, txid, id)
-            .await?
-            .map(|p| (id, p)),
-        None => None,
-    };
-    if let Some((proven_tx_id, proof)) = checked {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
-        )
-        .bind(proven_tx_id)
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *conn)
-        .await?;
-        complete_on_proof(conn, &proof, now).await?;
-        return Ok(true);
-    }
+) -> Result<()> {
     sqlx::query(
         "UPDATE transactions SET status = 'unproven', updated_at = ? \
          WHERE txid = ? AND is_outgoing = 0 AND status = 'sending'",
@@ -1366,8 +1340,7 @@ async fn take_repeated_proof(
     .bind(txid)
     .execute(&mut *conn)
     .await?;
-    record_deferred_proof(conn, txid).await?;
-    Ok(false)
+    record_deferred_proof(conn, txid).await
 }
 
 /// The word a checked proof the proof gate defers is until it is stored: a

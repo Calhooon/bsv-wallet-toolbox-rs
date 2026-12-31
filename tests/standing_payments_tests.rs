@@ -104,7 +104,7 @@ enum Back {
 
 /// X is given up, E takes its coin and is taken by the network, X comes back
 /// by each way: one of the two changes is offered. Until X is mined it is
-/// E's, which holds the coin; X mined, E's is worth nothing.
+/// E's, which holds the coin; X mined, E has ended.
 #[tokio::test]
 async fn every_way_back_is_recorded_beside_the_payment_that_holds_the_coin() {
     for back in [
@@ -157,13 +157,12 @@ async fn every_way_back_is_recorded_beside_the_payment_that_holds_the_coin() {
             }
             Back::Proof => mined(&store, &x).await,
         }
-        let stands = if back == Back::Proof {
-            "completed"
-        } else {
-            "unproven"
+        let (x_reads, e_reads) = match back {
+            Back::Proof => ("completed", "failed"),
+            _ => ("unproven", "unproven"),
         };
-        assert_eq!(word(&store, &x).await, stands, "{back:?}");
-        assert_eq!(word(&store, &e).await, "unproven", "{back:?}");
+        assert_eq!(word(&store, &x).await, x_reads, "{back:?}");
+        assert_eq!(word(&store, &e).await, e_reads, "{back:?}");
         assert_eq!(coin(&store, &fund).await, (false, Some(e.clone())));
         let offered = if back == Back::Proof { &x } else { &e };
         assert_eq!(listed(&w).await, only(&[offered]), "{back:?}");
@@ -266,8 +265,8 @@ async fn an_unsigned_child_ends_with_the_chain_that_frees_its_coin() {
 
 // ---- any two standing payments that share a coin
 
-/// X2 and Y are given up in turn and X1 holds the coin; then X2 is mined, or
-/// only seen. Then X2's block is gone.
+/// X2 and Y are given up in turn and X1, kept by its caller, holds the coin;
+/// then X2 is mined, or only seen. Then X2's block is gone.
 #[tokio::test]
 async fn of_three_on_one_coin_one_is_offered() {
     let (store, w, funds) = funded(1).await;
@@ -276,7 +275,6 @@ async fn of_three_on_one_coin_one_is_offered() {
     let y = pay(&w, 1100).await;
     abort(&w, &y).await;
     let x1 = pay(&w, 5000).await;
-    seen(&store, &x1).await;
     seen(&store, &x2).await;
     assert_eq!(coin(&store, &funds[0]).await, (false, Some(x1.clone())));
     assert_eq!(listed(&w).await, only(&[&x1]), "X1 holds the coin");
@@ -297,15 +295,15 @@ async fn of_three_on_one_coin_one_is_offered() {
     assert_eq!(listed(&w).await.len(), 1);
 }
 
-/// T is proven, a reorganisation takes its proof back, E holds the coin T
-/// spends: E's change is offered while both stand, T's once it is mined.
+/// T is proven, a reorganisation takes its proof back, E, kept by its caller,
+/// holds the coin T spends: E's change is offered while both stand, T's once
+/// it is mined.
 #[tokio::test]
 async fn a_reorganisation_hands_the_offer_back_to_the_holder() {
     let (store, w, funds) = funded(1).await;
     let t = pay(&w, 1000).await;
     abort(&w, &t).await;
     let e = pay(&w, 5000).await;
-    seen(&store, &e).await;
     mined(&store, &t).await;
     assert_eq!(listed(&w).await, only(&[&t]));
     MonitorStorage::demote_stale_proof(&store, &t)

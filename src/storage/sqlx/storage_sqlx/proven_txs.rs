@@ -5,6 +5,7 @@ use super::{
     commit, MerklePath, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor, ProvenTxReqStatus,
     Result, StorageSqlx, TxSynchronizedStatus,
 };
+use crate::storage::sqlx::proof_completion::{complete_stored_on, Completion};
 use crate::storage::sqlx::recovery_records;
 use crate::storage::sqlx::stored_rows::{get, readable, whole};
 use bsv_rs::transaction::ChainTracker;
@@ -30,9 +31,10 @@ pub(crate) fn bump_leaf_index(bump: &MerklePath, txid: &str) -> i64 {
 /// that writes a `proven_txs` row goes through it: `ingest_merkle_proof`
 /// (the webhook, the SSE stream, the relay drain, the polling fetch), the
 /// BEEF walk's own fetch in `create_action.rs`, and `internalize_action`'s
-/// BUMP. Callers keep their own request/transaction completion; the funnel
-/// owns the gate, the anchor comparison, the bytes, the `mined` memory and
-/// the root-check record. Every caller builds one only after its
+/// BUMP, and the proof of a rival a retire stands on. The funnel owns the
+/// gate, the anchor comparison, the bytes, the `mined` memory, the root-check
+/// record AND THE COMPLETION: no caller keeps a proof and leaves the
+/// transaction it is of as it was. Every caller builds one only after its
 /// ChainTracker answered `Ok(true)` for `checked_root` at `block_height`;
 /// a caller with no tracker never reaches the funnel (P0-1).
 pub(crate) struct ValidatedProofRow<'a> {
@@ -61,10 +63,17 @@ pub(crate) struct ValidatedProofRow<'a> {
 pub(crate) enum StoreProofOutcome {
     /// A row was written: new, or the stored anchor was replaced by this
     /// proof's block (`replaced`).
-    Stored { proven_tx_id: i64, replaced: bool },
+    Stored {
+        proven_tx_id: i64,
+        replaced: bool,
+        completion: Completion,
+    },
     /// The stored anchor already matched this proof (an empty stored block
     /// hash may have been filled).
-    Unchanged { proven_tx_id: i64 },
+    Unchanged {
+        proven_tx_id: i64,
+        completion: Completion,
+    },
     /// Above the proof LAG gate: nothing written, no attempt counted.
     Deferred {
         block_height: u32,
@@ -171,13 +180,18 @@ async fn record_deferred_check_on(
 /// THE proof-store funnel, on an open connection (inside the caller's
 /// transaction): the gate read on this same connection (one point read of
 /// the one-row `monitor_state` table), replace-on-differ, the no-raw guard,
-/// the empty-hash backfill, and the `mined` broadcast memory.
+/// the empty-hash backfill, the `mined` broadcast memory, and the completion of
+/// every row of the txid and its request (`proof_completion`), in the same
+/// write. The outcome says what the completion made of it, and a caller for
+/// whom a stored row that is not the proof checked
+/// ([`Completion::NotTheOneChecked`]) is no proof rolls the write back.
 ///
 /// A checked proof is itself the record that its transaction was posted. Where
 /// this write leaves the row with a root its check is not of (another root for
 /// the same block, or a root given that is not the one checked), the "yes" is
 /// written first, whatever the caller does next.
 pub(crate) async fn store_validated_proof_on(
+    storage: &StorageSqlx,
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
 ) -> Result<StoreProofOutcome> {
@@ -250,7 +264,7 @@ pub(crate) async fn store_validated_proof_on(
             get::<Vec<u8>>(row, "merkle_path")?,
         )),
     };
-    let outcome = match existing {
+    let (proven_tx_id, written) = match existing {
         // The same block, by a path that is this transaction's: one that
         // computes no root for the txid is replaced, or nothing would ever
         // complete on the row.
@@ -291,7 +305,7 @@ pub(crate) async fn store_validated_proof_on(
                     "store_validated_proof: the stored anchor already matches; nothing to write"
                 );
             }
-            StoreProofOutcome::Unchanged { proven_tx_id }
+            (proven_tx_id, Written::Nothing)
         }
         Some((proven_tx_id, stored_hash, stored_height, stored_root, _)) => {
             tracing::info!(
@@ -320,10 +334,7 @@ pub(crate) async fn store_validated_proof_on(
             .bind(proven_tx_id)
             .execute(&mut *conn)
             .await?;
-            StoreProofOutcome::Stored {
-                proven_tx_id,
-                replaced: true,
-            }
+            (proven_tx_id, Written::InPlace)
         }
         None => {
             // No row: `OR IGNORE` passes over a NULL in place of the bytes too.
@@ -354,25 +365,16 @@ pub(crate) async fn store_validated_proof_on(
             .fetch_optional(&mut *conn)
             .await?;
             match inserted {
-                Some((proven_tx_id,)) => StoreProofOutcome::Stored {
-                    proven_tx_id,
-                    replaced: false,
-                },
+                Some((proven_tx_id,)) => (proven_tx_id, Written::New),
                 None => return Ok(StoreProofOutcome::NoRawTx),
             }
         }
     };
     // Bytes this write gave the row: what they spend goes with them.
-    if let Some(copy) = copy.as_ref().filter(|copy| {
-        copy.heals_proof_row
-            || matches!(
-                outcome,
-                StoreProofOutcome::Stored {
-                    replaced: false,
-                    ..
-                }
-            )
-    }) {
+    if let Some(copy) = copy
+        .as_ref()
+        .filter(|copy| copy.heals_proof_row || written == Written::New)
+    {
         crate::storage::sqlx::recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx)
             .await?;
     }
@@ -401,7 +403,28 @@ pub(crate) async fn store_validated_proof_on(
     {
         tracing::debug!(txid = %p.txid, error = %e, "broadcast_seen: mined record skipped");
     }
-    Ok(outcome)
+    let completion = complete_stored_on(storage, conn, p.txid, proven_tx_id, now).await?;
+    Ok(match written {
+        Written::Nothing => StoreProofOutcome::Unchanged {
+            proven_tx_id,
+            completion,
+        },
+        Written::InPlace | Written::New => StoreProofOutcome::Stored {
+            proven_tx_id,
+            replaced: written == Written::InPlace,
+            completion,
+        },
+    })
+}
+
+/// What the funnel wrote of the proof row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Written {
+    /// The row stood with this anchor.
+    Nothing,
+    /// The row took another anchor.
+    InPlace,
+    New,
 }
 
 fn anchor_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProvenTxAnchor> {
@@ -578,6 +601,7 @@ impl StorageSqlx {
         // backfill, in one transaction with the record completion below.
         let mut tx = self.write_tx().await?;
         let stored = store_validated_proof_on(
+            self,
             &mut tx,
             &ValidatedProofRow {
                 txid,
@@ -591,7 +615,7 @@ impl StorageSqlx {
             },
         )
         .await?;
-        let proven_tx_id = match stored {
+        let completion = match stored {
             StoreProofOutcome::Deferred {
                 block_height,
                 processed_height,
@@ -627,35 +651,14 @@ impl StorageSqlx {
                     "proof for {txid} not stored: {PATH_PROVES_NOTHING}"
                 )));
             }
-            StoreProofOutcome::Stored { proven_tx_id, .. }
-            | StoreProofOutcome::Unchanged { proven_tx_id } => proven_tx_id,
+            // The request and every row of the txid completed and linked, a
+            // `failed` one included (`proof_completion`). A stored row whose
+            // own path is not the one checked (an unchanged anchor over
+            // another path) completes nothing.
+            StoreProofOutcome::Stored { completion, .. }
+            | StoreProofOutcome::Unchanged { completion, .. } => completion,
         };
-        let now = chrono::Utc::now();
-
-        // Update proven_tx_req to completed
-        sqlx::query(
-            r#"
-            UPDATE proven_tx_reqs
-            SET status = 'completed', proven_tx_id = ?, updated_at = ?
-            WHERE txid = ?
-            "#,
-        )
-        .bind(proven_tx_id)
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
-
-        // Every row of the txid completed and linked, a `failed` one
-        // included: its inputs marked spent by it, its outputs counted
-        // (`proof_completion`).
-        // The root was checked above and recorded by the funnel in this
-        // write; a stored row whose own path is not the one checked (an
-        // unchanged anchor over another path) completes nothing.
-        let Some(proof) =
-            super::super::proof_completion::CheckedProof::read_on(&mut tx, txid, proven_tx_id)
-                .await?
-        else {
+        if completion == Completion::NotTheOneChecked {
             tx.rollback().await?;
             tracing::warn!(
                 txid = %txid,
@@ -666,8 +669,7 @@ impl StorageSqlx {
             return Ok(ProofIngestOutcome::InvalidProof(format!(
                 "the stored proof of {txid} is not the one checked"
             )));
-        };
-        super::super::proof_completion::complete_on_proof(&mut tx, &proof, now).await?;
+        }
         let checked_root = computed_root.to_string();
         if let Some(roots) = pass {
             for owed in roots.owed_with(txid, &checked_root, block_height) {
@@ -677,6 +679,11 @@ impl StorageSqlx {
         commit(tx).await?;
         if let Some(roots) = pass {
             roots.wrote(txid, &checked_root, block_height);
+        }
+        if completion == Completion::NoBytes {
+            return Ok(ProofIngestOutcome::InvalidProof(format!(
+                "the proof of {txid} is kept and nothing is completed: no stored copy of the transaction hashes to its txid"
+            )));
         }
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {

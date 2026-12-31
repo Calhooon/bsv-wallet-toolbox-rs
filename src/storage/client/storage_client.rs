@@ -1372,6 +1372,15 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
         Ok(false)
     }
 
+    /// Not kept here: the host that keeps the store runs its own tasks.
+    async fn claim_task_run(
+        &self,
+        _task: &str,
+        _every: std::time::Duration,
+    ) -> Result<crate::storage::TaskTurn> {
+        Ok(crate::storage::TaskTurn::NotKept)
+    }
+
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
         self.rpc_call("synchronizeTransactionStatuses", vec![])
             .await

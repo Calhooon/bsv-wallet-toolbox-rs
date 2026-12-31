@@ -456,6 +456,7 @@ async fn a_proof_stored_over_a_checked_one_leaves_its_yes() {
             ),
         ] {
             store_validated_proof_on(
+                &storage,
                 &mut c,
                 &ValidatedProofRow {
                     txid: &txid,
