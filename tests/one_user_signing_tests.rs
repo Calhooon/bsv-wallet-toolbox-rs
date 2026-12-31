@@ -1407,6 +1407,10 @@ const NAMED: &[(&str, &str)] = &[
     (": its proof's block gone", PROOF_GONE),
     (": its proof's block gone", LAST_COPY),
     (": its proof refuted at the review", PROOF_GONE),
+    (
+        ": its proof refuted at the review",
+        "a payment that reads unfail is completed by its checked proof as one that failed",
+    ),
     (" proof found", NODE_WORD),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
