@@ -25,6 +25,7 @@ mod seed;
 #[path = "common/with_and_without.rs"]
 mod with_and_without;
 
+use std::future::Future;
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
@@ -524,6 +525,15 @@ async fn words(store: &StorageSqlx, txid: &str) -> String {
     )
 }
 
+/// What each of `scenes` reads, in their order. They run beside each other, on
+/// this one thread, each over a store of its own: a receipt that no node
+/// answers for waits out the services' whole wait for one, and so all of them
+/// wait it out once, not one after another.
+async fn side_by_side<T>(scenes: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+    // Boxed: a scene is a large future.
+    futures::future::join_all(scenes.map(Box::pin)).await
+}
+
 /// The lines read are those told, in order.
 fn told(read: &[String], told: &[&str]) {
     for line in read {
@@ -600,25 +610,27 @@ async fn scene_1_own_memory_alone_the_first_word_is_kept_beside_a_later_one_and_
 
 #[tokio::test]
 async fn scene_1_received_seen_is_kept_beside_a_later_word_and_the_coin_stays_offered() {
-    let mut read = Vec::new();
-    for first in [Seen, Accepted] {
+    let of = |first, later: Option<Later>| async move {
         let scene = Scene::new(Received, first).await;
-        read.push(format!("{first:?}: {}", scene.all().await));
-        for later in LATER {
-            let scene = Scene::new(Received, first).await;
-            scene.tell(A, later).await;
-            read.push(format!("{first:?}, {later:?}: {}", scene.all().await));
-            scene.reviews().await;
-            read.push(format!("  reviewed: {}", scene.all().await));
-            for status in ["unknown", "known"] {
-                let pass = scene.monitor_pass(status).await;
-                read.push(format!(
-                    "  a pass, sources say {status} ({pass}): {}",
-                    scene.all().await
-                ));
-            }
+        let Some(later) = later else {
+            return vec![format!("{first:?}: {}", scene.all().await)];
+        };
+        scene.tell(A, later).await;
+        let mut read = vec![format!("{first:?}, {later:?}: {}", scene.all().await)];
+        scene.reviews().await;
+        read.push(format!("  reviewed: {}", scene.all().await));
+        for status in ["unknown", "known"] {
+            let pass = scene.monitor_pass(status).await;
+            read.push(format!(
+                "  a pass, sources say {status} ({pass}): {}",
+                scene.all().await
+            ));
         }
-    }
+        read
+    };
+    let laters = || std::iter::once(None).chain(LATER.map(Some));
+    let scenes = [Seen, Accepted].map(|first| laters().map(move |later| of(first, later)));
+    let read = side_by_side(scenes.into_iter().flatten()).await.concat();
     told(&read, &[
         "Seen: [ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
         "Seen, Refusal: [ArcadeV2=rejected kept:ArcadeV2=seen] node 1 taken 1, unproven/unmined; balance 4500, offered",
@@ -737,21 +749,19 @@ fn answers(txid: &str) -> Vec<(&'static str, Answer)> {
 }
 
 async fn later_post(kind: Kind) -> Vec<String> {
-    let mut read = Vec::new();
-    for first in [Seen, Accepted] {
-        for i in 0..5 {
-            let scene = Scene::new(kind, first).await;
-            let (name, answer) = answers(&scene.txid).swap_remove(i);
-            let road = scene.posted_again(Some(answer), None).await;
-            let after = if kind == Received {
-                scene.all().await
-            } else {
-                format!("{}; {}", scene.words().await, scene.abort().await)
-            };
-            read.push(format!("{first:?}, {road}, {name}: {after}"));
-        }
-    }
-    read
+    let of = |first, i| async move {
+        let scene = Scene::new(kind, first).await;
+        let (name, answer) = answers(&scene.txid).swap_remove(i);
+        let road = scene.posted_again(Some(answer), None).await;
+        let after = if kind == Received {
+            scene.all().await
+        } else {
+            format!("{}; {}", scene.words().await, scene.abort().await)
+        };
+        format!("{first:?}, {road}, {name}: {after}")
+    };
+    let scenes = [Seen, Accepted].map(|first| (0..5).map(move |i| of(first, i)));
+    side_by_side(scenes.into_iter().flatten()).await
 }
 
 #[tokio::test]
@@ -860,27 +870,25 @@ async fn scene_2_the_read_of_a_payment_by_its_id_before_a_child_is_posted_keeps_
 // ---------------------------------------------------------------- scene 3
 
 async fn two_services(kind: Kind) -> Vec<String> {
-    let mut read = Vec::new();
-    for first in [Seen, Accepted] {
-        for later in LATER {
-            let scene = Scene::new(kind, first).await;
-            scene.tell(B, later).await;
-            let after = if kind == Received {
-                scene.all().await
-            } else {
-                format!("{}; {}", scene.words().await, scene.abort().await)
-            };
-            read.push(format!("{first:?}, {later:?} of B: {after}"));
-        }
+    let of = |first, later: Option<Later>| async move {
         let scene = Scene::new(kind, first).await;
-        let refusal = recorded(BITAILS, Says::Refuses, &scene.txid);
-        let road = scene.posted_again(None, Some(refusal)).await;
-        read.push(format!(
-            "{first:?}, {road}, B refuses: {}",
-            scene.words().await
-        ));
-    }
-    read
+        let Some(later) = later else {
+            let refusal = recorded(BITAILS, Says::Refuses, &scene.txid);
+            let road = scene.posted_again(None, Some(refusal)).await;
+            let words = scene.words().await;
+            return format!("{first:?}, {road}, B refuses: {words}");
+        };
+        scene.tell(B, later).await;
+        let after = if kind == Received {
+            scene.all().await
+        } else {
+            format!("{}; {}", scene.words().await, scene.abort().await)
+        };
+        format!("{first:?}, {later:?} of B: {after}")
+    };
+    let laters = || LATER.map(Some).into_iter().chain([None]);
+    let scenes = [Seen, Accepted].map(|first| laters().map(move |later| of(first, later)));
+    side_by_side(scenes.into_iter().flatten()).await
 }
 
 #[tokio::test]
