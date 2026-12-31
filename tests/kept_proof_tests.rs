@@ -20,7 +20,7 @@ mod standing;
 use std::sync::Arc;
 
 use bsv_rs::primitives::to_base64;
-use bsv_rs::transaction::Beef;
+use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError};
 use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::storage::{SentMay, SentState};
 use bsv_wallet_toolbox_rs::{
@@ -30,6 +30,8 @@ use bsv_wallet_toolbox_rs::{
 use mined_net::Mined;
 use mined_scene::{scene, Scene};
 use standing::*;
+
+type Answered<T> = std::result::Result<T, ChainTrackerError>;
 
 /// T failed, and its request reads `nosend`.
 async fn failed() -> Scene {
@@ -260,6 +262,56 @@ async fn the_write_that_completes_a_payment_ends_a_later_one_of_its_coin() {
         assert_eq!(s.holder(&s.b).await, "free", "{case}: L's other coin");
         assert_ne!(s.holder(&s.a).await, "free", "{case}: the coin T spends");
         assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]), "{case}");
+    }
+}
+
+/// L's own proof is checked and in the store when T's comes: its block has not
+/// aged, or it was kept and L is not completed yet. A block holds L too, so the
+/// write that completes T leaves L and its coins as they were.
+#[tokio::test]
+async fn a_later_payment_a_block_holds_is_not_ended_by_the_write_that_completes_another() {
+    for word_of_l in ["sending", "unproven"] {
+        for aged in [false, true] {
+            // Or it is the proof of what is built on L, which a payment is once
+            // L is taken.
+            for kept_by_l in [true, false] {
+                if !kept_by_l && word_of_l == "sending" {
+                    continue;
+                }
+                let case = format!("L {word_of_l}, aged {aged}, the proof L's own {kept_by_l}");
+                let mut s = failed().await;
+                s.pay_later(word_of_l).await;
+                let l = s.row_of_later().await.2.unwrap();
+                let proven = match kept_by_l {
+                    true => l.clone(),
+                    false => pay(&s.w, 3000).await,
+                };
+                let gate =
+                    |height| MonitorStorage::set_max_acceptable_proof_height(&s.store, height);
+                gate(if aged { HEIGHT + 9 } else { HEIGHT }).await.unwrap();
+                let paid = if kept_by_l { 12_000 } else { 3000 };
+                let taken = s.named_with_proof(&proven, paid, HEIGHT + 9).await;
+                assert_eq!(taken, "accepted", "{case}");
+                if aged {
+                    let undone =
+                        "UPDATE transactions SET status = 'unproven', proven_tx_id = NULL \
+                                  WHERE txid = ?";
+                    sql(&s.store, undone, &proven).await;
+                }
+                let before = s.read().await;
+                let (_, of_l) = before.split_once(" | ").unwrap();
+                assert!(matches!(push(&s).await, ProofIngestOutcome::Ingested(_)));
+                let after = s.read().await;
+                let (of_t, l_after) = after.split_once(" | ").unwrap();
+                assert!(
+                    of_t.starts_with("T completed/completed") && of_t.ends_with("A L"),
+                    "{case}: {of_t}"
+                );
+                let but_change = |read: &str| read.replace("open and not counted", "counted");
+                assert_eq!(but_change(l_after), but_change(of_l), "{case}");
+                assert_ne!(word(&s.store, &proven).await, "failed", "{case}");
+            }
+        }
     }
 }
 
@@ -499,5 +551,61 @@ async fn the_review_completes_a_failed_payment_beside_its_proof() {
         let read = s.read().await;
         assert!(read.starts_with("T completed/none"), "{status}: {read}");
         assert_eq!(s.holder(&s.a).await, "T", "{status}");
+    }
+}
+
+/// The headers know every root but this one.
+struct AllBut(String);
+
+#[async_trait::async_trait]
+impl ChainTracker for AllBut {
+    async fn is_valid_root_for_height(&self, root: &str, _: u32) -> Answered<bool> {
+        Ok(root != self.0)
+    }
+    async fn current_height(&self) -> Answered<u32> {
+        Ok(HEIGHT + 100)
+    }
+}
+
+/// T is completed and L's own proof waits for its block to age. The proof task
+/// settles the two at its next pass: it asks for T's proof again and has the
+/// headers check it. Where they hold it L ends on it; where they refute it L
+/// stands, and is completed on its own once its block has aged.
+#[tokio::test]
+async fn the_proof_task_settles_two_payments_of_one_coin_that_each_hold_a_proof() {
+    // T failed until its proof came, or was brought back before it.
+    for (word_of_t, t_is_mined) in [
+        ("failed", true),
+        ("failed", false),
+        ("unproven", true),
+        ("unproven", false),
+    ] {
+        let mut s = failed().await;
+        s.pay_later("unproven").await;
+        if word_of_t == "unproven" {
+            let back = "UPDATE transactions SET status = 'unproven' WHERE txid = ?";
+            sql(&s.store, back, &s.t).await;
+        }
+        let l = s.row_of_later().await.2.unwrap();
+        let gate = |height| MonitorStorage::set_max_acceptable_proof_height(&s.store, height);
+        gate(HEIGHT).await.unwrap();
+        s.named_with_proof(&l, 12_000, HEIGHT + 9).await;
+        push(&s).await;
+        let refuted = if t_is_mined { &l } else { &s.t };
+        let headers = Arc::new(AllBut(refuted.clone()));
+        s.store.set_chain_tracker(headers).await;
+        let of_l = (l.clone(), s.bytes_of(&l).await, HEIGHT + 9);
+        let net = Mined::with([(s.t.clone(), s.raw.clone(), HEIGHT), of_l]);
+        s.store.set_services(Arc::new(net));
+        s.store.synchronize_transaction_statuses().await.unwrap();
+        let first = word(&s.store, &l).await;
+        gate(HEIGHT + 9).await.unwrap();
+        s.store.synchronize_transaction_statuses().await.unwrap();
+        let then = word(&s.store, &l).await;
+        let expected = match t_is_mined {
+            true => ("failed", "failed"),
+            false => ("unproven", "completed"),
+        };
+        assert_eq!((first.as_str(), then.as_str()), expected, "T {word_of_t}");
     }
 }

@@ -23,9 +23,11 @@
 //!
 //! Another action of the wallet that spends one of its inputs has lost to the
 //! proof. One on its way (`unsigned`, `unprocessed`, `sending`, `unproven`) ends
-//! in the same write with what is built on it ([`end_what_it_beats_on`]); of any
-//! other, a `nosend` one among them, the proven txid is queued on its request as
-//! a competitor (`competitorsQueued`), and its caller aborts it.
+//! in the same write with what is built on it ([`end_what_it_beats_on`]), but
+//! where a block holds that one too, on its own checked proof
+//! ([`held_by_a_block_on`]). Of any other, a `nosend` one among them, the proven
+//! txid is queued on its request as a competitor (`competitorsQueued`): the
+//! caller of a `nosend` one aborts it, and the proof pass asks about the rest.
 //!
 //! Every completion, a `failed` row or none, then tells `contested_change`
 //! (`record_standing_on`): the change of whatever shares a coin with it is
@@ -37,6 +39,8 @@
 //! proof is kept ([`Completion::NoBytes`]: no row, no coin and no request
 //! moves). A row that did not fail holds its coins already: the proof alone
 //! completes it, whatever bytes are held.
+
+use std::collections::HashSet;
 
 use sqlx::SqliteConnection;
 
@@ -255,9 +259,10 @@ pub(crate) async fn complete_on_proof(
 /// stay locked and the locked-input re-check takes them up at its next pass.
 ///
 /// Left as it is: one its caller keeps (`nosend`, `nonfinal`), whose abort is
-/// theirs; a received one, which `beaten.rs` ends; one the chain shows; and
-/// all of them on a block the proof gate has not let through. Answers the
-/// txids of those ended.
+/// theirs; a received one, which `beaten.rs` ends; one a block holds too
+/// ([`held_by_a_block_on`]), the proof queued on its request for the proof pass
+/// to ask about; and all of them on a block the proof gate has not let
+/// through. Answers the txids of those ended.
 async fn end_what_it_beats_on(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
@@ -276,13 +281,18 @@ async fn end_what_it_beats_on(
     let Some(coins) = coins else {
         return Ok(Vec::new());
     };
-    let mut beaten = super::spends::on_their_way_at(conn, &coins, txid).await?;
+    let beaten = super::spends::on_their_way_at(conn, &coins, txid).await?;
     if beaten.is_empty() || proof.height > super::monitor_state::read_proof_gate_on(conn).await? {
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = beaten.iter().map(|(id, _)| *id).collect();
-    let mined = super::contested_change::shown_mined_on(conn, &ids).await?;
-    beaten.retain(|(id, _)| !mined.contains(id));
+    let mined = held_by_a_block_on(conn, &ids).await?;
+    let (left, beaten): (Vec<_>, Vec<_>) =
+        beaten.into_iter().partition(|(id, _)| mined.contains(id));
+    // The next proof pass asks which of the two the headers hold.
+    for left in left.iter().filter_map(|(_, txid)| txid.as_ref()) {
+        queue_competitor_on(conn, left, txid).await?;
+    }
     let ids: Vec<i64> = beaten.iter().map(|(id, _)| *id).collect();
     let mut txids: Vec<String> = beaten.into_iter().filter_map(|(_, txid)| txid).collect();
     txids.sort();
@@ -311,6 +321,27 @@ async fn end_what_it_beats_on(
         "a checked proof completes a payment: each later one that spends a coin of it ends in the same write"
     );
     Ok(txids)
+}
+
+/// Which of `ids` a block holds, on a proof this store checked of it or of
+/// something built on it: completed, or kept and not completed yet, or waiting
+/// for its block to age (`beaten::proof_checked`). Two proofs of one coin cannot
+/// both stand: the headers take one of them back, and no write that has asked
+/// them nothing ends a payment for it.
+async fn held_by_a_block_on(conn: &mut SqliteConnection, ids: &[i64]) -> Result<HashSet<i64>> {
+    let line = super::spends::built_on(conn, ids).await?;
+    let members: Vec<i64> = line.members.keys().copied().collect();
+    let sql = format!(
+        "SELECT t.transaction_id FROM json_each(?) m \
+           CROSS JOIN transactions t ON t.transaction_id = m.value \
+         WHERE t.txid IS NOT NULL AND {}",
+        super::beaten::proof_checked("t.txid")
+    );
+    let checked: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(serde_json::to_string(&members)?)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(line.with_what_it_is_built_on(line.shown().into_iter().chain(checked)))
 }
 
 /// Every other transaction the store records as spending one of `txid`'s

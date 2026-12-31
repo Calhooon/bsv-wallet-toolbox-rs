@@ -169,14 +169,39 @@ impl Scene {
     }
 
     /// T named in `beef`; the answer in a word or two.
-    pub async fn internalized_by(&self, mut beef: Beef) -> String {
-        let tx = Transaction::from_binary(&self.raw).unwrap();
-        let mut paid = tx.outputs().iter();
-        let vout = paid.position(|out| out.satoshis == Some(1000)).unwrap();
+    pub async fn internalized_by(&self, beef: Beef) -> String {
+        self.named_in(beef, &self.t, 1000).await
+    }
+
+    /// The bytes the store holds of `txid`.
+    pub async fn bytes_of(&self, txid: &str) -> Vec<u8> {
+        sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap()
+    }
+
+    /// The payment `txid` named with its proof in the block at `height`.
+    pub async fn named_with_proof(&self, txid: &str, paid: u64, height: u32) -> String {
+        let mut beef = Beef::new();
+        let bump = beef.merge_bump(mined_net::path(txid, height));
+        beef.merge_raw_tx(self.bytes_of(txid).await, Some(bump))
+            .unwrap();
+        self.named_in(beef, txid, paid).await
+    }
+
+    /// The output of `paid` satoshis of `txid` named in `beef`.
+    async fn named_in(&self, mut beef: Beef, txid: &str, paid: u64) -> String {
+        let txid = bsv_rs::Txid::from_hex(txid).unwrap();
+        let atomic = beef.to_binary_atomic(txid).unwrap();
+        let entry = beef.txs().iter().find(|tx| tx.txid() == txid);
+        let raw = entry.unwrap().raw_tx().unwrap();
+        let tx = Transaction::from_binary(raw).unwrap();
+        let mut outputs = tx.outputs().iter();
+        let vout = outputs.position(|out| out.satoshis == Some(paid)).unwrap();
         let args = InternalizeActionArgs {
-            tx: beef
-                .to_binary_atomic(bsv_rs::Txid::from_hex(&self.t).unwrap())
-                .unwrap(),
+            tx: atomic,
             outputs: vec![InternalizeOutput {
                 output_index: vout as u32,
                 protocol: "basket insertion".into(),
