@@ -203,7 +203,8 @@ pub(crate) fn migration_error(name: &str, err: &sqlx::Error, statement: &str) ->
 /// Keep the word that the row of `(txid, provider)` holds, which says that the
 /// service has the transaction and is about to be written over, with the time
 /// it was heard. Of two kept in turn the one that says more stands, and of two
-/// that say the same the first.
+/// that say the same the first; one that does not say so (a build that knows no
+/// kept rows marked it `rejected`) gives way to both.
 async fn keep_word_on(conn: &mut SqliteConnection, txid: &str, provider: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
@@ -211,7 +212,7 @@ async fn keep_word_on(conn: &mut SqliteConnection, txid: &str, provider: &str) -
          WHERE txid = ?1 AND provider = ?2 \
          ON CONFLICT(txid, provider) DO UPDATE SET \
          status = excluded.status, seen_at = excluded.seen_at \
-         WHERE broadcast_seen.status = 'accepted' AND excluded.status = 'seen'",
+         WHERE broadcast_seen.status NOT IN ('seen', 'mined', excluded.status)",
     )
     .bind(txid)
     .bind(provider)
@@ -1251,5 +1252,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    /// A build that knows no kept rows marked every row of the payment
+    /// `rejected`, the kept one too. What the service says from then on is
+    /// kept as if no word had been.
+    #[tokio::test]
+    async fn a_word_is_kept_over_a_kept_row_that_does_not_say_held() {
+        let kept = format!("{KEPT_WORD}{PROVIDER_ARCADE_V2}");
+        for (first, holds) in [("seen", true), ("accepted", false)] {
+            for left in ["rejected", "unknown", "doubleSpend", "handed"] {
+                let storage = migrated_in_memory().await;
+                let txid = "af".repeat(32);
+                for provider in [PROVIDER_ARCADE_V2, &kept] {
+                    let row =
+                        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, ?, ?)";
+                    let row = sqlx::query(row).bind(&txid).bind(provider).bind(left);
+                    row.execute(storage.writer()).await.unwrap();
+                }
+                // A bare `accepted` lifts no negative word (the ladder).
+                if first == "accepted" {
+                    sqlx::query("UPDATE broadcast_seen SET status = 'accepted' WHERE provider = ?")
+                        .bind(PROVIDER_ARCADE_V2)
+                        .execute(storage.writer())
+                        .await
+                        .unwrap();
+                }
+                for word in [first, "rejected"] {
+                    let told = storage.record_broadcast_status(&txid, PROVIDER_ARCADE_V2, word);
+                    told.await.unwrap();
+                }
+                let case = format!("{first} over {left}");
+                assert_eq!(row_of(&storage, &txid, &kept).await.0, first, "{case}");
+                let mut conn = storage.pool().acquire().await.unwrap();
+                let word = super::super::abort_action::stored_accepting_word(&mut conn, &txid);
+                assert!(word.await.unwrap().is_some(), "{case}: the hold stands");
+                let node = super::super::held_receipts::a_node_holds(&mut conn, &txid).await;
+                assert_eq!(node.unwrap(), holds, "{case}");
+            }
+        }
     }
 }
