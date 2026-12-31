@@ -39,7 +39,7 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer;
 use super::post_record::PostStart;
-use super::proof_completion::Completion;
+use super::proof_completion::{complete_stored_on, Completion};
 use super::recovery_records;
 use super::storage_sqlx::{
     history_when_taken, store_validated_proof_on, InstanceNote, StoreProofOutcome,
@@ -176,6 +176,7 @@ pub async fn internalize_action_internal(
     // (a validated proof the LAG gate defers writes none): the status and
     // the request below follow the row, never the claim.
     let mut proof_stored = false;
+    let mut new_proven_tx_id = None;
 
     // Merging: a checked proof completes the transaction, whatever it reads
     // (`proof_completion`). With none, or one the gate defers, its status is
@@ -185,7 +186,9 @@ pub async fn internalize_action_internal(
             .as_ref()
             .filter(|_| etx.status != TransactionStatus::Completed)
         {
-            proof_stored = keep_proof(&mut tx, &txid, &raw_tx, vb).await?.is_some();
+            proof_stored = keep_proof(storage, &mut tx, &txid, &raw_tx, vb)
+                .await?
+                .is_some();
         }
         if !proof_stored {
             validate_merge_status(&etx.status)?;
@@ -472,8 +475,8 @@ pub async fn internalize_action_internal(
         // (no window where a 'completed' tx has a NULL proven_tx_id). A
         // validated proof the LAG gate defers stores no row: the transaction
         // is then born 'unproven' with an 'unmined' request (below).
-        let new_proven_tx_id = match validated_bump {
-            Some(ref vb) => keep_proof(&mut tx, &txid, &raw_tx, vb).await?,
+        new_proven_tx_id = match validated_bump {
+            Some(ref vb) => keep_proof(storage, &mut tx, &txid, &raw_tx, vb).await?,
             None => None,
         };
         proof_stored = new_proven_tx_id.is_some();
@@ -780,6 +783,10 @@ pub async fn internalize_action_internal(
     super::beaten::withhold_on(&mut tx, &txid, &input_outpoints).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
+    if let (false, Some(proven_tx_id)) = (is_merge, new_proven_tx_id) {
+        // Born `completed`: what it beats ends in this write, now that it is here.
+        complete_stored_on(storage, &mut tx, &txid, proven_tx_id, Utc::now()).await?;
+    }
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.
@@ -1253,12 +1260,14 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 /// Runs on the caller's connection so it commits atomically with the
 /// transaction row that links to it.
 async fn keep_proof(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
     vb: &ValidatedBump,
 ) -> Result<Option<i64>> {
     match store_validated_proof_on(
+        storage,
         conn,
         &ValidatedProofRow {
             txid,

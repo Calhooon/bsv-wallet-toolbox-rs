@@ -20,6 +20,8 @@ pub struct Mined {
     mined: HashMap<String, (Vec<u8>, u32)>,
     /// The txids whose merkle path was asked for, in order.
     asked: Mutex<Vec<String>>,
+    /// The txids of each bundle posted.
+    posted: Mutex<Vec<String>>,
 }
 
 /// The one-leaf path of `txid` at `height`, whose root is the txid.
@@ -56,6 +58,12 @@ impl Mined {
     pub fn asked(&self, txid: &str) -> usize {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|held| *held == txid).count()
+    }
+
+    /// How often `txid` was in a bundle that was posted.
+    pub fn posted(&self, txid: &str) -> usize {
+        let posted = self.posted.lock().unwrap();
+        posted.iter().filter(|held| *held == txid).count()
     }
 
     /// The mined transaction that spends `coin`.
@@ -116,6 +124,7 @@ impl WalletServices for Mined {
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
         let bundle = Beef::from_binary(beef).unwrap();
         for entry in bundle.txs() {
+            self.posted.lock().unwrap().push(entry.txid().to_string());
             let Some(raw) = entry.raw_tx() else { continue };
             for coin in spent_by(raw) {
                 let holder = self.holder(&coin);

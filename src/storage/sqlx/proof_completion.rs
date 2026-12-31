@@ -41,6 +41,7 @@
 
 use sqlx::SqliteConnection;
 
+use super::storage_sqlx::StorageSqlx;
 use crate::Result;
 
 /// A stored proof whose root this store checked: the `proven_txs` row
@@ -52,6 +53,7 @@ use crate::Result;
 pub(crate) struct CheckedProof {
     txid: String,
     proven_tx_id: i64,
+    height: u32,
     /// The bytes the row holds.
     raw_tx: Vec<u8>,
 }
@@ -89,6 +91,7 @@ impl CheckedProof {
         Ok(checked.then(|| Self {
             txid: txid.to_string(),
             proven_tx_id,
+            height: path.block_height,
             raw_tx,
         }))
     }
@@ -109,6 +112,7 @@ pub(crate) enum Completion {
 /// THE ONE COMPLETION OF A PROOF A CALLER HAS CHECKED AND STORED, on its
 /// write: every row of `txid` and its request, whatever they read.
 pub(crate) async fn complete_stored_on(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     txid: &str,
     proven_tx_id: i64,
@@ -117,7 +121,7 @@ pub(crate) async fn complete_stored_on(
     let Some(proof) = CheckedProof::read_on(conn, txid, proven_tx_id).await? else {
         return Ok(Completion::NotTheOneChecked);
     };
-    let completion = complete_on_proof(conn, &proof, now).await?;
+    let completion = complete_on_proof(storage, conn, &proof, now).await?;
     if completion == Completion::Completed {
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
@@ -135,6 +139,7 @@ pub(crate) async fn complete_stored_on(
 /// module): every row of the proof's txid `completed` with the proof
 /// linked, a `failed` one where the store holds the transaction's own bytes.
 pub(crate) async fn complete_on_proof(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     proof: &CheckedProof,
     now: chrono::DateTime<chrono::Utc>,
@@ -155,7 +160,7 @@ pub(crate) async fn complete_on_proof(
         "SELECT transaction_id, status IN ('failed', 'unfail'), {touched} AS touched FROM transactions \
          WHERE txid = +?3 ORDER BY transaction_id"
     )))
-    .bind(coins)
+    .bind(coins.as_deref())
     .bind(txid.to_ascii_lowercase())
     .bind(txid)
     .fetch_all(&mut *conn)
@@ -196,19 +201,19 @@ pub(crate) async fn complete_on_proof(
     .await?;
     if failed.is_empty() {
         if touched {
+            end_what_it_beats_on(storage, conn, proof, coins, now).await?;
             super::contested_change::record_standing_on(conn, txid, now).await?;
         }
         return Ok(Completion::Completed);
     }
     super::end_record::brought_back_on(conn, &failed, now).await?;
     let marked = super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
-    let losers = if marked {
-        losers_of(conn, txid).await?
-    } else {
-        Vec::new()
-    };
-    for loser in &losers {
-        queue_competitor_on(conn, loser, txid).await?;
+    let mut losers = end_what_it_beats_on(storage, conn, proof, coins, now).await?;
+    if marked {
+        for loser in losers_of(conn, txid).await? {
+            queue_competitor_on(conn, &loser, txid).await?;
+            losers.push(loser);
+        }
     }
     for transaction_id in &failed {
         super::abort_recovery::open_own_outputs(conn, *transaction_id, None, now).await?;
@@ -234,6 +239,76 @@ pub(crate) async fn complete_on_proof(
         "a checked proof completes a failed row: its inputs marked spent by it, its outputs counted"
     );
     Ok(Completion::Completed)
+}
+
+/// WHAT THE COMPLETION BEATS, ended in the same write: every action of the
+/// wallet that spends a coin the proven transaction spends, `unsigned`,
+/// `unprocessed`, `sending` or `unproven`, by the road of a checked proof of a
+/// competing spend (`StorageSqlx::end_beaten_on`): its request `doubleSpend`,
+/// what is built on it ended with it, the coins the proof spends marked lost,
+/// no provider asked and none told it is posted. The coins it held beside them
+/// stay locked and the locked-input re-check takes them up at its next pass.
+///
+/// Left as it is: one its caller keeps (`nosend`, `nonfinal`), whose abort is
+/// theirs; a received one, which `beaten.rs` ends; one the chain shows; and
+/// all of them on a block the proof gate has not let through. Answers the
+/// txids of those ended.
+async fn end_what_it_beats_on(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    proof: &CheckedProof,
+    coins: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>> {
+    let txid = proof.txid.as_str();
+    let coins = match coins {
+        Some(coins) => Some(coins),
+        None => match super::abort_recovery::held_transaction_on(conn, txid).await? {
+            Some(tx) => super::spends::coins_of(&tx)?,
+            None => None,
+        },
+    };
+    let Some(coins) = coins else {
+        return Ok(Vec::new());
+    };
+    let mut beaten = super::spends::on_their_way_at(conn, &coins, txid).await?;
+    if beaten.is_empty() || proof.height > super::monitor_state::read_proof_gate_on(conn).await? {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = beaten.iter().map(|(id, _)| *id).collect();
+    let mined = super::contested_change::shown_mined_on(conn, &ids).await?;
+    beaten.retain(|(id, _)| !mined.contains(id));
+    let ids: Vec<i64> = beaten.iter().map(|(id, _)| *id).collect();
+    let mut txids: Vec<String> = beaten.into_iter().filter_map(|(_, txid)| txid).collect();
+    txids.sort();
+    txids.dedup();
+    if ids.is_empty() {
+        return Ok(txids);
+    }
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? \
+         WHERE txid IN (SELECT value FROM json_each(?)) AND status <> 'completed'",
+    )
+    .bind(now)
+    .bind(serde_json::to_string(&txids)?)
+    .execute(&mut *conn)
+    .await?;
+    let ended = storage
+        .end_beaten_on(conn, &ids, (txid, proof.height), now)
+        .await?;
+    let with_them = ended.with_it.iter().chain(&ended.before);
+    let with_them = with_them.filter_map(|(_, txid)| txid.as_ref());
+    for ended in txids.iter().chain(with_them).filter(|t| !t.is_empty()) {
+        super::broadcast_seen::mark_rejected_on(conn, ended).await?;
+    }
+    tracing::warn!(
+        txid = %txid,
+        ended = ?txids,
+        rows = ?ids,
+        marker = "ended_by_a_completed_payment",
+        "a checked proof completes a payment: each later one that spends a coin of it ends in the same write"
+    );
+    Ok(txids)
 }
 
 /// Every other transaction the store records as spending one of `txid`'s

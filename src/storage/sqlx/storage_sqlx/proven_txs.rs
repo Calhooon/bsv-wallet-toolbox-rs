@@ -191,6 +191,7 @@ async fn record_deferred_check_on(
 /// the same block, or a root given that is not the one checked), the "yes" is
 /// written first, whatever the caller does next.
 pub(crate) async fn store_validated_proof_on(
+    storage: &StorageSqlx,
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
 ) -> Result<StoreProofOutcome> {
@@ -402,7 +403,7 @@ pub(crate) async fn store_validated_proof_on(
     {
         tracing::debug!(txid = %p.txid, error = %e, "broadcast_seen: mined record skipped");
     }
-    let completion = complete_stored_on(conn, p.txid, proven_tx_id, now).await?;
+    let completion = complete_stored_on(storage, conn, p.txid, proven_tx_id, now).await?;
     Ok(match written {
         Written::Nothing => StoreProofOutcome::Unchanged {
             proven_tx_id,
@@ -600,6 +601,7 @@ impl StorageSqlx {
         // backfill, in one transaction with the record completion below.
         let mut tx = self.write_tx().await?;
         let stored = store_validated_proof_on(
+            self,
             &mut tx,
             &ValidatedProofRow {
                 txid,

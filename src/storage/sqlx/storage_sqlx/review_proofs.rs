@@ -305,7 +305,7 @@ impl StorageSqlx {
         if read.rows.iter().any(ended) && read.height > read_proof_gate_on(&mut tx).await? {
             return commit(tx).await;
         }
-        if complete_on_proof(&mut tx, &proof, now).await? == Completion::NoBytes {
+        if complete_on_proof(self, &mut tx, &proof, now).await? == Completion::NoBytes {
             // That its root was checked stands.
             return commit(tx).await;
         }

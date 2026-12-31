@@ -140,6 +140,16 @@ async fn a_proof_is_kept_and_nothing_is_completed_from_other_bytes() {
     }
 }
 
+/// The wallet's own name in its store.
+async fn auth(s: &Scene) -> AuthId {
+    let key: String = sqlx::query_scalar("SELECT identity_key FROM users")
+        .fetch_one(s.store.pool())
+        .await
+        .unwrap();
+    let (user, _) = s.store.find_or_insert_user(&key).await.unwrap();
+    AuthId::with_user_id(&key, user.user_id)
+}
+
 /// T's input reads spent by it, its change is counted once and a payment is
 /// given it, and the reads answer as for any completed payment.
 #[tokio::test]
@@ -163,12 +173,7 @@ async fn a_failed_payment_that_is_mined_reads_as_any_completed_one() {
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].source_outpoint.txid.to_string(), s.a);
 
-    let key: String = sqlx::query_scalar("SELECT identity_key FROM users")
-        .fetch_one(s.store.pool())
-        .await
-        .unwrap();
-    let (user, _) = s.store.find_or_insert_user(&key).await.unwrap();
-    let auth = AuthId::with_user_id(&key, user.user_id);
+    let auth = auth(&s).await;
     let sent = s.store.sent_standing(&auth, &s.t).await.unwrap().unwrap();
     assert_eq!(sent.state, SentState::Mined);
     assert_eq!(sent.may, SentMay::Wait);
@@ -195,30 +200,71 @@ async fn a_second_proof_of_it_changes_nothing() {
     assert!(differ[0].starts_with('p'), "{differ:?}");
 }
 
-/// L is on its way when T's proof comes: its change is given to no action from
-/// then on, the pass that ends it gives B back, and A stays T's.
+/// L spends A, which T spends, and B. The write that completes T on its proof
+/// ends L, whatever it reads: nothing is posted of it after, its change is
+/// closed, A is lost to it for good, and B comes back once it reads unspent.
 #[tokio::test]
-async fn a_later_payment_of_its_coin_ends_and_its_other_coin_comes_back() {
-    for word_of_l in ["sending", "unproven"] {
-        let mut s = failed().await;
+async fn the_write_that_completes_a_payment_ends_a_later_one_of_its_coin() {
+    for (t_reads, word_of_l) in [
+        ("failed", "unsigned"),
+        ("failed", "sending"),
+        ("failed", "unproven"),
+        ("unfail", "sending"),
+    ] {
+        let case = format!("T {t_reads}, L {word_of_l}");
+        let mut s = scene().await;
+        s.reads(t_reads, "nosend").await;
         s.store.set_services(s.net.clone());
         s.pay_later(word_of_l).await;
-        let l = s.row_of_later().await.2.unwrap();
         push(&s).await;
-        assert!(!offered(&s.store, &s.w, &l).await, "L's change");
-        s.store.synchronize_transaction_statuses().await.unwrap();
-        assert_eq!(word(&s.store, &l).await, "failed");
-        assert_eq!(request(&s.store, &l).await.unwrap(), "doubleSpend");
-        assert!(!offered(&s.store, &s.w, &l).await, "L's change");
+
+        let (word, request, txid) = s.row_of_later().await;
+        assert_eq!(word, "failed", "{case}");
+        let signed = word_of_l != "unsigned";
+        assert_eq!(
+            request,
+            if signed { "doubleSpend" } else { "none" },
+            "{case}"
+        );
+        let read = "SELECT o.txid FROM locked_input_checks c \
+                    JOIN outputs o ON o.output_id = c.output_id \
+                    WHERE c.last_verdict = 'spent-proven'";
+        let lost: Vec<String> = sqlx::query_scalar(read)
+            .fetch_all(s.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(lost, [s.a.clone()], "{case}");
+        assert_eq!(listed(&s.w).await, only(&[&s.t]), "{case}");
+        if let Some(txid) = &txid {
+            assert_eq!(s.change_of(txid).await, "closed", "{case}");
+            let auth = auth(&s).await;
+            let standing = s.store.sent_standing(&auth, txid).await.unwrap().unwrap();
+            assert_eq!(standing.may, SentMay::PayAgain, "{case}");
+            let sent = s.store.send_waiting_transactions(Default::default()).await;
+            let sent = sent
+                .unwrap()
+                .map(|r| r.send_with_results.unwrap_or_default());
+            assert!(sent.unwrap_or_default().is_empty(), "{case}");
+            assert_eq!(s.net.posted(txid), 0, "{case}");
+        }
+
+        let record = "SELECT end_cause, ended_by_txid FROM action_records WHERE transaction_id = ?";
+        let record: (String, String) = sqlx::query_as(record)
+            .bind(s.later)
+            .fetch_one(s.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(record, ("rivalProven".into(), s.t.clone()), "{case}");
+
         s.two_days().await;
-        assert_eq!(s.holder(&s.b).await, "free", "L's other coin");
-        assert_ne!(s.holder(&s.a).await, "free", "the coin T spends");
-        assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]));
+        assert_eq!(s.holder(&s.b).await, "free", "{case}: L's other coin");
+        assert_ne!(s.holder(&s.a).await, "free", "{case}: the coin T spends");
+        assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]), "{case}");
     }
 }
 
-/// M, not signed, is built on L's change when T's proof comes: the pass that ends
-/// L ends M, which is not signed after it.
+/// M, not signed, is built on L's change when T's proof comes: it ends in the
+/// write that completes T, and is not signed after it.
 #[tokio::test]
 async fn what_is_built_on_a_later_payment_of_its_coin_is_not_signed() {
     let mut s = failed().await;
@@ -235,8 +281,6 @@ async fn what_is_built_on_a_later_payment_of_its_coin_is_not_signed() {
         .unwrap();
     assert_eq!(on, l, "M is built on L");
     push(&s).await;
-    s.store.synchronize_transaction_statuses().await.unwrap();
-    assert_eq!(word(&s.store, &l).await, "failed");
     let status = "SELECT status FROM transactions WHERE reference = ?";
     let status: String = sqlx::query_scalar(status)
         .bind(&m)
@@ -252,6 +296,40 @@ async fn what_is_built_on_a_later_payment_of_its_coin_is_not_signed() {
     assert!(s.w.sign_action(args, APP).await.is_err());
 }
 
+/// M, signed and kept by its caller, is built on L's change when T's proof
+/// comes: named in a `sendWith` after it, it is not sent.
+#[tokio::test]
+async fn what_is_built_on_a_later_payment_of_its_coin_is_not_posted() {
+    let mut s = failed().await;
+    s.store.set_services(s.net.clone());
+    s.pay_later("unproven").await;
+    let l = s.row_of_later().await.2.unwrap();
+    let m = pay(&s.w, 3000).await;
+    assert_eq!(coin_of(&s, &l).await, Some(m.clone()), "M is built on L");
+    push(&s).await;
+    assert_eq!(word(&s.store, &m).await, "failed");
+    let mut args = payment_of(100, false, true);
+    args.outputs = None;
+    args.options.as_mut().unwrap().send_with = Some(vec![bsv_rs::Txid::from_hex(&m).unwrap()]);
+    let sent = s.w.create_action(args, APP).await;
+    let results = sent.map(|sent| sent.send_with_results.unwrap_or_default());
+    let failed =
+        |r: &Vec<SendWithResult>| r.iter().all(|r| r.status == SendWithResultStatus::Failed);
+    assert!(results.as_ref().map_or(true, failed), "{results:?}");
+    assert_eq!(s.net.posted(&m), 0);
+}
+
+/// Who spends the change of `txid`.
+async fn coin_of(s: &Scene, txid: &str) -> Option<String> {
+    let by = "SELECT t.txid FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by \
+              WHERE o.txid = ? AND o.change = 1";
+    sqlx::query_scalar(by)
+        .bind(txid)
+        .fetch_optional(s.store.pool())
+        .await
+        .unwrap()
+}
+
 /// A later payment signed and never sent is its caller's to abort, as beside
 /// any mined rival: its change is given to nobody, and its abort gives back B
 /// and leaves A to T.
@@ -262,6 +340,9 @@ async fn a_later_payment_kept_by_its_caller_is_aborted_by_them() {
     s.pay_later("nosend").await;
     let l = s.row_of_later().await.2.unwrap();
     push(&s).await;
+    let auth = auth(&s).await;
+    let sent = s.store.sent_standing(&auth, &l).await.unwrap().unwrap();
+    assert_eq!((sent.state, sent.may), (SentState::NotSent, SentMay::Abort));
     s.two_days().await;
     assert_eq!(word(&s.store, &l).await, "nosend");
     assert!(!offered(&s.store, &s.w, &l).await);
@@ -370,12 +451,14 @@ async fn the_proof_that_ends_a_later_payment_completes_the_one_it_is_of() {
 }
 
 /// `internalizeAction` brings T with a checked proof where the store holds a
-/// request of it and no row: the write that keeps the proof ends the asking.
+/// request of it and no row: the write that keeps the proof ends the asking, and
+/// ends L, which spends a coin T spends.
 #[tokio::test]
 async fn internalize_action_completes_a_request_that_was_there() {
     for request_word in ["nosend", "invalid", "unmined"] {
-        let s = scene().await;
+        let mut s = scene().await;
         s.reads("failed", request_word).await;
+        s.pay_later("unproven").await;
         for gone in [
             "DELETE FROM tx_labels_map WHERE transaction_id = \
              (SELECT transaction_id FROM transactions WHERE txid = ?)",
@@ -388,7 +471,8 @@ async fn internalize_action_completes_a_request_that_was_there() {
         assert_eq!(s.internalized().await, "accepted");
         assert_eq!(word(&s.store, &s.t).await, "completed");
         assert_eq!(request(&s.store, &s.t).await.unwrap(), "completed");
-        assert_eq!(s.holder(&s.a).await, "T");
+        assert_eq!(s.row_of_later().await.0, "failed", "it beats L");
+        assert_ne!(s.holder(&s.a).await, "free");
     }
 }
 

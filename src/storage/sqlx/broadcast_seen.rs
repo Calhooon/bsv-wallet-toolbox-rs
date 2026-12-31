@@ -178,6 +178,25 @@ pub(crate) fn migration_error(name: &str, err: &sqlx::Error, statement: &str) ->
     }
 }
 
+/// [`SqlxBroadcastMemory::mark_rejected`] on the caller's write.
+pub(crate) async fn mark_rejected_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
+         WHERE txid = ? AND status NOT IN ('mined', 'rejected')",
+    )
+    .bind(BROADCAST_STATUS_REJECTED)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    record_broadcast_status_on(
+        conn,
+        txid,
+        BROADCAST_PROVIDER_NETWORK,
+        BROADCAST_STATUS_REJECTED,
+    )
+    .await
+}
+
 /// Apply one ladder record on an open connection (inside the caller's
 /// transaction). The internalize path records a mined proof through it.
 pub(crate) async fn record_broadcast_status_on(
@@ -386,21 +405,7 @@ impl SqlxBroadcastMemory {
     pub async fn mark_rejected(&self, txid: &str) -> Result<()> {
         self.ensure_schema().await?;
         let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
-        sqlx::query(
-            "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
-             WHERE txid = ? AND status NOT IN ('mined', 'rejected')",
-        )
-        .bind(BROADCAST_STATUS_REJECTED)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
-        record_broadcast_status_on(
-            &mut tx,
-            txid,
-            BROADCAST_PROVIDER_NETWORK,
-            BROADCAST_STATUS_REJECTED,
-        )
-        .await?;
+        mark_rejected_on(&mut tx, txid).await?;
         super::storage_sqlx::commit(tx).await?;
         Ok(())
     }

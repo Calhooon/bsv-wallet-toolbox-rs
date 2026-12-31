@@ -331,6 +331,40 @@ pub(crate) async fn named_at(
     Ok(found)
 }
 
+/// Every action of the wallet but `txid` that spends one of `coins`
+/// ([`coins_of`]) and is on its way (`unsigned`, `unprocessed`, `sending`,
+/// `unproven`), by its row and its txid, which one not signed yet has not: by
+/// its bytes, by the coin's row, or by name where it is not signed.
+pub(crate) async fn on_their_way_at(
+    conn: &mut SqliteConnection,
+    coins: &str,
+    txid: &str,
+) -> Result<Vec<(i64, Option<String>)>> {
+    Ok(sqlx::query_as(ON_THEIR_WAY_SQL)
+        .bind(coins)
+        .bind(txid.to_ascii_lowercase())
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+const ON_THEIR_WAY_SQL: &str = concat!(
+    "SELECT t.transaction_id, t.txid FROM ( \
+       SELECT t.transaction_id AS id FROM json_each(?1) c \
+         CROSS JOIN tx_inputs i \
+           ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
+         CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+         WHERE i.vin IS NOT NULL \
+       UNION SELECT o.spent_by FROM json_each(?1) c \
+         CROSS JOIN transactions maker ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
+         CROSS JOIN outputs o ON o.transaction_id = maker.transaction_id \
+           AND o.vout = c.value ->> 1 \
+       UNION SELECT t.transaction_id FROM json_each(?1) c ",
+    named_unsigned!("c.value ->> 0", "(c.value ->> 1)"),
+    ") at CROSS JOIN transactions t ON t.transaction_id = at.id \
+     WHERE +t.is_outgoing = 1 AND lower(t.txid) IS NOT +?2 \
+       AND +t.status IN ('unsigned', 'unprocessed', 'sending', 'unproven') ORDER BY 1"
+);
+
 /// Every transaction, of any user, whose bytes spend an output of `txid`, a
 /// transaction the store may hold no row of, or that a row of such an output
 /// names.

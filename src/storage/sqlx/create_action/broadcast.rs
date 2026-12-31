@@ -134,6 +134,7 @@ async fn fetch_and_store_merkle_path(
         }
     };
     let stored = match store_validated_proof_on(
+        storage,
         &mut wtx,
         &ValidatedProofRow {
             txid,
