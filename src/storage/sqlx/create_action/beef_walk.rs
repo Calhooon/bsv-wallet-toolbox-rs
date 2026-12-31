@@ -1,5 +1,5 @@
 use super::beef_graph::{compact_stored_beef, prune_beef_to_roots, validate_stored_beef};
-use super::beef_storage::{get_stored_beef, get_tx_with_proof, parse_input_txids};
+use super::beef_storage::{get_stored_beef, get_tx_with_proof, parse_input_txids, BeefTxData};
 use super::broadcast::{
     fetch_held_ancestors_proof, local_record_age_secs, try_network_fallback,
     MIN_AGE_FOR_PROOF_LOOKUP_SECS,
@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Core BFS ancestor walk for BEEF construction.
 ///
@@ -180,6 +180,10 @@ pub(super) async fn walk_noting_unread(
     let read_check_tracker: Option<&dyn ChainTracker> =
         chain_tracker.or(storage_tracker.as_deref());
 
+    // Those whose stored path the headers refuse, each walked once more as a
+    // transaction with no proof: whether the store took the proof back, and
+    // the bytes, which the proof's row alone may have held.
+    let mut refused: HashMap<String, (bool, Vec<u8>)> = HashMap::new();
     let mut queued: HashSet<String> = pending_txids.iter().map(|(t, _)| t.clone()).collect();
     let mut pending = VecDeque::from(std::mem::take(pending_txids));
     while let Some((txid, depth)) = pending.pop_front() {
@@ -261,7 +265,16 @@ pub(super) async fn walk_noting_unread(
         // TS/Go pattern: if a tx has a merkle proof, add tx + BUMP and STOP.
         // Do NOT merge stored input_beef for proven txs — the BUMP terminates
         // the chain and ancestors are irrelevant.
-        let mut tx_data_opt = get_tx_with_proof(&mut *conn, &txid).await?;
+        let (taken_back, mut tx_data_opt) = match refused.get(&txid) {
+            None => (None, get_tx_with_proof(&mut *conn, &txid).await?),
+            Some((taken_back, raw)) => {
+                let data = BeefTxData {
+                    raw_tx: raw.clone(),
+                    merkle_path: None,
+                };
+                (Some(*taken_back), Some(data))
+            }
+        };
 
         // We hold the ancestor but not its proof. Ask the chain for the merkle
         // path once and record it: a BUMP terminates the walk here instead of
@@ -271,11 +284,15 @@ pub(super) async fn walk_noting_unread(
         // `conn` stays held across the ask: a reader connection in every
         // caller that passes `storage`, never the writer.
         if let (Some(data), Some(storage)) = (tx_data_opt.as_mut(), storage) {
-            if data.merkle_path.is_none() && storage.proof_asks().due(&txid) {
-                let old_enough = local_record_age_secs(&mut *conn, &txid)
-                    .await
-                    .map(|age| age >= MIN_AGE_FOR_PROOF_LOOKUP_SECS)
-                    .unwrap_or(true);
+            // A stored proof that was checked is the reorg task's to replace.
+            let is_asked = data.merkle_path.is_none() && taken_back != Some(false);
+            if is_asked && storage.proof_asks().due(&txid) {
+                // One whose proof was just taken back was mined once.
+                let old_enough = taken_back.is_some()
+                    || local_record_age_secs(&mut *conn, &txid)
+                        .await
+                        .map(|age| age >= MIN_AGE_FOR_PROOF_LOOKUP_SECS)
+                        .unwrap_or(true);
                 if old_enough {
                     let turn = proof_asks.next();
                     data.merkle_path = fetch_held_ancestors_proof(storage, &txid, turn).await;
@@ -294,8 +311,13 @@ pub(super) async fn walk_noting_unread(
 
         if !has_proof {
             if let Some(mut stored_beef) = get_stored_beef(&mut *conn, &txid).await? {
-                compact_stored_beef(&mut *conn, writer, &mut stored_beef, read_check_tracker)
-                    .await?;
+                if taken_back == Some(false) {
+                    // Compacted, it would carry the refused path again.
+                    crate::proof_leaf::unlink_unprovable(&mut stored_beef);
+                } else {
+                    compact_stored_beef(&mut *conn, writer, &mut stored_beef, read_check_tracker)
+                        .await?;
+                }
 
                 // A stored input_beef is whatever the chain looked like when the
                 // transaction was built; ancestors proven since then make most of
@@ -385,8 +407,10 @@ pub(super) async fn walk_noting_unread(
                         // own, never merged as stored. A bump whose root the
                         // headers DEFINITELY refuse (a reorg moved the block)
                         // is not attached: the transaction rides as raw
-                        // bytes (BRC-62) and its parents are walked one level
-                        // deeper, to ancestors whose roots the headers carry.
+                        // bytes (BRC-62) and what is above it comes as for any
+                        // transaction with no proof: a fresh path where one is
+                        // asked for, else its stored bundle, else its parents
+                        // one level deeper.
                         // The reference merges a stored bump unchecked unless
                         // its caller passes a `chainTracker`
                         // (ts-stack@edf6e03 getBeefForTransaction.ts:103-105,
@@ -395,10 +419,18 @@ pub(super) async fn walk_noting_unread(
                         // verification decides); the stale row is demoted by
                         // the reorg or review task on the local header read.
                         use super::proof_root_checks::ReadCheck;
-                        if matches!(read_check, ReadCheck::Demoted | ReadCheck::ProvesNothing) {
-                            // Demoted, or a path that proves nothing for
-                            // the row's own bytes (a 64-byte transaction,
-                            // BRC-237): the raw leg, as with no path.
+                        if read_check == ReadCheck::ProvesNothing {
+                            // A path that proves nothing for the row's own
+                            // bytes (a 64-byte transaction, BRC-237): the
+                            // raw leg, as with no path.
+                            None
+                        } else if read_check == ReadCheck::Demoted {
+                            if !refused.contains_key(&txid) {
+                                refused.insert(txid.clone(), (true, tx_data.raw_tx));
+                                processed_txids.remove(&txid);
+                                pending.push_front((txid, depth));
+                                continue;
+                            }
                             None
                         } else if read_check != ReadCheck::Confirmed
                             && stored_bump_refuted(read_check_tracker, &merkle_path, &txid).await
@@ -409,6 +441,12 @@ pub(super) async fn walk_noting_unread(
                                 marker = "stale_proof_skipped",
                                 "beef walk: the stored merkle proof no longer matches the chain; walking the raw-tx leg instead"
                             );
+                            if !refused.contains_key(&txid) {
+                                refused.insert(txid.clone(), (false, tx_data.raw_tx));
+                                processed_txids.remove(&txid);
+                                pending.push_front((txid, depth));
+                                continue;
+                            }
                             None
                         } else {
                             // P0-1d: merged with this txid's own leaf

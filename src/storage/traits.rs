@@ -1270,8 +1270,10 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// `Error::FailedAncestor` names a payment of the wallet's that the post
     /// names or carries whole and that has ended (its txid is the named one
     /// where the payment itself was aborted): nothing is marked, and the host
-    /// sends nothing. So for every other error. A txid the store does not
-    /// hold, and a carried transaction that is not the wallet's, are no
+    /// sends nothing. So for every other error: `Error::ValidationError` names
+    /// one of `txids` whose bytes `beef` does not carry and of which the store
+    /// holds anything (an action, a request, a proof). A txid the store holds
+    /// nothing of, and a carried transaction that is not the wallet's, are no
     /// error and mark nothing: the post is about the payments held now, and
     /// its report writes about no other, whatever enters the store meanwhile.
     ///

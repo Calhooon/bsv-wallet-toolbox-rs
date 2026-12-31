@@ -354,9 +354,10 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
 }
 
 /// The bytes of `txid` a provider gave, which hash to it (the caller has seen
-/// to that), stored as a request that waits for its proof, with what they
-/// spend, and in each row of it that held a wrong copy: one write, all or
-/// nothing.
+/// to that), stored in each row of it that held a wrong copy or an empty one,
+/// with what they spend, and as a request that waits for its proof, but where
+/// the store holds that proof and has checked it: there is nothing to wait
+/// for. One write, all or nothing.
 async fn store_fetched_bytes(
     storage: &StorageSqlx,
     txid: &str,
@@ -364,21 +365,22 @@ async fn store_fetched_bytes(
 ) -> crate::Result<()> {
     let now = Utc::now();
     let mut write = storage.write_tx().await?;
-    sqlx::query(
-        r#"
-        INSERT OR IGNORE INTO proven_tx_reqs
-            (txid, status, raw_tx, history, notify, created_at, updated_at)
-        VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)
-        "#,
-    )
-    .bind(txid)
-    .bind(raw_tx)
-    .bind(now)
-    .bind(now)
-    .execute(&mut *write)
-    .await?;
-    // A row that was there keeps no other bytes beside them.
+    // First: the proof's row is judged by the bytes it holds.
     right_on(&mut write, txid, raw_tx).await?;
+    let store = format!(
+        "INSERT OR IGNORE INTO proven_tx_reqs \
+           (txid, status, raw_tx, history, notify, created_at, updated_at) \
+         SELECT ?1, 'unmined', ?2, '{{}}', '{{}}', ?3, ?3 WHERE NOT ({})",
+        ["?1", "lower(?1)", "upper(?1)"]
+            .map(super::super::held_receipts::checked_proof_condition)
+            .join(" OR ")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(store))
+        .bind(txid)
+        .bind(raw_tx)
+        .bind(now)
+        .execute(&mut *write)
+        .await?;
     super::super::recovery_records::record_inputs_on(&mut write, txid, raw_tx).await?;
     commit(write).await
 }
@@ -454,7 +456,9 @@ pub(super) async fn try_network_fallback(
 
                 // The proof in hand, else the network's, recorded: one fetched
                 // and thrown away has to be fetched again on every later spend.
-                let held = sqlx::query_scalar("SELECT merkle_path FROM proven_txs WHERE txid = ?");
+                let held = sqlx::query_scalar(
+                    "SELECT merkle_path FROM proven_txs WHERE txid IN (?1, lower(?1), upper(?1))",
+                );
                 let merkle_path = match held.bind(txid).fetch_optional(&mut *conn).await? {
                     None => fetch_and_store_merkle_path(storage, txid, None).await,
                     held => held,

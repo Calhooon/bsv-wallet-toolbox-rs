@@ -50,7 +50,7 @@ async fn record_posted_on(
     conn: &mut SqliteConnection,
     txids: &[String],
 ) -> crate::error::Result<()> {
-    let read = super::post_record::standings_on(conn, txids).await?;
+    let read = super::post_record::standings_on(conn, txids, &[]).await?;
     recovery_records::record_posted_on(conn, &read.unwritten).await
 }
 

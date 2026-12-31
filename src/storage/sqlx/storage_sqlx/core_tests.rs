@@ -2,6 +2,42 @@
 mod tests {
     use super::super::*;
 
+    /// The announce of a transaction no row holds the bytes of opens no
+    /// write; one whose request alone lacks them opens the one that rights it.
+    #[tokio::test]
+    async fn an_announce_with_no_bytes_to_send_opens_no_write() {
+        for (in_action, writes) in [(false, 0), (true, 1)] {
+            let store = StorageSqlx::in_memory().await.unwrap();
+            store.migrate("test", &"0".repeat(64)).await.unwrap();
+            let raw = crate::proof_leaf::tx_of_len(65, 1);
+            let txid = crate::proof_leaf::txid_of(&raw);
+            let (user, _) = store.find_or_insert_user("02aa").await.unwrap();
+            let action = "INSERT INTO transactions (user_id, status, reference, is_outgoing, \
+                 satoshis, txid, description, raw_tx) VALUES (?, 'unproven', 'r', 1, 1, ?, 'd', ?)";
+            let action = sqlx::query(action).bind(user.user_id).bind(&txid);
+            let action = action.bind(in_action.then(|| raw.clone()));
+            action.execute(store.writer()).await.unwrap();
+            let request = "INSERT INTO proven_tx_reqs (txid, status, raw_tx) \
+                 VALUES (?, 'unmined', x'010203')";
+            let request = sqlx::query(request).bind(&txid);
+            request.execute(store.writer()).await.unwrap();
+
+            let before = store.writer_acquires();
+            let built = store.beef_to_announce(&txid).await;
+            assert_eq!(store.writer_acquires() - before, writes, "{in_action}");
+            let kept: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM proven_tx_reqs")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            if in_action {
+                assert_eq!(kept, raw);
+            } else {
+                assert!(matches!(built, Err(Error::NotFound { .. })), "{built:?}");
+                assert_eq!(kept, [1, 2, 3]);
+            }
+        }
+    }
+
     /// Every statement the migration list runs at open is a schema
     /// statement with its own `IF NOT EXISTS` (no write lock on a store that
     /// has it) or a data statement with a read ahead of it, built from its

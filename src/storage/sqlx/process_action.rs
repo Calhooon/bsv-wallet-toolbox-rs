@@ -32,6 +32,7 @@ use std::collections::HashSet;
 
 use super::over_failed::{failed_in, refuse_over_failed_on, Proofs};
 use super::recovery_records;
+use super::unread_bytes;
 use super::StorageSqlx;
 use crate::services::traits::TX_STATUS_ORPHAN;
 use crate::services::PostBeefResult;
@@ -722,8 +723,11 @@ struct StoredPost {
     request_id: Option<i64>,
     history: String,
     status: &'static str,
+    /// Its own bytes, where it is to be sent.
     raw_tx: Option<Vec<u8>>,
     input_beef: Option<Vec<u8>>,
+    /// They came from another row than its request's, which holds others.
+    to_right: bool,
 }
 
 async fn find_stored_post(
@@ -740,7 +744,7 @@ async fn find_stored_post(
     .bind(user_id)
     .bind(handle)
     .bind(handle)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
         return Ok(StoredPost {
@@ -751,6 +755,7 @@ async fn find_stored_post(
             status: "failed",
             raw_tx: None,
             input_beef: None,
+            to_right: false,
         });
     };
     let transaction_status: String = row.try_get("status")?;
@@ -760,23 +765,37 @@ async fn find_stored_post(
         ));
     }
     let request_status: Option<String> = row.try_get("request_status")?;
-    let raw_tx: Option<Vec<u8>> = row.try_get("raw_tx")?;
+    let txid = row
+        .try_get::<Option<String>, _>("txid")?
+        .unwrap_or_else(|| handle.to_string());
+    let in_request: Option<Vec<u8>> = row.try_get("raw_tx")?;
     let input_beef: Option<Vec<u8>> = row.try_get("input_beef")?;
+    let (mut raw_tx, mut to_right) = (None, false);
     let status = match request_status.as_deref() {
         _ if transaction_status == "failed" => "failed",
         Some("unmined" | "callback" | "unconfirmed" | "completed" | "unproven") => "unproven",
         _ if transaction_status == "completed" => "unproven",
-        Some("nosend" | "unsent" | "sending" | "unprocessed")
-            if raw_tx.is_some() && input_beef.is_some() =>
-        {
-            "sending"
+        // Sent by its own bytes alone: where no row holds them it is not
+        // sent, and nothing of it is written.
+        Some("nosend" | "unsent" | "sending" | "unprocessed") if input_beef.is_some() => {
+            to_right = !in_request
+                .as_deref()
+                .is_some_and(|raw| crate::proof_leaf::hashes_to(raw, &txid));
+            let in_request = in_request.filter(|_| !to_right);
+            raw_tx = match in_request {
+                None => unread_bytes::bytes_of_on(conn, &txid, None).await?,
+                own => own,
+            };
+            if raw_tx.is_some() {
+                "sending"
+            } else {
+                "failed"
+            }
         }
         _ => "failed",
     };
     Ok(StoredPost {
-        txid: row
-            .try_get::<Option<String>, _>("txid")?
-            .unwrap_or_else(|| handle.to_string()),
+        txid,
         transaction_id: row.try_get("transaction_id")?,
         request_id: row.try_get("proven_tx_req_id")?,
         history: row
@@ -785,6 +804,7 @@ async fn find_stored_post(
         status,
         raw_tx,
         input_beef,
+        to_right,
     })
 }
 
@@ -872,6 +892,9 @@ async fn prepare_stored_posts(
         let request_id = post
             .request_id
             .ok_or_else(|| Error::Internal("missing post request".into()))?;
+        if let Some(raw) = post.raw_tx.as_deref().filter(|_| post.to_right) {
+            unread_bytes::right_on(&mut tx, &post.txid, raw).await?;
+        }
         let marked = mark.on(&post.txid, &post.history);
         let (batch, marked) = (batch.as_deref(), marked.as_deref());
         update_proven_tx_req_status(&mut tx, request_id, "unsent", batch, marked).await?;
@@ -898,7 +921,6 @@ async fn stored_post_beef(
             .raw_tx
             .as_ref()
             .ok_or_else(|| Error::Internal("missing signed transaction".into()))?;
-        validate_txid_matches_raw_tx(&post.txid, raw)?;
         beef.merge_beef(&Beef::from_binary(input)?)?;
         beef.merge_raw_tx(raw.clone(), None)?;
         roots.push(post.txid.clone());
@@ -1457,12 +1479,14 @@ async fn queue_sends(
                 continue;
             }
         }
-        let req = match made.take_if(|_| own == Some(txid.as_str())) {
+        let made = made.take_if(|_| own == Some(txid.as_str()));
+        let just_made = made.is_some();
+        let req = match made {
             Some(made) => Some(made),
             None => find_proven_tx_req_by_txid(&mut *tx, txid, !args.is_delayed).await?,
         };
 
-        if let Some((req_id, current_status, history, raw_tx, mut input_beef)) = req {
+        if let Some((req_id, current_status, history, mut raw_tx, mut input_beef)) = req {
             let already_sent = current_status == proven_tx_req_status::UNMINED
                 || current_status == "completed"
                 || current_status == "unproven";
@@ -1473,6 +1497,19 @@ async fn queue_sends(
                     status: "unproven".to_string(),
                 });
                 continue;
+            }
+            // Sent by its own bytes alone: where no row holds them it is not
+            // sent, and nothing of it is written.
+            if !just_made {
+                let Some(own) = unread_bytes::bytes_righted_on(&mut *tx, txid, raw_tx).await?
+                else {
+                    send_with_results.push(SendWithResult {
+                        txid: txid.clone(),
+                        status: "failed".to_string(),
+                    });
+                    continue;
+                };
+                raw_tx = own;
             }
             // Queued as it would be posted, and with the bundle its post is to
             // carry. The action this write signs was asked where its bundle was.

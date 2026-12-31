@@ -21,11 +21,13 @@ use serde_json::{Map, Value};
 
 use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::With;
+use super::super::unread_bytes::{bytes_of_on, right_on};
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
     commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
     TableProvenTxReq, WalletServices,
 };
+use crate::proof_leaf::hashes_to;
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::cadence::{
     next_act, send_waiting_reask_minutes, NextAct, OfferPace, Standing, Whose,
@@ -468,17 +470,30 @@ impl StorageSqlx {
     }
 
     /// `txid`'s stored bytes with the unproven ancestors the store holds, as
-    /// they are posted, and the transactions those bytes carry whole.
+    /// they are posted, and the transactions those bytes carry whole. Its own
+    /// bytes, from whichever row holds them; with none it is not posted.
     pub(super) async fn beef_to_announce(&self, txid: &str) -> Result<(Vec<u8>, Vec<String>)> {
-        let raw: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL \
-             UNION ALL SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
-        )
-        .bind(txid)
-        .bind(txid)
-        .fetch_optional(self.pool())
-        .await?;
-        let Some((raw_tx,)) = raw else {
+        let read = "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?";
+        let read: Option<Vec<u8>> = sqlx::query_scalar(read)
+            .bind(txid)
+            .fetch_optional(self.pool())
+            .await?;
+        let own = match read.filter(|raw| hashes_to(raw, txid)) {
+            None => {
+                let own = {
+                    let mut conn = self.pool().acquire().await?;
+                    bytes_of_on(&mut conn, txid, None).await?
+                };
+                if let Some(own) = &own {
+                    let mut tx = self.write_tx().await?;
+                    right_on(&mut tx, txid, own).await?;
+                    commit(tx).await?;
+                }
+                own
+            }
+            own => own,
+        };
+        let Some(raw_tx) = own else {
             return Err(Error::NotFound {
                 entity: "transaction bytes".to_string(),
                 id: txid.to_string(),
