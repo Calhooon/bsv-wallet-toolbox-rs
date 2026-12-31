@@ -753,17 +753,23 @@ async fn an_action_over_an_output_with_no_row_keeps_the_place_of_a_payment_with_
 
 /// What is built on an output of a payment that was never the wallet's waits
 /// where that payment ended: a payment received on it, which a node holds, and
-/// an action that named the output while the payment stood. It is offered again
-/// once the payment comes back.
+/// an action that named the output, signed for its caller while the payment
+/// stood and sent by that one after. It is offered again once the payment comes
+/// back. One not signed when the payment ended is not signed after it.
 #[tokio::test]
 async fn what_is_built_on_an_output_with_no_row_waits_where_its_payment_ended() {
     for own in [false, true] {
         let mut scene = Scene::new().await;
         let parent = scene.received(&[1], &[]).await;
         let child = if own {
-            let started = scene.starts_over(parent, 1, 5_000).await.unwrap();
+            let unsigned = scene.starts_over(parent, 2, 5_000).await.unwrap();
+            let kept = scene.starts_over(parent, 1, 5_000).await.unwrap();
+            let kept = scene.signs_own(&kept, true).await;
             scene.ends(parent).await;
-            scene.signs_own(&started, false).await
+            let refused = scene.tries_to_sign(&unsigned, false).await.unwrap_err();
+            assert!(refused.contains("is failed in this wallet"), "{refused}");
+            abort(&scene.w, &unsigned).await;
+            kept
         } else {
             scene.ends(parent).await;
             let child = scene.received(&[], &[parent]).await;
