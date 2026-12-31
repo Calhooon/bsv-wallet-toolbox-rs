@@ -305,15 +305,14 @@ impl StorageSqlx {
         if read.rows.iter().any(ended) && read.height > read_proof_gate_on(&mut tx).await? {
             return commit(tx).await;
         }
-        if complete_on_proof(self, &mut tx, &proof, now).await? == Completion::NoBytes {
+        let completion = complete_on_proof(self, &mut tx, &proof, now).await?;
+        let Completion::Completed(completed) = completion else {
             // That its root was checked stands.
             return commit(tx).await;
-        }
+        };
         complete_request_on(&mut tx, &read, now).await?;
         commit(tx).await?;
-        done.completed = done
-            .completed
-            .saturating_add(read.rows.iter().filter(|(_, s)| s != "completed").count());
+        done.completed = done.completed.saturating_add(completed);
         done.invalid_stood = done
             .invalid_stood
             .saturating_add(usize::from(read.kind == Kind::Invalid));

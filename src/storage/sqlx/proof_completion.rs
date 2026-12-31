@@ -100,8 +100,9 @@ impl CheckedProof {
 /// What a checked proof made of its transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Completion {
-    /// Its rows are completed.
-    Completed,
+    /// Its rows are completed, but one that failed with no such copy: this
+    /// many by this write, none where each was already.
+    Completed(usize),
     /// Every row of it failed and the store holds no copy of it that
     /// hashes to its txid: the proof is kept, and nothing else is written.
     NoBytes,
@@ -122,9 +123,10 @@ pub(crate) async fn complete_stored_on(
         return Ok(Completion::NotTheOneChecked);
     };
     let completion = complete_on_proof(storage, conn, &proof, now).await?;
-    if completion == Completion::Completed {
+    if let Completion::Completed(_) = completion {
         sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
+            "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?1, updated_at = ?2 \
+             WHERE txid = ?3 AND NOT (status = 'completed' AND proven_tx_id IS ?1)",
         )
         .bind(proven_tx_id)
         .bind(now)
@@ -173,7 +175,7 @@ pub(crate) async fn complete_on_proof(
         .collect();
     // What a `failed` row spends and pays is read from the transaction's own
     // bytes, and from no others.
-    let mut rows = "WHERE txid = ?";
+    let mut but_failed = "";
     if !failed.is_empty()
         && super::abort_recovery::held_transaction_on(conn, txid)
             .await?
@@ -189,22 +191,26 @@ pub(crate) async fn complete_on_proof(
             return Ok(Completion::NoBytes);
         }
         failed.clear();
-        rows = "WHERE txid = ? AND status NOT IN ('failed', 'unfail')";
+        but_failed = "AND status NOT IN ('failed', 'unfail')";
     }
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? {rows}"
+    // A row that is completed on this proof is not written again.
+    let written = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE transactions SET status = 'completed', proven_tx_id = ?1, updated_at = ?2 \
+         WHERE txid = ?3 AND NOT (status = 'completed' AND proven_tx_id IS ?1) {but_failed}"
     )))
     .bind(proven_tx_id)
     .bind(now)
     .bind(txid)
     .execute(&mut *conn)
     .await?;
+    let completed =
+        Completion::Completed(usize::try_from(written.rows_affected()).unwrap_or(usize::MAX));
     if failed.is_empty() {
         if touched {
             end_what_it_beats_on(storage, conn, proof, coins, now).await?;
             super::contested_change::record_standing_on(conn, txid, now).await?;
         }
-        return Ok(Completion::Completed);
+        return Ok(completed);
     }
     super::end_record::brought_back_on(conn, &failed, now).await?;
     let marked = super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
@@ -238,7 +244,7 @@ pub(crate) async fn complete_on_proof(
         marker = "proven_over_failed",
         "a checked proof completes a failed row: its inputs marked spent by it, its outputs counted"
     );
-    Ok(Completion::Completed)
+    Ok(completed)
 }
 
 /// WHAT THE COMPLETION BEATS, ended in the same write: every action of the

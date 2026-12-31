@@ -1290,7 +1290,7 @@ async fn keep_proof(
         | StoreProofOutcome::Unchanged {
             proven_tx_id,
             completion,
-        } => Ok((completion == Completion::Completed).then_some(proven_tx_id)),
+        } => Ok(matches!(completion, Completion::Completed(_)).then_some(proven_tx_id)),
         StoreProofOutcome::Deferred {
             block_height,
             processed_height,
