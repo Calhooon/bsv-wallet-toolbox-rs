@@ -352,6 +352,28 @@ impl Scene {
         format!("asked {}, posts {posted}", u8::from(asked))
     }
 
+    /// Both passes a day later, each broadcaster refusing what it is posted;
+    /// whether the payment was.
+    async fn a_refused_day(&self) -> &'static str {
+        self.a_day_passes().await;
+        let (services, table) = net(
+            &self.txid,
+            Some(arcade("REJECTED", &self.txid)),
+            Some(Answer::json(400, &json!({ "error": "refused" }))),
+        );
+        self.store.set_services(Arc::new(services));
+        let pass = self
+            .store
+            .send_waiting_transactions(std::time::Duration::from_secs(1));
+        pass.await.unwrap();
+        self.store.synchronize_transaction_statuses().await.unwrap();
+        if posts(&table) > 0 {
+            "posted"
+        } else {
+            "not posted"
+        }
+    }
+
     /// The payment is posted again by the pass whose it is: the one that posts
     /// what waits, or the proof pass's offer of a payment no source knows.
     async fn posted_again(&self, a: Option<Answer>, b: Option<Answer>) -> &'static str {
@@ -1449,19 +1471,26 @@ impl Scene {
 }
 
 /// A received payment that a service took and then refused, and that no source
-/// knows: it is kept, in no balance, and offered again day after day, whatever
-/// is refused. It costs the wallet no coin. A node's word or its proof takes it.
+/// knows: eight offers that a broadcaster refuses are the last, and it is posted
+/// no more; an offer that no broadcaster answers counts for none, and is made
+/// again the next day. It does not end, for a broadcaster said that it has it:
+/// it waits in no balance and holds no coin of the wallet's, until a node's word
+/// or its proof takes it.
 #[tokio::test]
 async fn scene_8_a_received_payment_refused_after_accepted_waits_and_locks_no_coin() {
-    let of = |ends| async move {
+    let of = |(ends, answered)| async move {
         let scene = Scene::new(Received, Accepted).await;
         scene.has_a_coin().await;
         scene.tell(A, Later::Refusal).await;
         let now = || async { format!("{}; {}", scene.all().await, scene.coins_held().await) };
         let mut read = vec![format!("refused: {}", now().await)];
-        for day in 1..=3 {
-            let pass = scene.monitor_pass("unknown").await;
-            read.push(format!("day {day} ({pass}): {}", now().await));
+        for day in 1..=12 {
+            let posts = if answered {
+                scene.a_refused_day().await.to_string()
+            } else {
+                scene.monitor_pass("unknown").await
+            };
+            read.push(format!("day {day} ({posts}): {}", now().await));
         }
         if ends == "a node's word" {
             let told = scene
@@ -1474,7 +1503,7 @@ async fn scene_8_a_received_payment_refused_after_accepted_waits_and_locks_no_co
         read.push(format!("{ends}: {}", now().await));
         read
     };
-    let ends = ["a node's word", "its proof"];
+    let ends = [("a node's word", true), ("its proof", false)];
     let read = side_by_side(ends.into_iter().map(of)).await;
     let waits = "[ArcadeV2=rejected kept:ArcadeV2=accepted] node 0 taken 0, sending/unsent; \
                  balance 9500, offered; holds 0 coins, the wallet's own free";
@@ -1482,9 +1511,16 @@ async fn scene_8_a_received_payment_refused_after_accepted_waits_and_locks_no_co
         "[ArcadeV2=rejected Bitails=seen kept:ArcadeV2=accepted] node 1 taken 1, unproven/unmined",
         "[ArcadeV2=rejected chain=mined kept:ArcadeV2=accepted] node 1 taken 1, completed/completed",
     ];
-    for ((read, ends), words) in read.iter().zip(ends).zip(words) {
+    for ((read, (ends, answered)), words) in read.iter().zip(ends).zip(words) {
         let mut want = vec![format!("refused: {waits}")];
-        want.extend((1..=3).map(|day| format!("day {day} (asked 1, posts 1): {waits}")));
+        want.extend((1..=12).map(|day| {
+            let posts = match (answered, day) {
+                (false, _) => "asked 1, posts 1",
+                (true, 1..=8) => "posted",
+                (true, _) => "not posted",
+            };
+            format!("day {day} ({posts}): {waits}")
+        }));
         want.push(format!(
             "{ends}: {words}; balance 14000, offered; holds 0 coins, the wallet's own free"
         ));
