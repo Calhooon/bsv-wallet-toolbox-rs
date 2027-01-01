@@ -11,6 +11,7 @@
 use bsv_rs::transaction::{ChainTracker, MerklePath};
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
+use super::storage_sqlx::{hashing_copy_on, hold_own_bytes_on};
 use crate::Result;
 
 /// The migration that creates `proof_root_checks`.
@@ -63,13 +64,22 @@ pub(crate) async fn record_root_checked_on(
 
 /// [`record_root_checked_on`] of a proof the store held unchecked: a row
 /// `completed` on it before (a sync brings one) shows its parents from here
-/// on (`contested_change`).
+/// on (`contested_change`). In this write the row's bytes are the copy that
+/// hashes to the txid, from whichever row holds it, or none.
 pub(crate) async fn confirm_held_root_on(
     conn: &mut SqliteConnection,
     txid: &str,
     height: u32,
     merkle_root: &str,
 ) -> Result<()> {
+    let copy = hashing_copy_on(&mut *conn, txid, None).await?;
+    let took = hold_own_bytes_on(&mut *conn, txid, copy.as_ref()).await?;
+    if let Some(copy) = copy.filter(|_| took) {
+        // Boxed: the end of a note may mark another proof checked. A row takes
+        // its copy once, so that ends.
+        let recorded = super::recovery_records::record_inputs_on(conn, txid, &copy.raw_tx);
+        Box::pin(recorded).await?;
+    }
     record_root_checked_on(conn, txid, height, merkle_root).await?;
     super::beaten::proven_on(conn, txid, None).await?;
     super::contested_change::record_standing_on(conn, txid, chrono::Utc::now()).await
@@ -114,7 +124,7 @@ async fn provable_root_on(
     merkle_path: &MerklePath,
     held_raw: Option<&[u8]>,
 ) -> Result<Option<String>> {
-    let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, held_raw).await?;
+    let copy = hashing_copy_on(&mut *conn, txid, held_raw).await?;
     if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
         return Ok(None);
     }
