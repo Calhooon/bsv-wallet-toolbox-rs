@@ -106,12 +106,8 @@ impl WalletStorageReader for StorageSqlx {
         self.find_proven_tx_reqs_internal(&args).await
     }
 
-    async fn find_transactions(
-        &self,
-        _args: FindTransactionsArgs,
-    ) -> Result<Vec<TableTransaction>> {
-        // TODO: Implement for SQLite storage
-        Ok(vec![])
+    async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
+        self.find_transactions_internal(&args).await
     }
 
     async fn list_actions(

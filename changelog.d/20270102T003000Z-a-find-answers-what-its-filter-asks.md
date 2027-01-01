@@ -15,3 +15,9 @@
   - Hosts: read `params[1]` of `findCertificatesAuth`, `findOutputBaskets` and
     `findOutputsAuth`, and `params[0]` of `findProvenTxReqs` and
     `findTransactions`, with them. The form of the wire does not change.
+- `StorageSqlx::find_transactions` answers the store's transactions, by status,
+  by the time they were last written and by page, and so do a manager over it and
+  a client of a server over it (#999). `no_raw_tx` leaves out the transaction's
+  bytes and its input bundle; without it the bytes are the ones that hash to the
+  txid, from whichever row holds them. A row that cannot be read is left out and
+  named in a warning.
