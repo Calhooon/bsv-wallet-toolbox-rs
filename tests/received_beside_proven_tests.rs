@@ -128,13 +128,19 @@ async fn sent(w: &World, q: &Other) {
     store.index_inputs_again().await.unwrap();
 }
 
-/// Q's proof comes to the store: with the payment, or by the proof pass's own
-/// write.
+/// Q's proof comes to the store, and is taken.
 async fn proven(w: &World, q: &Other, pays: Pays) {
+    let told = brought(w, q, pays).await;
+    let known = ["accepted", "Ingested", "DeferredAboveProcessedHeight"];
+    assert!(known.iter().any(|k| told.starts_with(k)), "{told}");
+}
+
+/// Q's proof comes to the store, with the payment or by the proof pass's own
+/// write; what is answered.
+async fn brought(w: &World, q: &Other, pays: Pays) -> String {
     if pays == Pays::Us {
         let answer = w.wallet.internalize_action(q.mined.clone(), Some(ORIGIN));
-        assert_eq!(common::answer_word(answer.await, "Q"), "accepted");
-        return;
+        return common::answer_word(answer.await, "Q").to_string();
     }
     let root = q.path.compute_root(None).unwrap().to_string();
     let path = q.path.to_binary().unwrap();
@@ -142,9 +148,7 @@ async fn proven(w: &World, q: &Other, pays: Pays) {
     let stored = w
         .store()
         .ingest_merkle_proof(&txid, &path, Q_HEIGHT, &block, Some(&root));
-    let stored = format!("{:?}", stored.await.unwrap());
-    let known = ["Ingested", "DeferredAboveProcessedHeight"];
-    assert!(known.iter().any(|k| stored.starts_with(k)), "{stored}");
+    format!("{:?}", stored.await.unwrap())
 }
 
 /// P in the balance, and whether an action that names the received rule
@@ -352,7 +356,8 @@ async fn its_own_checked_proof_takes_it_beside_one_that_waits() {
 /// P's own proof is taken back, its block replaced by one that holds Q. The
 /// word kept of the block that held P does not stand against Q's checked
 /// proof, whichever of the two writes comes first: P is held in the second,
-/// and ends at the first proof pass at the depth the store asks.
+/// and ends at the first proof pass at the depth the store asks. Q's proof that
+/// comes while P is completed is kept and completes Q in that pass.
 #[tokio::test]
 async fn a_payment_whose_proof_is_taken_back_is_held_and_ended_beside_a_proven_one() {
     for (pays, q_first) in [
@@ -373,7 +378,14 @@ async fn a_payment_whose_proof_is_taken_back_is_held_and_ended_beside_a_proven_o
             sent(&w, &q).await;
         }
         if q_first {
-            proven(&w, &q, pays).await;
+            let told = brought(&w, &q, pays).await;
+            let waits = match pays {
+                Pays::Us => told == "held",
+                Pays::Others => told.contains("is kept and nothing is completed"),
+            };
+            assert!(waits, "{cell}: {told}");
+            assert_eq!(word_of(&w, &w.paid.txid).await, "completed", "{cell}");
+            assert_ne!(word_of(&w, &q.tx.id()).await, "completed", "{cell}");
         }
         assert!(store.demote_stale_proof(&w.paid.txid).await.unwrap());
         if !q_first {
@@ -403,6 +415,16 @@ async fn a_payment_whose_proof_is_taken_back_is_held_and_ended_beside_a_proven_o
         store.synchronize_transaction_statuses().await.unwrap();
         assert_eq!(w.standing().await.state, ReceivedState::Ended, "{cell}");
         assert_eq!(w.words().await.0, "failed", "{cell}");
+        assert_eq!(word_of(&w, &q.tx.id()).await, "completed", "{cell}");
         assert_eq!(counted_and_spent(&w).await, (false, false), "{cell}");
     }
+}
+
+/// The status of a transaction's row.
+async fn word_of(w: &World, txid: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(w.store().pool())
+        .await
+        .unwrap()
 }

@@ -585,8 +585,9 @@ async fn the_wallet_refuses_what_the_store_holds_and_accepts_it_once_it_is_taken
     }
 }
 
-/// The payment's own checked proof takes it on each of these roads, the
-/// other transaction's proof still on record.
+/// The payment's own checked proof takes it on each of these roads. Beside a
+/// rival that is completed here it is held until the proof pass has asked the
+/// headers, which no longer carry the rival's block.
 #[tokio::test]
 async fn its_checked_proof_takes_a_payment_the_store_held() {
     for road in HELD_ALL_THE_SAME {
@@ -595,6 +596,12 @@ async fn its_checked_proof_takes_a_payment_the_store_held() {
         w.store().set_chain_tracker(headers_of(&w.paid)).await;
         let gate = w.store().set_max_acceptable_proof_height(u32::MAX);
         gate.await.unwrap();
+        if !matches!(road, ATakeThatWasNotWritten | AgainATakeThatWasNotWritten) {
+            assert_eq!(w.presented_mined().await, "held", "{road:?}");
+            assert_eq!(stands(&w).await.unwrap().0, Held, "{road:?}");
+            let pass = w.store().synchronize_transaction_statuses();
+            pass.await.unwrap();
+        }
         assert_eq!(w.presented_mined().await, "accepted", "{road:?}");
         assert_eq!(stands(&w).await, Some((Taken, CheckedProof)), "{road:?}");
     }
