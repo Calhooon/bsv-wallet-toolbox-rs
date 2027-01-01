@@ -18,7 +18,7 @@ mod common;
 use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::storage::{
-    AuthId, SentEndCause, SentMay, SentStanding, SentState, WalletStorageReader,
+    AuthId, PostRecord, SentEndCause, SentMay, SentStanding, SentState, WalletStorageReader,
     WalletStorageWriter,
 };
 use coins_back::*;
@@ -763,13 +763,23 @@ async fn the_abort_of_a_refused_payment_gives_its_coins_back_at_once() {
 
 // ---- a payment its caller keeps
 
-/// What the wallet tells a person of `name`.
-async fn standing(s: &Scene, name: &str) -> SentStanding {
+/// Who the wallet's user is to its store.
+async fn auth(s: &Scene) -> AuthId {
     let key = s.root.public_key().to_hex();
     let (user, _) = s.store.find_or_insert_user(&key).await.unwrap();
-    let auth = AuthId::with_user_id(&user.identity_key, user.user_id);
-    let said = s.store.sent_standing(&auth, &s.txid(name)).await;
+    AuthId::with_user_id(&user.identity_key, user.user_id)
+}
+
+/// What the wallet tells a person of `name`.
+async fn standing(s: &Scene, name: &str) -> SentStanding {
+    let said = s.store.sent_standing(&auth(s).await, &s.txid(name)).await;
     said.unwrap().unwrap()
+}
+
+/// What the store keeps of the posts of `name` and of each broadcaster's word.
+async fn record(s: &Scene, name: &str) -> PostRecord {
+    let kept = s.store.post_record(&auth(s).await, &s.txid(name)).await;
+    kept.unwrap()
 }
 
 /// P, signed with `noSend` and never posted here, ends in the write that stores
@@ -942,57 +952,47 @@ async fn a_no_send_payment_beside_a_rival_only_named_stands_and_its_proof_is_ask
     }
 }
 
-/// Where the headers refute the proof a source serves of X, the word that named X
-/// closes P's abort no longer: P stands, and its abort gives both coins back. The
-/// same word pushed again closes it until the next answer. Beside Y, named and
-/// not answered for, it stays closed.
+/// Where the headers refute the proof a source serves of X, X is not in that
+/// block, and no more is known: the broadcaster's word stays on the record, P's
+/// abort is refused and P holds both coins, at each pass. X's checked proof, in
+/// another block, ends P and gives B back.
 #[tokio::test]
-async fn the_abort_of_a_no_send_payment_opens_when_the_headers_refute_its_rivals_proof() {
-    for beside_another in [false, true] {
-        let mut s = Scene::with(&["A", "B"]).await;
-        s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
-        s.forget_who_was_asked();
-        let x = s.stranger("X", "A");
-        s.net.mines(&x);
-        s.net.root_of(&x.id(), Root::Gone);
-        let mut named = vec!["X"];
-        if beside_another {
-            let y = s.stranger("Y", "B");
-            s.net.knows(&y.id(), y.to_binary());
-            named.push("Y");
-        }
-        for _ in 0..2 {
-            s.event("P", "DOUBLE_SPEND_ATTEMPTED", &named).await;
-            assert_eq!(s.abort("P").await, HELD_BY_THE_WORD);
-            s.proof_task().await;
-            let may = standing(&s, "P").await.may;
-            assert_eq!(may == SentMay::Abort, !beside_another, "{may:?}");
-        }
-        if beside_another {
-            assert_eq!(s.abort("P").await, HELD_BY_THE_WORD);
-            continue;
-        }
-        s.forget_who_was_asked();
+async fn a_refuted_proof_of_a_rival_leaves_a_no_send_payment_held_until_a_checked_one() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+    s.forget_who_was_asked();
+    let x = s.stranger("X", "A");
+    let refuted_at = s.net.mines(&x);
+    s.net.root_of(&x.id(), Root::Gone);
+    s.event("P", "DOUBLE_SPEND_ATTEMPTED", &["X"]).await;
+    let word = record(&s, "P").await;
+    for pass in ["the first pass", "the second pass"] {
+        s.proof_task().await;
         s.reads(
-            "X's proof is refuted",
+            pass,
             "A: held by P
             B: held by P
             P nosend/nosend, outputs free
             balance 7962
-            asked: nobody",
+            asked: bytes X x1, path X x1, root X x1",
         )
         .await;
-        assert_eq!(s.abort("P").await, "aborted: true");
-        s.reads(
-            "P is aborted",
-            "A: free
-            B: free
-            P failed/invalid, outputs free, not listed
-            balance 20000
-            asked: nobody",
-        )
-        .await;
+        assert_eq!(s.abort("P").await, HELD_BY_THE_WORD, "{pass}");
+        assert_eq!(record(&s, "P").await, word, "{pass}");
+        assert_eq!(standing(&s, "P").await.may, SentMay::Wait, "{pass}");
     }
+    assert_ne!(s.net.mines(&x), refuted_at);
+    s.net.root_of(&x.id(), Root::Stands);
+    s.proof_task().await;
+    s.reads(
+        "X's proof is checked",
+        "A: held by P (spent-proven)
+        B: free
+        P failed/doubleSpend, outputs closed
+        balance 10000
+        asked: bytes X x1, path X x1, root X x1",
+    )
+    .await;
 }
 
 /// A `noSend` payment that its own checked proof has completed stands whatever a
