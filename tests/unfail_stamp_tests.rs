@@ -153,14 +153,16 @@ async fn set(store: &StorageSqlx, txid: &str, word_of_request: &str) {
 #[tokio::test]
 async fn a_request_that_still_reads_as_asked_is_stamped() {
     for word in ["invalid", "doubleSpend"] {
-        let (before, after, row, _) = one_pass(word, Network::Absent, Meanwhile::Nothing).await;
+        let (before, after, row, said) = one_pass(word, Network::Absent, Meanwhile::Nothing).await;
         let (before, after) = (before.unwrap(), after.unwrap());
         assert_eq!((after.0.as_str(), after.1), (word, 4));
         assert!(after.2 > before.2, "{before:?} {after:?}");
         assert_eq!(row, "failed");
+        assert_eq!(said, 0);
     }
     for word in ["invalid", "doubleSpend", "unfail"] {
-        let (_, after, row, _) = one_pass(word, Network::Has, Meanwhile::Nothing).await;
+        let (_, after, row, said) = one_pass(word, Network::Has, Meanwhile::Nothing).await;
+        assert_eq!(said, 0, "{word}");
         let after = after.unwrap();
         assert_eq!((after.0.as_str(), after.1), ("unmined", 0), "{word}");
         assert_eq!(row, "unproven", "{word}");
@@ -168,49 +170,32 @@ async fn a_request_that_still_reads_as_asked_is_stamped() {
 }
 
 /// One that a proof completed, that ended again or that is gone when the
-/// answer comes.
+/// answer comes has what that write gave it: no attempt and no stamp of the
+/// pass, which says so once. That the network has the payment counts of one
+/// that ended again: the take brings it back, its attempts as they were.
 #[tokio::test]
 async fn a_request_that_changed_while_the_services_answered() {
     for (word, network) in [
         ("invalid", Network::Absent),
         ("invalid", Network::Has),
+        ("unfail", Network::Absent),
         ("unfail", Network::Has),
     ] {
         for meanwhile in [Meanwhile::Proven, Meanwhile::EndsAgain, Meanwhile::Purged] {
             let case = format!("{word}, {network:?}, {meanwhile:?}");
             let (before, after, row, said) = one_pass(word, network, meanwhile).await;
-            println!("{case}: {before:?} -> {after:?}, {row}, said {said}");
-            assert_eq!(said, 0, "{case}");
-            match (meanwhile, network) {
-                (Meanwhile::Purged, _) => assert_eq!((before, after), (None, None), "{case}"),
-                // What has changed is stamped all the same, with the time the
-                // pass began where no source has the payment.
-                (Meanwhile::Proven, _) => {
-                    let (before, after) = (before.unwrap(), after.unwrap());
-                    assert_eq!(
-                        (before.0.as_str(), after.0.as_str()),
-                        ("completed", "completed")
-                    );
-                    assert_ne!((before.1, &before.2), (after.1, &after.2), "{case}");
-                    assert_eq!(after.2 < before.2, network == Network::Absent, "{case}");
-                    assert_eq!(row, "completed", "{case}");
-                }
-                (_, Network::Absent) => {
-                    let (before, after) = (before.unwrap(), after.unwrap());
-                    assert_eq!(
-                        (after.0.as_str(), after.1),
-                        ("invalid", before.1 + 1),
-                        "{case}"
-                    );
-                    assert!(after.2 < before.2, "{case}: the stamp goes back");
-                    assert_eq!(row, "failed", "{case}");
-                }
-                // A source has it: the take brings it back.
-                (_, Network::Has) => {
-                    let after = after.unwrap();
-                    assert_eq!((after.0.as_str(), after.1), ("unmined", 0), "{case}");
-                    assert_eq!(row, "unproven", "{case}");
-                }
+            assert_eq!(said, 1, "{case}: {before:?} -> {after:?}");
+            if (meanwhile, network) == (Meanwhile::EndsAgain, Network::Has) {
+                let (before, after) = (before.unwrap(), after.unwrap());
+                assert_eq!((after.0.as_str(), after.1), ("unmined", before.1), "{case}");
+                assert_eq!(row, "unproven", "{case}");
+                continue;
+            }
+            assert_eq!(before, after, "{case}");
+            match meanwhile {
+                Meanwhile::Proven => assert_eq!(row, "completed", "{case}"),
+                Meanwhile::EndsAgain => assert_eq!(row, "failed", "{case}"),
+                Meanwhile::Purged | Meanwhile::Nothing => assert_eq!(after, None, "{case}"),
             }
         }
     }
