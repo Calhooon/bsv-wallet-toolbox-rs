@@ -31,6 +31,7 @@ use bsv_wallet_toolbox_rs::{
     MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageSync,
     WalletStorageWriter,
 };
+use chrono::{DateTime, Utc};
 use kept_net::Net;
 use recorded::recorded;
 use standing::{each_mined, fund, mined_at, open, payment_of, Headers, APP, HEIGHT, SUFFIXES};
@@ -523,10 +524,16 @@ async fn a_chunk_sent_from_rows_with_anothers_bytes() {
     recorded("a chunk sent from rows with anothers bytes", &said);
 }
 
-/// Every row `from` holds of the source's wallet, given to `to`.
-async fn synced(source: &Source, from: &StorageSqlx, to: &StorageSqlx) {
+/// Every row `from` holds of the source's wallet stamped after `since`, given to `to`.
+async fn synced(
+    source: &Source,
+    from: &StorageSqlx,
+    to: &StorageSqlx,
+    since: Option<DateTime<Utc>>,
+) {
     let identity = source.root.public_key().to_hex();
-    let args = asked(from, &to.storage_identity_key(), &identity);
+    let mut args = asked(from, &to.storage_identity_key(), &identity);
+    args.since = since;
     let chunk = from.get_sync_chunk(args.clone()).await.unwrap();
     to.process_sync_chunk(args, chunk).await.unwrap();
 }
@@ -551,8 +558,8 @@ async fn a_payment_no_store_holds_the_bytes_of_is_noted_in_each_it_reaches() {
     let b = Given::named(&source, "2").await;
     let c = Given::named(&source, "3").await;
     put(&source.store, p, anothers()).await;
-    synced(&source, &source.store, &b.store).await;
-    synced(&source, &b.store, &c.store).await;
+    synced(&source, &source.store, &b.store, None).await;
+    synced(&source, &b.store, &c.store, None).await;
     for (name, given) in [("the second", &b), ("the third", &c)] {
         let said = given.said(p).await;
         assert!(said.ends_with("noted as unreadable true"), "{name}: {said}");
@@ -569,5 +576,41 @@ async fn a_payment_no_store_holds_the_bytes_of_is_noted_in_each_it_reaches() {
         let (free, _) = standing::coin(&given.store, &source.x).await;
         assert!(free, "{name}");
         assert_eq!(given.pass().await, "its own bytes for P", "{name}");
+    }
+}
+
+async fn stamp(store: &StorageSqlx, txid: &str) -> DateTime<Utc> {
+    sqlx::query_scalar("SELECT updated_at FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+/// Two stores that hold no bytes of P; the first is given them by a service.
+/// The next sync brings them to the second, where it asks for every row and
+/// where it asks for those stamped since the last; there the action keeps the
+/// stamp it came with, so that what the first writes of it next is newer.
+#[tokio::test]
+async fn bytes_a_service_gave_one_store_reach_the_next_at_the_next_sync() {
+    for ask_since in [false, true] {
+        let source = Source::new().await;
+        let p = &source.p;
+        let a = Given::named(&source, "2").await;
+        let b = Given::named(&source, "3").await;
+        put(&source.store, p, Vec::new()).await;
+        synced(&source, &source.store, &a.store, None).await;
+        synced(&source, &a.store, &b.store, None).await;
+        let last = Utc::now();
+        assert!(!b.rows(p).await.contains("its own"));
+        a.store.un_fail().await.unwrap();
+        assert!(a.rows(p).await.contains("its own"));
+        synced(&source, &a.store, &b.store, ask_since.then_some(last)).await;
+        assert_eq!(b.rows(p).await, "its own, its own, no row", "{ask_since}");
+        assert_eq!(stamp(&b.store, p).await, stamp(&a.store, p).await);
+        let said = b.said(p).await;
+        assert!(said.ends_with("noted as unreadable false"), "{said}");
+        assert_eq!(b.w.services().asked(p), 0);
+        assert_eq!(b.pass().await, "its own bytes for P");
     }
 }
