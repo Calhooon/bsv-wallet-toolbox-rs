@@ -332,9 +332,9 @@ pub(crate) async fn named_at(
 }
 
 /// Every action of the wallet but `txid` that spends one of `coins`
-/// ([`coins_of`]) and is on its way (`unsigned`, `unprocessed`, `sending`,
-/// `unproven`), by its row and its txid, which one not signed yet has not: by
-/// its bytes, by the coin's row, or by name where it is not signed.
+/// ([`coins_of`]) and may still be mined (`unsigned`, `unprocessed`, `nosend`,
+/// `sending`, `unproven`), by its row and its txid, which one not signed yet has
+/// not: by its bytes, by the coin's row, or by name where it is not signed.
 pub(crate) async fn on_their_way_at(
     conn: &mut SqliteConnection,
     coins: &str,
@@ -362,7 +362,7 @@ const ON_THEIR_WAY_SQL: &str = concat!(
     named_unsigned!("c.value ->> 0", "(c.value ->> 1)"),
     ") at CROSS JOIN transactions t ON t.transaction_id = at.id \
      WHERE +t.is_outgoing = 1 AND lower(t.txid) IS NOT +?2 \
-       AND +t.status IN ('unsigned', 'unprocessed', 'sending', 'unproven') ORDER BY 1"
+       AND +t.status IN ('unsigned', 'unprocessed', 'nosend', 'sending', 'unproven') ORDER BY 1"
 );
 
 /// Every transaction, of any user, whose bytes spend an output of `txid`, a

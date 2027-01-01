@@ -210,6 +210,7 @@ async fn a_second_proof_of_it_changes_nothing() {
 async fn the_write_that_completes_a_payment_ends_a_later_one_of_its_coin() {
     for (t_reads, word_of_l) in [
         ("failed", "unsigned"),
+        ("failed", "nosend"),
         ("failed", "sending"),
         ("failed", "unproven"),
         ("unfail", "sending"),
@@ -390,29 +391,6 @@ async fn coin_of(s: &Scene, txid: &str) -> Option<String> {
         .fetch_optional(s.store.pool())
         .await
         .unwrap()
-}
-
-/// A later payment signed and never sent is its caller's to abort, as beside
-/// any mined rival: its change is given to nobody, and its abort gives back B
-/// and leaves A to T.
-#[tokio::test]
-async fn a_later_payment_kept_by_its_caller_is_aborted_by_them() {
-    let mut s = failed().await;
-    s.store.set_services(s.net.clone());
-    s.pay_later("nosend").await;
-    let l = s.row_of_later().await.2.unwrap();
-    push(&s).await;
-    let auth = auth(&s).await;
-    let sent = s.store.sent_standing(&auth, &l).await.unwrap().unwrap();
-    assert_eq!((sent.state, sent.may), (SentState::NotSent, SentMay::Abort));
-    s.two_days().await;
-    assert_eq!(word(&s.store, &l).await, "nosend");
-    assert!(!offered(&s.store, &s.w, &l).await);
-    abort(&s.w, &l).await;
-    s.two_days().await;
-    assert_eq!(s.holder(&s.b).await, "free");
-    assert_ne!(s.holder(&s.a).await, "free");
-    assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]));
 }
 
 /// `internalizeAction` naming T, which failed: with a proof this store has
