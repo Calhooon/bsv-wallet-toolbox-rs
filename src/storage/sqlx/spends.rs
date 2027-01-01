@@ -37,6 +37,8 @@ pub(crate) const NO_TRANSACTION: &str =
 /// A transaction of a [`Line`].
 #[derive(Debug, Clone)]
 pub(crate) struct Member {
+    /// `None` of an action not signed yet; and in [`line_from`]'s answer of one
+    /// whose stored txid cannot be read.
     pub txid: Option<String>,
     pub status: String,
     /// `completed` on a proof this store checked; or `failed`, and a proof of
@@ -256,7 +258,7 @@ fn line_sql() -> String {
                         t.transaction_id, 1 FROM line \
              CROSS {opened} {named} \
              WHERE +t.user_id = m.user_id) \
-         SELECT line.maker, line.vout, line.by_name, t.transaction_id AS id, t.txid, t.status, \
+         SELECT line.maker, line.vout, line.by_name, t.transaction_id, t.txid, t.status, \
                 CASE t.status WHEN 'completed' THEN {proven} WHEN 'failed' THEN {checked} \
                   ELSE 0 END AS proven \
          FROM line CROSS JOIN transactions t ON t.transaction_id = line.id"
@@ -450,13 +452,16 @@ pub(crate) async fn built_on_rows_of(
     line_of(conn, &BTreeSet::from([id]), txid, true).await
 }
 
-/// `ids` and what is built on them, on none that is `completed`.
+/// `ids` and what is built on them, on none that is `completed`: for a caller
+/// that tells them apart by their rows and ends none. A txid that cannot be
+/// read is none there, and the line is whole; a write that ends a line
+/// ([`built_on`]) is refused over it, as what the network holds is asked by it.
 pub(crate) async fn line_from(conn: &mut SqliteConnection, ids: &BTreeSet<i64>) -> Result<Line> {
     line_of(conn, ids, None, false).await
 }
 
 /// `ids`, every row of `txid`, and what is built on them; on a `completed`
-/// one of them too where `past_completed`.
+/// one of them too where `past_completed`, and then each txid is to be read.
 async fn line_of(
     conn: &mut SqliteConnection,
     ids: &BTreeSet<i64>,
@@ -474,7 +479,11 @@ async fn line_of(
         .fetch_all(&mut *conn)
         .await?;
     for row in &rows {
-        let id: i64 = get(row, "id")?;
+        let id: i64 = get(row, "transaction_id")?;
+        let txid = || match get(row, "txid") {
+            Err(_) if !past_completed => Ok(None),
+            read => read,
+        };
         if let Some(maker) = get(row, "maker")? {
             let vout = whole(row, "vout")?.and_then(|vout| u32::try_from(vout).ok());
             let spend = (maker, vout, id);
@@ -487,7 +496,7 @@ async fn line_of(
         }
         if let Entry::Vacant(member) = line.members.entry(id) {
             member.insert(Member {
-                txid: get(row, "txid")?,
+                txid: txid()?,
                 status: get(row, "status")?,
                 proven: get(row, "proven")?,
             });

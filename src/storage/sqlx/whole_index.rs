@@ -29,6 +29,11 @@
 //! ([`StorageSqlx::close_the_spent`]): an older version opens a coin and leaves
 //! no bytes that tell of it.
 //!
+//! A ROW WHOSE `txid` IS STORED AS NO TEXT is left as it is by either, named in
+//! the one warning of the opening that read it, and the others go on: no seek
+//! by a txid finds it, so the index has nothing of it. Another table's row of
+//! the same transaction is read for itself.
+//!
 //! WHAT NEITHER SHOWS: bytes an older version's sync puts in a row of
 //! `transactions` this store already had, under the stamp the other store gave
 //! them, where that is from before the marks. The same bytes come as a new
@@ -45,6 +50,7 @@ use sqlx::SqliteConnection;
 use super::recovery_records::{input_rows, write_inputs_on, InputRow};
 use super::spends::{who_spends, Outpoint};
 use super::storage_sqlx::StorageSqlx;
+use super::stored_rows::{get, Unreadable};
 use super::unread_bytes::{read_written_on, WRITTEN};
 use crate::error::Result;
 
@@ -118,7 +124,7 @@ fn next_sql(table: &str, id: &str) -> String {
             .to_string(),
     };
     format!(
-        "SELECT {id}, COALESCE(txid, ''), {bytes} FROM {table} h \
+        "SELECT {id}, COALESCE(txid, '') AS txid, {bytes} AS raw_tx FROM {table} h \
          WHERE {id} > COALESCE((SELECT value FROM monitor_state WHERE key = '{}'), 0) \
          ORDER BY {id} LIMIT ?1",
         mark(table)
@@ -173,6 +179,14 @@ impl StorageSqlx {
     /// Reads into the index the bytes of every row the store holds that are
     /// not in it (see the module). Its error is the opening's.
     pub(crate) async fn make_index_whole(&self) -> Result<()> {
+        let mut left = Unreadable::default();
+        let made = self.read_what_is_missing(&mut left).await;
+        left.warn();
+        made
+    }
+
+    /// [`Self::make_index_whole`], the rows it leaves in `left`.
+    async fn read_what_is_missing(&self, left: &mut Unreadable) -> Result<()> {
         let (whole, noted): (bool, bool) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ? AND value = 1), \
                EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?)",
@@ -183,11 +197,14 @@ impl StorageSqlx {
         .await?;
         if !whole {
             let was = self.set_cache(CACHE).await?;
-            let read = self.read_all_in().await;
+            let read = self.read_all_in(left).await;
             self.set_cache(was).await?;
             read?;
         }
-        let since = self.read_since().await?;
+        // What the first reading left it has in `left` already.
+        let mut again = Unreadable::default();
+        let since = self.read_since(if whole { left } else { &mut again });
+        let since = since.await?;
         if whole && !noted && since.missing.is_empty() {
             if since.rows > RE_READ {
                 if let Err(e) = self.move_marks(&since).await {
@@ -234,7 +251,7 @@ impl StorageSqlx {
 
     /// Reads the rows an older version may have written since the marks were
     /// set, on a reader.
-    async fn read_since(&self) -> Result<Since> {
+    async fn read_since(&self, left: &mut Unreadable) -> Result<Since> {
         let mut conn = self.pool().acquire().await?;
         let mut since = Since {
             began: Utc::now(),
@@ -248,7 +265,7 @@ impl StorageSqlx {
             since.rows = since.rows.saturating_add(rows.len());
             since.marks.extend(last.map(|last| (mark(table), last)));
             for rows in rows.chunks(READ_ROWS) {
-                let missing = not_indexed_on(&mut conn, table, id, rows, &mut read).await?;
+                let missing = not_indexed_on(&mut conn, (table, id), rows, &mut read, left).await?;
                 since.missing.extend(missing);
             }
         }
@@ -354,7 +371,7 @@ impl StorageSqlx {
         Ok(was)
     }
 
-    async fn read_all_in(&self) -> Result<()> {
+    async fn read_all_in(&self, left: &mut Unreadable) -> Result<()> {
         let began = Instant::now();
         let mut told = Instant::now();
         let mut read: u64 = 0;
@@ -374,7 +391,7 @@ impl StorageSqlx {
             )))
             .fetch_one(self.pool())
             .await?;
-            while let Some((rows, to)) = self.index_a_batch(table, id).await? {
+            while let Some((rows, to)) = self.index_a_batch(table, id, left).await? {
                 read = read.saturating_add(rows);
                 if told.elapsed() >= TELL_EVERY {
                     told = Instant::now();
@@ -399,9 +416,14 @@ impl StorageSqlx {
     }
 
     /// One batch of `table` in a write of its own; see [`index_on`].
-    async fn index_a_batch(&self, table: &str, id: &str) -> Result<Option<(u64, i64)>> {
+    async fn index_a_batch(
+        &self,
+        table: &str,
+        id: &str,
+        left: &mut Unreadable,
+    ) -> Result<Option<(u64, i64)>> {
         let mut write = self.write_tx().await?;
-        let read = index_on(&mut write, table, id).await?;
+        let read = index_on(&mut write, table, id, left).await?;
         super::storage_sqlx::commit(write).await?;
         Ok(read)
     }
@@ -481,27 +503,32 @@ async fn rows_since_on(
 /// Of the `rows` of `table`, the txids of those whose bytes the index neither
 /// holds every input of nor notes as not to be read. `read` is of the txids
 /// whose own bytes were read, from whichever table: their other copies are not.
+/// A row whose txid cannot be read goes to `left`.
 async fn not_indexed_on(
     conn: &mut SqliteConnection,
-    table: &str,
-    id: &str,
+    (table, id): (&str, &str),
     rows: &[i64],
     read: &mut HashSet<String>,
+    left: &mut Unreadable,
 ) -> Result<Vec<String>> {
     let sql = format!(
-        "SELECT lower(txid), raw_tx FROM json_each(?) asked \
+        "SELECT h.{id}, txid, raw_tx FROM json_each(?) asked \
            CROSS JOIN {table} h ON h.{id} = asked.value \
          WHERE length(txid) > 0 AND length(raw_tx) > 0"
     );
-    let mut held = sqlx::query_as::<_, (String, Vec<u8>)>(sqlx::AssertSqlSafe(sql))
+    let mut held = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(serde_json::to_string(rows)?)
         .fetch(&mut *conn);
     let (mut inputs, mut unread): (Vec<InputRow>, Vec<String>) = Default::default();
-    while let Some((txid, raw)) = held.try_next().await? {
+    while let Some(row) = held.try_next().await? {
+        let Some(txid) = left.or_left(get::<&str>(&row, "txid"))? else {
+            continue;
+        };
+        let txid = txid.to_ascii_lowercase();
         if read.contains(&txid) {
             continue;
         }
-        match input_rows(&txid, &raw) {
+        match input_rows(&txid, get(&row, "raw_tx")?) {
             Some(held) => {
                 inputs.extend(held.inputs);
                 read.insert(txid);
@@ -535,14 +562,16 @@ async fn not_indexed_on(
 }
 
 /// Reads the next batch of `table` into the index and moves its mark: how
-/// many rows it read and the last one's number, `None` with none left.
+/// many rows it read and the last one's number, `None` with none left. A row
+/// whose txid cannot be read goes to `left`, and the mark moves past it.
 async fn index_on(
     conn: &mut SqliteConnection,
     table: &str,
     id: &str,
+    left: &mut Unreadable,
 ) -> Result<Option<(u64, i64)>> {
     let sql = next_sql(table, id);
-    let mut rows = sqlx::query_as::<_, (i64, String, Option<Vec<u8>>)>(sqlx::AssertSqlSafe(sql))
+    let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(BATCH)
         .fetch(&mut *conn);
     let (mut read, mut to) = (0u64, 0);
@@ -550,15 +579,19 @@ async fn index_on(
     let mut inputs: BTreeSet<InputRow> = BTreeSet::new();
     let (mut unread, mut confiscations) = (BTreeSet::new(), BTreeSet::new());
     while inputs.len() < BATCH_INPUTS {
-        let Some((row, txid, raw)) = rows.try_next().await? else {
+        let Some(row) = rows.try_next().await? else {
             break;
         };
-        (read, to) = (read.saturating_add(1), row);
+        (read, to) = (read.saturating_add(1), get(&row, id)?);
+        let Some(txid) = left.or_left(get::<&str>(&row, "txid"))? else {
+            continue;
+        };
         let txid = txid.to_ascii_lowercase();
+        let raw: Option<&[u8]> = get(&row, "raw_tx")?;
         let Some(raw) = raw.filter(|raw| !raw.is_empty() && !txid.is_empty()) else {
             continue;
         };
-        match input_rows(&txid, &raw) {
+        match input_rows(&txid, raw) {
             Some(read) => {
                 if read.confiscation {
                     confiscations.insert(txid);
