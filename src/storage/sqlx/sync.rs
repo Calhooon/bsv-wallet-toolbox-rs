@@ -14,7 +14,7 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::amounts::{self, IS_INDEX, IS_PROOF};
-use super::brought_bytes::Brought;
+use super::brought_bytes::{lacks, Brought};
 use super::kept_script::{KeptScript, KeptScripts};
 use super::left_out;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
@@ -1890,13 +1890,14 @@ async fn upsert_proven_tx(
     conn: &mut SqliteConnection,
     ptx: &TableProvenTx,
 ) -> Result<UpsertResult> {
+    let brought = Brought::Own(&ptx.raw_tx);
     // Check if exists by txid
-    let existing = sqlx::query(
-        r#"
-        SELECT proven_tx_id, height, merkle_root, updated_at FROM proven_txs
-        WHERE txid = ?
-        "#,
-    )
+    let existing = sqlx::query(concat!(
+        "SELECT proven_tx_id, height, merkle_root, updated_at, ",
+        lacks!(),
+        " AS lacks FROM proven_txs t WHERE txid = ?2",
+    ))
+    .bind(brought.own())
     .bind(&ptx.txid)
     .fetch_optional(&mut *conn)
     .await?;
@@ -1931,6 +1932,9 @@ async fn upsert_proven_tx(
             .execute(&mut *conn)
             .await?;
             record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
+        } else if get(&row, "lacks")? {
+            let held = ("proven_txs", local_id);
+            brought.store_alone_on(conn, held, &ptx.txid).await?;
         }
 
         Ok(UpsertResult {
@@ -1986,15 +1990,15 @@ async fn upsert_proven_tx_req(
 ) -> Result<UpsertResult> {
     // Check if exists by txid. The bytes it holds are read only where the
     // chunk brings none that are the txid's.
-    let existing = sqlx::query(
-        r#"
-        SELECT proven_tx_req_id, updated_at,
-               CASE WHEN ?2 AND typeof(raw_tx) = 'blob' THEN raw_tx END AS held
-        FROM proven_tx_reqs WHERE txid = ?1
-        "#,
-    )
+    let existing = sqlx::query(concat!(
+        "SELECT proven_tx_req_id, updated_at, ",
+        lacks!(),
+        " AS lacks, \
+           CASE WHEN ?1 IS NULL AND typeof(raw_tx) = 'blob' THEN raw_tx END AS held \
+         FROM proven_tx_reqs t WHERE txid = ?2",
+    ))
+    .bind(brought.own())
     .bind(&req.txid)
-    .bind(brought.own().is_none())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -2037,6 +2041,9 @@ async fn upsert_proven_tx_req(
             .await?;
             let stored = bytes.as_deref();
             brought.record_on(conn, Some(&req.txid), stored).await?;
+        } else if get(&row, "lacks")? {
+            let held = ("proven_tx_reqs", local_id);
+            brought.store_alone_on(conn, held, &req.txid).await?;
         }
 
         Ok(UpsertResult {
@@ -2221,16 +2228,17 @@ async fn upsert_transaction(
     let txid = tx.txid.as_deref();
     // Check if exists by reference (unique per user). The bytes it holds are
     // read only where the chunk brings none that are the txid's.
-    let existing = sqlx::query(
-        r#"
-        SELECT transaction_id, updated_at, status,
-               CASE WHEN ?3 AND typeof(raw_tx) = 'blob' THEN raw_tx END AS held
-        FROM transactions WHERE user_id = ?1 AND reference = ?2
-        "#,
-    )
+    let existing = sqlx::query(concat!(
+        "SELECT transaction_id, updated_at, status, ",
+        lacks!(action),
+        " AS lacks, \
+           CASE WHEN ?1 IS NULL AND typeof(raw_tx) = 'blob' THEN raw_tx END AS held \
+         FROM transactions t WHERE user_id = ?3 AND reference = ?4",
+    ))
+    .bind(brought.own())
+    .bind(txid)
     .bind(user_id)
     .bind(&tx.reference)
-    .bind(brought.own().is_none())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -2275,6 +2283,9 @@ async fn upsert_transaction(
                 (from, "failed") => ended_by_sync_on(conn, local_id, Some(from), tx).await?,
                 _ => {}
             }
+        } else if let (Some(txid), true) = (txid, get(&row, "lacks")?) {
+            let held = ("transactions", local_id);
+            brought.store_alone_on(conn, held, txid).await?;
         }
 
         Ok(UpsertResult {

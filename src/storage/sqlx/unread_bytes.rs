@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bsv_rs::transaction::{Beef, Transaction};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::TryStreamExt;
 use sqlx::SqliteConnection;
 
@@ -124,7 +124,7 @@ pub(super) async fn note_brought_on(
     };
     for (txid, noted) in asked {
         match copy_of_on(conn, &txid).await? {
-            Some(tx) if noted => read_at(conn, &txid, tx, None).await?,
+            Some(tx) if noted => read_on(conn, &txid, tx).await?,
             None if !noted => note_on(conn, &txid).await?,
             _ => {}
         }
@@ -363,49 +363,19 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
 /// other bytes than `raw`, or empty ones, holds `raw`, which hashes to `txid`:
 /// the caller has seen to that. A row that holds none (NULL) is left so.
 ///
-/// The next sync carries what was written: its proof's row is stamped, and its
-/// actions that did not fail, whichever row was righted, since an action is sent
-/// with the right copy of any row. Its request's stamp does not move: the
-/// offers and the unfail pass read from it when they last acted.
+/// No stamp moves: a stamp says when a row's other columns were written, and a
+/// sync takes those of the newer row. A sync's row gives its bytes to the row
+/// it meets whatever the two stamps are (`brought_bytes`).
 pub(crate) async fn right_on(conn: &mut SqliteConnection, txid: &str, raw: &[u8]) -> Result<()> {
-    right_at(conn, txid, raw, Some(Utc::now())).await
-}
-
-/// [`right_on`], the stamps moved to `stamp`; with none they stay, as where a
-/// chunk brought the bytes: its peer has them, and what the peer writes of the
-/// row next is newer than the stamp the chunk gave it.
-async fn right_at(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    raw: &[u8],
-    stamp: Option<DateTime<Utc>>,
-) -> Result<()> {
-    let mut righted = 0u64;
-    for (table, stamped) in [
-        ("transactions", ""),
-        ("proven_tx_reqs", ""),
-        ("proven_txs", ", updated_at = COALESCE(?3, updated_at)"),
-    ] {
+    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
         let store = format!(
-            "UPDATE {table} SET raw_tx = ?1{stamped} \
-             WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1"
+            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1"
         );
-        let mut store = sqlx::query(sqlx::AssertSqlSafe(store)).bind(raw).bind(txid);
-        if !stamped.is_empty() {
-            store = store.bind(stamp);
-        }
-        let done = store.execute(&mut *conn).await?;
-        righted = righted.saturating_add(done.rows_affected());
-    }
-    if let Some(stamp) = stamp.filter(|_| righted > 0) {
-        sqlx::query(
-            "UPDATE transactions SET updated_at = ?1 \
-             WHERE txid IN (?2, lower(?2), upper(?2)) AND status <> 'failed'",
-        )
-        .bind(stamp)
-        .bind(txid)
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(store))
+            .bind(raw)
+            .bind(txid)
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }
@@ -419,26 +389,14 @@ pub(crate) async fn read_on(
     txid: &str,
     tx: Transaction,
 ) -> Result<()> {
-    read_at(conn, txid, tx, Some(Utc::now())).await
-}
-
-/// [`read_on`], the stamps moved as [`right_at`] moves them.
-async fn read_at(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    tx: Transaction,
-    stamp: Option<DateTime<Utc>>,
-) -> Result<()> {
     let raw = tx.to_binary();
-    right_at(conn, txid, &raw, stamp).await?;
+    right_on(conn, txid, &raw).await?;
     sqlx::query(
-        "UPDATE transactions SET raw_tx = ?1, updated_at = COALESCE(?3, updated_at) \
-         WHERE txid IN (?2, upper(?2)) \
+        "UPDATE transactions SET raw_tx = ?1 WHERE txid IN (?2, upper(?2)) \
            AND raw_tx IS NULL AND proven_tx_id IS NULL AND status <> 'failed'",
     )
     .bind(&raw)
     .bind(txid)
-    .bind(stamp)
     .execute(&mut *conn)
     .await?;
     record_inputs_on(conn, txid, &raw).await?;

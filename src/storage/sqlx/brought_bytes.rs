@@ -9,6 +9,11 @@
 //! (`unread_bytes`), so that no coin it may spend is given back beside it. A
 //! right copy the row holds stays, whatever the chunk brings in its place.
 //!
+//! A row merges by its stamp, ITS BYTES BY THEMSELVES: a held row no older than
+//! the chunk's, which lacks the bytes the chunk brings of its txid, takes those
+//! alone ([`lacks`], [`Brought::store_alone_on`]) and keeps every other column,
+//! its stamp too.
+//!
 //! A proof row is asked with its path (`sync::row_proves_its_bytes`): it is
 //! held for what it proves of its own bytes, and with others it is no proof.
 
@@ -20,6 +25,24 @@ use super::recovery_records::record_inputs_on;
 use super::unread_bytes::note_on;
 use crate::error::Result;
 use crate::proof_leaf::hashes_to;
+
+/// Whether the held row `t` lacks the bytes `?1` brought of the txid `?2`; not
+/// where `?1` is NULL. An action that leaves its bytes to its proof's row, as a
+/// purge does, does not lack them.
+macro_rules! lacks {
+    () => {
+        "(?1 IS NOT NULL AND t.txid = ?2 AND t.raw_tx IS NOT ?1)"
+    };
+    (action) => {
+        concat!(
+            "(",
+            lacks!(),
+            " AND (t.raw_tx IS NOT NULL OR NOT EXISTS (SELECT 1 FROM proven_txs p \
+               WHERE p.proven_tx_id = t.proven_tx_id AND p.raw_tx = ?1)))"
+        )
+    };
+}
+pub(super) use lacks;
 
 /// What one row brings.
 pub(super) enum Brought<'a> {
@@ -72,6 +95,27 @@ impl<'a> Brought<'a> {
             (None, Self::Nothing(given)) => given.map(Cow::Borrowed),
             (None, _) => Some(Cow::Borrowed(&[])),
         }
+    }
+
+    /// The row numbered `id` of `table`, which [`lacks`] the bytes brought of
+    /// `txid`, holds them.
+    pub(super) async fn store_alone_on(
+        &self,
+        conn: &mut SqliteConnection,
+        (table, id): (&str, i64),
+        txid: &str,
+    ) -> Result<()> {
+        let Some(raw) = self.own() else {
+            return Ok(());
+        };
+        // Each table's own number is its rowid.
+        let store = format!("UPDATE {table} SET raw_tx = ? WHERE rowid = ?");
+        sqlx::query(sqlx::AssertSqlSafe(store))
+            .bind(raw)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        record_inputs_on(conn, txid, raw).await
     }
 
     /// Records, in the write that stored the row with `stored`, what its

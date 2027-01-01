@@ -581,20 +581,11 @@ async fn a_payment_no_store_holds_the_bytes_of_is_noted_in_each_it_reaches() {
     }
 }
 
-async fn stamp(store: &StorageSqlx, txid: &str) -> DateTime<Utc> {
-    sqlx::query_scalar("SELECT updated_at FROM transactions WHERE txid = ?")
-        .bind(txid)
-        .fetch_one(store.pool())
-        .await
-        .unwrap()
-}
-
-/// Two stores that hold no bytes of P; the first is given them by a service.
-/// The next sync brings them to the second, where it asks for every row and
-/// where it asks for those stamped since the last; there the action keeps the
-/// stamp it came with, so that what the first writes of it next is newer.
+/// Two stores that hold no bytes of P; the first is given them by a service,
+/// which moves no stamp. A sync that asks for every row brings them to the
+/// second; one that asks for those stamped since the last does not.
 #[tokio::test]
-async fn bytes_a_service_gave_one_store_reach_the_next_at_the_next_sync() {
+async fn bytes_a_service_gave_one_store_reach_the_next_where_it_asks_for_every_row() {
     for ask_since in [false, true] {
         let source = Source::new().await;
         let p = &source.p;
@@ -604,16 +595,139 @@ async fn bytes_a_service_gave_one_store_reach_the_next_at_the_next_sync() {
         synced(&source, &source.store, &a.store, None).await;
         synced(&source, &a.store, &b.store, None).await;
         let last = Utc::now();
-        assert!(!b.rows(p).await.contains("its own"));
+        let before = (
+            every_other_column(&a, p).await,
+            every_other_column(&b, p).await,
+        );
         a.store.un_fail().await.unwrap();
         assert!(a.rows(p).await.contains("its own"));
         synced(&source, &a.store, &b.store, ask_since.then_some(last)).await;
-        assert_eq!(b.rows(p).await, "its own, its own, no row", "{ask_since}");
-        assert_eq!(stamp(&b.store, p).await, stamp(&a.store, p).await);
-        let said = b.said(p).await;
+        let after = (
+            every_other_column(&a, p).await,
+            every_other_column(&b, p).await,
+        );
+        assert_eq!(after, before, "{ask_since}");
+        let (rows, said) = (b.rows(p).await, b.said(p).await);
+        if ask_since {
+            assert!(!rows.contains("its own"), "{rows}");
+            assert!(said.ends_with("noted as unreadable true"), "{said}");
+            continue;
+        }
+        assert_eq!(rows, "its own, its own, no row");
         assert!(said.ends_with("noted as unreadable false"), "{said}");
         assert_eq!(b.w.services().asked(p), 0);
         assert_eq!(b.pass().await, "its own bytes for P");
+    }
+}
+
+/// Every column of the rows of `txid` but their bytes, as its store sends
+/// them, and the record of its end.
+async fn every_other_column(of: &Given<'_>, txid: &str) -> Vec<serde_json::Value> {
+    let identity = of.source.root.public_key().to_hex();
+    let chunk = of
+        .store
+        .get_sync_chunk(asked(&of.store, &"1".repeat(64), &identity));
+    let chunk = chunk.await.unwrap();
+    let mut rows = Vec::new();
+    let actions = chunk.transactions.iter().flatten();
+    rows.extend(
+        actions
+            .filter(|row| row.txid.as_deref() == Some(txid))
+            .map(beside_its_bytes),
+    );
+    let requests = chunk.proven_tx_reqs.iter().flatten();
+    rows.extend(
+        requests
+            .filter(|row| row.txid == txid)
+            .map(beside_its_bytes),
+    );
+    let proofs = chunk.proven_txs.iter().flatten();
+    rows.extend(proofs.filter(|row| row.txid == txid).map(beside_its_bytes));
+    let end: Option<String> = sqlx::query_scalar(
+        "SELECT json_array(r.ended_from, r.end_cause, r.ended_at, r.end_detail) \
+         FROM action_records r JOIN transactions t USING (transaction_id) WHERE t.txid = ?",
+    )
+    .bind(txid)
+    .fetch_optional(of.store.pool())
+    .await
+    .unwrap();
+    rows.push(serde_json::json!(end));
+    rows
+}
+
+/// P reads `sending` in the first store, and in the second, where it holds no
+/// bytes, a later word: `completed` on its proof, or `failed`. The first is
+/// given the bytes by a service; a sync brings the second those bytes and
+/// nothing else.
+#[tokio::test]
+async fn a_sync_brings_healed_bytes_and_no_older_word() {
+    for word in ["completed", "failed"] {
+        let source = Source::new().await;
+        let p = &source.p;
+        let a = Given::named(&source, "2").await;
+        let b = Given::named(&source, "3").await;
+        put(&source.store, p, Vec::new()).await;
+        synced(&source, &source.store, &a.store, None).await;
+        synced(&source, &source.store, &b.store, None).await;
+        if word == "completed" {
+            mined_at(&b.store, p, HEIGHT + 3).await;
+        } else {
+            let reference = p.clone();
+            let aborted = b.w.abort_action(AbortActionArgs { reference }, APP);
+            aborted.await.unwrap();
+        }
+        assert_eq!(standing::word(&b.store, p).await, word);
+        assert!(!b.rows(p).await.contains("its own"));
+        let before = every_other_column(&b, p).await;
+        a.store.un_fail().await.unwrap();
+        assert_eq!(a.rows(p).await, "its own, its own, no row");
+        synced(&source, &a.store, &b.store, None).await;
+        let rows = b.rows(p).await;
+        assert!(rows.starts_with("its own, its own, "), "{word}: {rows}");
+        assert_eq!(every_other_column(&b, p).await, before, "{word}");
+    }
+}
+
+/// Each row that is newer than the chunk's and holds no bytes of its txid, or
+/// others, takes the chunk's alone. An action whose bytes were left to its
+/// proof's row is one that holds them.
+#[tokio::test]
+async fn a_newer_row_without_its_bytes_takes_them_from_an_older_chunk_row() {
+    for held in [Vec::new(), anothers()] {
+        let source = Source::new().await;
+        let given = Given::new(&source).await;
+        synced(&source, &source.store, &given.store, None).await;
+        for table in TABLES {
+            let newer = format!("UPDATE {table} SET updated_at = ?1, raw_tx = ?2");
+            sqlx::query(sqlx::AssertSqlSafe(newer))
+                .bind(Utc::now() + chrono::Duration::days(1))
+                .bind(&held)
+                .execute(given.store.writer())
+                .await
+                .unwrap();
+        }
+        let none = "UPDATE transactions SET raw_tx = NULL WHERE length(raw_tx) = 0";
+        let none = sqlx::query(none).execute(given.store.writer());
+        none.await.unwrap();
+        let (x, p) = (&source.x, &source.p);
+        let before = (
+            every_other_column(&given, x).await,
+            every_other_column(&given, p).await,
+        );
+        synced(&source, &source.store, &given.store, None).await;
+        let of_x = if held.is_empty() {
+            "none, its own, its own"
+        } else {
+            "its own, its own, its own"
+        };
+        assert_eq!(given.rows(x).await, of_x);
+        assert_eq!(given.rows(p).await, "its own, its own, no row");
+        let after = (
+            every_other_column(&given, x).await,
+            every_other_column(&given, p).await,
+        );
+        assert_eq!(after, before);
+        assert!(given.said(p).await.contains("1 input on record"));
     }
 }
 

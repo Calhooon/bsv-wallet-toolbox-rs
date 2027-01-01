@@ -227,11 +227,10 @@ pub(crate) async fn store_validated_proof_on(
         // none where no row has one.
         let own = copy.as_ref().map_or(&[][..], |copy| &copy.raw_tx);
         let righted = sqlx::query(
-            "UPDATE proven_txs SET raw_tx = ?1, updated_at = ?2 \
-             WHERE txid IN (?3, lower(?3), upper(?3)) AND raw_tx <> ?1",
+            "UPDATE proven_txs SET raw_tx = ?1 \
+             WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1",
         )
         .bind(own)
-        .bind(now)
         .bind(p.txid)
         .execute(&mut *conn)
         .await?;
