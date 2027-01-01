@@ -205,7 +205,7 @@ async fn a_second_proof_of_it_changes_nothing() {
 
 /// L spends A, which T spends, and B. The write that completes T on its proof
 /// ends L, whatever it reads: nothing is posted of it after, its change is
-/// closed, A is lost to it for good, and B comes back once it reads unspent.
+/// closed, A is lost to it for good, and B is free in that write.
 #[tokio::test]
 async fn the_write_that_completes_a_payment_ends_a_later_one_of_its_coin() {
     for (t_reads, word_of_l) in [
@@ -237,7 +237,7 @@ async fn the_write_that_completes_a_payment_ends_a_later_one_of_its_coin() {
             .await
             .unwrap();
         assert_eq!(lost, [s.a.clone()], "{case}");
-        assert_eq!(listed(&s.w).await, only(&[&s.t]), "{case}");
+        assert_eq!(listed(&s.w).await, only(&[&s.t, &s.b]), "{case}");
         if let Some(txid) = &txid {
             assert_eq!(s.change_of(txid).await, "closed", "{case}");
             let auth = auth(&s).await;

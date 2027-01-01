@@ -252,7 +252,7 @@ pub(crate) async fn complete_on_proof(
 /// competing spend (`StorageSqlx::end_beaten_on`): its request `doubleSpend`,
 /// what is built on it ended with it, the coins the proof spends marked lost,
 /// no provider asked and none told it is posted. The coins it held beside them
-/// stay locked and the locked-input re-check takes them up at its next pass.
+/// are free in the same write, on the same proof (`ended_line::give_back_on`).
 ///
 /// Left as it is: one its caller keeps (`nosend`, `nonfinal`), whose abort is
 /// theirs; a received one, which `beaten.rs` ends; one the chain shows; and
