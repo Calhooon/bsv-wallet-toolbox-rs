@@ -25,7 +25,9 @@
 //! reads (`competitor_proof.rs`, `abort_recovery::failed_outgoing_rows`).
 //! A `spent-proven` check with no spender on record is evidence too, unless
 //! the txid holds a proof this store checked; one whose recorded spender is
-//! the txid itself is not.
+//! the txid itself is not. The mark with no spender may be the transaction's
+//! own spend of its coin, which its proof alone tells: the unfail pass asks for
+//! it ([`only_its_proof_tells_on`]).
 //!
 //! A stored competitor whose proof row has no root-check record is asked of
 //! the tracker by every writer of a word BEFORE its write, with no lock
@@ -173,17 +175,40 @@ pub(crate) fn received_txids(candidates: &[(i64, String, bool)]) -> Vec<String> 
     txids
 }
 
-/// Is there a `spent-proven` check at `outpoint` (on an output row there,
-/// `spent_by` narrowed to `spent_by_row` or nothing when given) that is
-/// evidence against `txid`? It is, unless the recorded spender is `txid`
-/// itself, or no spender is on record and `txid` holds a proof this store
-/// checked (then the mark is its own spend).
+/// Is there a `spent-proven` check at `outpoint` that is evidence against
+/// `txid` ([`mark_against_on`])?
 pub(crate) async fn spent_proven_against_on(
     conn: &mut SqliteConnection,
     txid: &str,
     outpoint: &(String, u32),
     spent_by_row: Option<i64>,
 ) -> Result<bool> {
+    let mark = mark_against_on(conn, txid, outpoint, spent_by_row).await?;
+    Ok(mark.is_some())
+}
+
+/// A `spent-proven` check that is evidence against a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkAgainst {
+    /// Another transaction is on record as the spender, on a checked proof.
+    Another,
+    /// Nobody is: the locked-input re-check wrote that the coin is spent on
+    /// chain, and that may be the transaction's own spend of it. Its own
+    /// checked proof says so.
+    Unnamed,
+}
+
+/// The `spent-proven` check at `outpoint` (on an output row there, `spent_by`
+/// narrowed to `spent_by_row` or nothing when given) that is evidence against
+/// `txid`. One is, unless the recorded spender is `txid` itself, or no spender
+/// is on record and `txid` holds a proof this store checked (then the mark is
+/// its own spend).
+async fn mark_against_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    outpoint: &(String, u32),
+    spent_by_row: Option<i64>,
+) -> Result<Option<MarkAgainst>> {
     let (source, vout) = outpoint;
     let proven: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outputs o \
@@ -198,15 +223,15 @@ pub(crate) async fn spent_proven_against_on(
     .fetch_one(&mut *conn)
     .await?;
     if proven == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let spenders = super::competitor_proof::checked_spenders_on(conn, outpoint).await?;
     if spenders.iter().any(|s| !s.eq_ignore_ascii_case(txid)) {
-        return Ok(true);
+        return Ok(Some(MarkAgainst::Another));
     }
     if !spenders.is_empty() {
         // The recorded spender is the txid itself: the mark is its own spend.
-        return Ok(false);
+        return Ok(None);
     }
     // No spender on record (a mark the locked-input re-check wrote): it is
     // evidence unless the txid holds a proof this store checked.
@@ -218,7 +243,30 @@ pub(crate) async fn spent_proven_against_on(
         .bind(txid)
         .fetch_one(&mut *conn)
         .await?;
-    Ok(!checked)
+    Ok((!checked).then_some(MarkAgainst::Unnamed))
+}
+
+/// Whether `txid`, which ended, is kept from a take by marks that name no
+/// spender alone ([`MarkAgainst::Unnamed`]). No word of the transaction tells
+/// whose spend they are: its own checked proof does, which takes them for its
+/// own.
+pub(crate) async fn only_its_proof_tells_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<bool> {
+    let outpoints = word_outpoints_on(conn, txid).await?;
+    let ended = super::abort_recovery::failed_outgoing_rows(conn, txid, &outpoints).await?;
+    let mut unnamed = false;
+    for row in ended {
+        for outpoint in &outpoints {
+            match mark_against_on(conn, txid, outpoint, Some(row.transaction_id)).await? {
+                Some(MarkAgainst::Another) => return Ok(false),
+                Some(MarkAgainst::Unnamed) => unnamed = true,
+                None => {}
+            }
+        }
+    }
+    Ok(unnamed)
 }
 
 /// What a word does to a received row whose only evidence is a stored proof

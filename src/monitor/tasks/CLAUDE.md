@@ -45,7 +45,7 @@ This module defines the monitor task system that runs periodic background operat
 |------|-------|---------|
 | `mod.rs` | 186 | Module root with `MonitorTask` trait, `TaskResult`, and `TaskType` enum (12 variants) |
 | `check_for_proofs.rs` | 165 | `CheckForProofsTask` - fetches merkle proofs for unconfirmed transactions |
-| `check_no_sends.rs` | 199 | `CheckNoSendsTask` - retrieves proofs for 'nosend' transactions |
+| `check_no_sends.rs` | 242 | `CheckNoSendsTask` - retrieves proofs for 'nosend' transactions |
 | `clock.rs` | 113 | `ClockTask` - tracks minute-level clock events |
 | `fail_abandoned.rs` | 91 | `FailAbandonedTask` - marks abandoned transactions as failed |
 | `monitor_call_history.rs` | 181 | `MonitorCallHistoryTask<V>` - generic service call statistics logger |
@@ -289,8 +289,9 @@ CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 1. Resets `check_now` flag
 2. Queries `proven_tx_reqs` with status: `NoSend`
 3. For each transaction, checks for merkle proof via `get_merkle_path(txid, false)`
-4. If proof found: logs success with block height/hash, increments processed count, calls `storage.synchronize_transaction_statuses()` to persist proof state (note: `synchronize_transaction_statuses` covers unmined/unknown/callback/sending/unconfirmed statuses but does not directly persist nosend proofs — full nosend proof persistence requires a dedicated `MonitorStorage` method)
+4. If a proof is found: hands it to `storage.ingest_push_proof()`, which checks it and completes every row of the transaction whatever its status; counted only where it was taken
 5. If not found: logs debug, will retry on next daily cycle
+6. Keeps its turn (`storage.keep_task_run()`) at the first answer of a provider, or with nothing to ask; a run in which no provider answered or the headers could not be asked is due again in an hour (a proof the headers refute is an answer)
 
 #### SendWaitingTask (send_waiting.rs)
 
@@ -520,7 +521,7 @@ SyncWhenIdleTask::default() -> Self           // Implements Default (same as new
 | Task | Queries Statuses | Updates To |
 |------|------------------|------------|
 | `CheckForProofsTask` | `Unmined`, `Unknown`, `Callback`, `Sending`, `Unconfirmed` | `Completed` (on proof) |
-| `CheckNoSendsTask` | `NoSend` | Calls `synchronize_transaction_statuses()` on proof discovery |
+| `CheckNoSendsTask` | `NoSend` | `Completed` (on proof, by `ingest_push_proof()`) |
 | `SendWaitingTask` | via `send_waiting_transactions()` | `Unmined` (success), `Failed` (double-spend) |
 | `FailAbandonedTask` | via `abort_abandoned()` | Calls `abort_action` on stale unsigned/unprocessed txs |
 | `UnfailTask` | via `un_fail()` | `Unmined` (on-chain), `Invalid` (not found) |

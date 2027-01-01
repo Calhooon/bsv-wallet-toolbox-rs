@@ -2444,6 +2444,23 @@ impl MonitorStorage for WalletStorageManager {
             .await
     }
 
+    async fn claim_task_run(
+        &self,
+        task: &str,
+        every: std::time::Duration,
+        again: std::time::Duration,
+    ) -> Result<crate::storage::TaskTurn> {
+        let task = task.to_string();
+        self.run_as_writer(|active| async move { active.claim_task_run(&task, every, again).await })
+            .await
+    }
+
+    async fn keep_task_run(&self, task: &str) -> Result<()> {
+        let task = task.to_string();
+        self.run_as_writer(|active| async move { active.keep_task_run(&task).await })
+            .await
+    }
+
     async fn find_proven_txs_by_block_hash(
         &self,
         block_hash: &str,

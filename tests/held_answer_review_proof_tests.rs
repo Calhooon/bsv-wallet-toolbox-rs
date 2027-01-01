@@ -142,6 +142,10 @@ async fn aborted(mode: u8) -> (Fixture, Arc<Switch>, common::SpendParts) {
         .ok()
         .unwrap();
     store.set_chain_tracker(tracker.clone()).await;
+    // The proof's block has aged.
+    MonitorStorage::set_max_acceptable_proof_height(&store, PROVEN_HEIGHT)
+        .await
+        .unwrap();
     let f = seed(&store, &parts, Cause::AbortFree).await;
     abort_now(&f, Cause::AbortFree).await;
     (f, tracker, parts)

@@ -1,10 +1,11 @@
 use super::WriteOne;
 use super::{
-    FindProvenTxReqsArgs, ProvenTxReqStatus, Result, StorageSqlx, UtxoVerdict, WalletServices,
-    WalletStorageReader,
+    FindProvenTxReqsArgs, ProofIngestOutcome, ProvenTxReqStatus, Result, StorageSqlx, UtxoVerdict,
+    WalletServices, WalletStorageReader,
 };
 use crate::error::Error;
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
+use crate::services::GetMerklePathResult;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt, readable, Unreadable};
 use crate::storage::sqlx::stored_spenders::{
@@ -214,6 +215,37 @@ impl StorageSqlx {
 
         tracing::info!("un_fail: restored transaction {}", txid);
         Ok(true)
+    }
+
+    /// Whether `txid` is one that a coin it spends, marked spent on chain with
+    /// nobody named, keeps from every word (`word_scope`): then its own proof
+    /// is asked for in the place of a word.
+    async fn only_its_proof_tells(&self, txid: &str) -> Result<bool> {
+        let mut conn = self.pool().acquire().await?;
+        super::super::word_scope::only_its_proof_tells_on(&mut conn, txid).await
+    }
+
+    /// Hands the path found of `txid` to the store, which checks it and
+    /// completes the transaction. `false`: none was found, or none is taken.
+    async fn completes_on(&self, txid: &str, found: &GetMerklePathResult) -> Result<bool> {
+        let (Some(path), Some(header)) = (&found.merkle_path, &found.header) else {
+            return Ok(false);
+        };
+        let Ok(path) = hex::decode(path) else {
+            return Ok(false);
+        };
+        let kept = self
+            .ingest_merkle_proof(txid, &path, header.height, &header.hash, None)
+            .await?;
+        let completed = matches!(kept, ProofIngestOutcome::Ingested(_));
+        if completed {
+            tracing::warn!(
+                txid = %txid,
+                marker = "completed_on_its_own_spend",
+                "un_fail: a coin marked spent on chain is spent by the transaction itself: its proof completes it"
+            );
+        }
+        Ok(completed)
     }
 
     /// The outputs withheld (`stored_spenders::WITHHELD_EVENT` records),
@@ -501,6 +533,16 @@ impl StorageSqlx {
             if txid.is_empty() {
                 continue;
             }
+            if self.only_its_proof_tells(&txid).await? {
+                let completed = match services.get_merkle_path(&txid, false).await {
+                    Ok(found) => self.completes_on(&txid, &found).await?,
+                    Err(_) => false,
+                };
+                if !completed {
+                    self.restamp_false_fail_candidate(req_id, now).await?;
+                }
+                continue;
+            }
             // EVERY status source, not only the one that refused it
             // (Calgooon/zanaadu-v2#357): the status sources first, then each
             // broadcaster's own status read and a tracker-checked merkle
@@ -558,6 +600,11 @@ impl StorageSqlx {
             // Check if transaction has a merkle path on-chain
             match services.get_merkle_path(&req.txid, false).await {
                 Ok(result) if result.merkle_path.is_some() => {
+                    if self.only_its_proof_tells(&req.txid).await?
+                        && self.completes_on(&req.txid, &result).await?
+                    {
+                        continue;
+                    }
                     self.recover_false_failed_req(req.proven_tx_req_id, &req.txid)
                         .await?;
                 }

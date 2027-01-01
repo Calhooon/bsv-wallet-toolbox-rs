@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MockChainTracker};
 
-use super::checked_evidence_tests::{checked, r_checked, take, z_r_proven_unrecorded};
+use super::checked_evidence_tests::{checked, r_recorded, take, z_r_proven_unrecorded};
 use super::competitor_proof::TakeApplied;
 use super::held_receipt_scope_tests::{
     p_raw, r_raw, read, seed, write_word, Cell, Writer, HEIGHT, P_HEIGHT,
@@ -194,7 +194,7 @@ async fn seen_by(c: &Cell) -> Vec<String> {
 #[tokio::test]
 async fn a_seen_frame_beside_a_checked_competitor_proof_lifts_nothing() {
     let c = seed("sending").await;
-    let r = r_checked(&c).await;
+    let r = r_recorded(&c).await;
     assert!(!seen_frame(&c).await);
     let got = read(&c).await;
     assert_eq!(

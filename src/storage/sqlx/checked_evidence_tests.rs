@@ -235,6 +235,17 @@ pub(super) async fn z_r_proven_unrecorded(c: &Cell, height: u32) -> String {
     r
 }
 
+/// [`z_r_proven_unrecorded`] with its root-check record, P's rows as they were: an
+/// earlier version ended nothing in the write that completed R.
+pub(super) async fn r_recorded(c: &Cell) -> String {
+    let r = z_r_proven_unrecorded(c, HEIGHT).await;
+    let mut conn = c.s.writer().acquire().await.unwrap();
+    super::proof_root_checks::record_root_checked_on(&mut conn, &r, HEIGHT, &r)
+        .await
+        .unwrap();
+    r
+}
+
 /// A proof row of R this store has not checked, beside a take of P: the
 /// take asks the tracker. Its root confirmed, the take is refused and the
 /// root-check record is written in the take's write; at a height whose
@@ -271,7 +282,7 @@ async fn a_competitors_proof_of_no_height_holds_up_no_take_and_ends_no_payment()
             let beside = || async {
                 let c = seed("sending").await;
                 let r = match recorded {
-                    true => r_checked(&c).await,
+                    true => r_recorded(&c).await,
                     false => z_r_proven_unrecorded(&c, HEIGHT).await,
                 };
                 let sql = format!("UPDATE proven_txs SET height = {held} WHERE txid = '{r}'");
