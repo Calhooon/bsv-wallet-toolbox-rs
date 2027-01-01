@@ -1492,6 +1492,18 @@ pub struct HeaderTrackerState {
     pub ring: Vec<(u32, String)>,
 }
 
+/// Whether a monitor task whose last run the store keeps runs now, as
+/// [`MonitorStorage::claim_task_run`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskTurn {
+    /// The store keeps no last run: the task's host has its own schedule alone.
+    NotKept,
+    /// It runs now, and when it is due after that is on record.
+    Taken,
+    /// It ran less than its interval ago, and is due after this long.
+    DueIn(Duration),
+}
+
 /// Storage operations used by the monitor daemon.
 ///
 /// This trait provides dedicated methods for background monitoring tasks.
@@ -1528,6 +1540,28 @@ pub trait MonitorStorage: WalletStorageProvider {
     /// Persist the header task's state (see `load_header_tracker_state`).
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
         let _ = state;
+        Ok(())
+    }
+
+    /// Takes the next run of `task`, one that runs once in `every` however often
+    /// its host restarts and however many hosts there are: where its last run is
+    /// absent or that long ago, the write that reads it makes it due next after
+    /// `again`. A run that did what it is for keeps its turn for all of `every`
+    /// ([`Self::keep_task_run`]); one that was cut short, or that nobody
+    /// answered, is due after `again`.
+    async fn claim_task_run(
+        &self,
+        task: &str,
+        every: Duration,
+        again: Duration,
+    ) -> Result<TaskTurn> {
+        let _ = (task, every, again);
+        Ok(TaskTurn::NotKept)
+    }
+
+    /// Now is written as the last run of `task` ([`Self::claim_task_run`]).
+    async fn keep_task_run(&self, task: &str) -> Result<()> {
+        let _ = task;
         Ok(())
     }
 

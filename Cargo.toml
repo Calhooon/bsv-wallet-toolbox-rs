@@ -113,6 +113,8 @@ futures = "0.3"
 # The storage fixtures' error type (tests/fixtures); the library names none.
 anyhow = "1.0"
 tempfile = "3"
+# A clock the monitor's tests move by hand.
+tokio = { version = "1", features = ["full", "test-util"] }
 mockito = "1.4"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 

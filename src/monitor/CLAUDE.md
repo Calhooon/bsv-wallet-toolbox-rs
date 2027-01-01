@@ -93,7 +93,7 @@ where
 - `with_offer_pace(storage, services, options, pace)` - The same with the host's threshold, cap and count for offering a payment again (`offer_pace.rs`, #943); refuses a wait below one second
 - `unfail_without_recheck()` - This monitor with the `unfail` task run without the re-check of locked inputs; `review_status_without_give_back()` - with the `review_status` task giving no coin back. Each is chained on a constructor, holds for `start()` and `run_once()`, and is no field of `MonitorOptions`, which hosts write out in full (#1085)
 - `start()` - Spawn all 12 enabled tasks as background tokio tasks
-- `stop()` - Cancel all running tasks
+- `stop()` - Cancel all running tasks, wait until each is over and release its lock
 - `is_running()` - Check daemon status
 - `run_once()` - Execute all enabled tasks once (useful for testing)
 - `health()` - Returns `MonitorHealth` snapshot with per-task health info
@@ -422,9 +422,11 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 
 **Workflow:**
 1. Query proven_tx_reqs with 'nosend' status
-2. For each transaction, check if it has been mined externally
-3. If proof found, update status accordingly
-4. Continue on errors, collecting them in result
+2. Ask the services for one merkle path of each
+3. Hand a path found to `MonitorStorage::ingest_push_proof`, which checks it and completes the request and every row of the txid, a `failed` one included. A payment aborted here whose request reads `nosend` heals by this alone (#942)
+4. A proof of a block that has not aged is asked for again at the next run; one the store does not take, and an error, go in the result
+
+Its last run is kept in the store (`MonitorStorage::claim_task_run`, `monitor_state`): five minutes after `start()` it runs where that is absent or a day old, else once the day is over, so a host that restarts every hour runs it once a day. The run is kept (`keep_task_run`) at the first answer of a provider, or where there is nothing to ask; one nobody answered, or that was cut short, is due again in an hour. Over a store that keeps none (a remote one) the first run comes 24 hours after `start()`; a proof found there is handed to nobody, and that is no error. `run_once()` runs it whatever the store keeps. Witness `tests/restarted_host_tests.rs`.
 
 #### ReorgTask
 
@@ -636,7 +638,7 @@ for (task_type, result) in results {
 | monitor_call_history | 12 minutes | No |
 | review_status | 15 minutes | No |
 | purge | 1 hour | No |
-| check_no_sends | 24 hours | No |
+| check_no_sends | 24 hours, by the store's record of its last run | No (five minutes after a start at the soonest) |
 
 ## Dependencies
 
@@ -673,10 +675,12 @@ Individual tasks use:
 
 ### Graceful Shutdown
 
-When `stop()` is called or the `Monitor` is dropped:
+When `stop()` is called:
 1. The `running` flag is set to `false`
-2. All spawned task handles are aborted
-3. Tasks will complete their current iteration before stopping
+2. All spawned task handles are aborted: a run ends at the point it waits at
+3. Each is waited for, and the lock it held is released, so a monitor started next over the same store runs the task
+
+A `Monitor` that is dropped does 1 alone: each task ends at its next look at the flag.
 
 ### Task Lifecycle
 
