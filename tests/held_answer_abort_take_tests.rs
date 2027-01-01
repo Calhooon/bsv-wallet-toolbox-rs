@@ -12,8 +12,9 @@
 //! the request's history (`takenAfterAbort`); an input another action
 //! spent meanwhile stays with that action. A `failed` that is not a
 //! release on no evidence (a competitor's checked proof, the retire path's
-//! `failed` with its inputs locked, a received transaction) is not
-//! recovered by a take.
+//! `failed` with its inputs locked) is not recovered by a take. A received
+//! payment that has ended comes back on a take with its request
+//! (`ended_received_take_tests.rs`).
 //!
 //! The matrix: the take's writer (send-waiting with the abort landing during its post, the
 //! retire path's status source, the unfail task, the wallet's own post) by
@@ -91,12 +92,11 @@ fn judge(act: Act, cause: Cause, got: &Reading) -> Option<String> {
                 && got.inputs == want_inputs("own")
                 && !got.taken_after_abort
         }
+        // Ended, it is not posted by the send-waiting pass, which so hears no
+        // take of it; each other writer's take brings it back.
         Cause::Received => {
-            let lifted = act == Act::Unfail;
-            let request = match act {
-                Act::SendWaiting => "invalid",
-                _ => "unmined",
-            };
+            let lifted = act != Act::SendWaiting;
+            let request = if lifted { "unmined" } else { "invalid" };
             got.row.as_deref() == Some(if lifted { "unproven" } else { "failed" })
                 && got.request.as_deref() == Some(request)
                 // Recovered, it is the spender of the coins it consumed.

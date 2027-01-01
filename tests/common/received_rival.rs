@@ -16,7 +16,7 @@ use super::common::{self, World};
 
 pub const Q_HEIGHT: u32 = bsv_rs::script::ProtocolEra::MAINNET_GENESIS_HEIGHT + 150;
 /// What Q is worth to the wallet, where it pays it.
-const Q_WORTH: u64 = 500;
+pub const Q_WORTH: u64 = 500;
 
 /// Q: the call that presents it with its proof, and the one without.
 pub struct Other {

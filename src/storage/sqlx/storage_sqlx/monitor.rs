@@ -299,7 +299,8 @@ impl StorageSqlx {
         // raised, and the send-waiting pass, which asks the tracker before
         // its own take, applies or refuses it; with none the write lifts
         // the request to `unmined` and every row of the txid neither
-        // `failed` nor `completed` to `unproven`, and records the
+        // `failed` nor `completed` to `unproven`, brings back a payment
+        // that has ended (`abort_recovery`), and records the
         // provider's `seen` beside them.
         let keeps = |history: &str| heard::pushed(history, provider, word?);
         let mut tx = self.write_tx().await?;
@@ -311,7 +312,8 @@ impl StorageSqlx {
             // to read (a replayed frame, a txid another take lifted): the
             // provider's take is recorded unless a competitor stands or
             // waits beside it, and nothing else is written. A `failed`
-            // outgoing row is the take write's to judge by its state.
+            // outgoing row, and a received one beside none that stands, is
+            // the take write's to judge by its state.
             if check.standing.is_none() && check.undecided.is_none() {
                 super::super::held_receipts::record_take_on(
                     &mut tx,
@@ -419,8 +421,9 @@ impl StorageSqlx {
 }
 
 /// Of `txid`: its rows a take would lift, its requests a take would raise,
-/// its `failed` outgoing rows, which a take reads by their state
-/// (`abort_recovery`), and every row and request the store holds of it.
+/// its `failed` rows a take reads by their state (`abort_recovery`: the
+/// outgoing ones, and the received ones where none of its rows stands), and
+/// every row and request the store holds of it.
 async fn seen_counts_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -432,7 +435,9 @@ async fn seen_counts_on(
            (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1 \
               AND status NOT IN ('completed', 'unmined')), \
            (SELECT COUNT(*) FROM transactions WHERE txid = ?1 \
-              AND status = 'failed' AND is_outgoing = 1), \
+              AND status = 'failed' AND (is_outgoing = 1 OR NOT EXISTS ( \
+                SELECT 1 FROM transactions live WHERE live.txid = ?1 \
+                  AND live.status <> 'failed'))), \
            (SELECT COUNT(*) FROM transactions WHERE txid = ?1) \
              + (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1)",
     )
