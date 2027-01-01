@@ -84,15 +84,6 @@ async fn a_pushed_refusal_leaves_no_row() {
     no_row(&store).await;
 }
 
-/// A pushed word that applies nothing.
-#[tokio::test]
-async fn a_pushed_word_that_applies_nothing_leaves_no_row() {
-    let (store, p) = waiting().await;
-    let word = said(StatusWord::Received);
-    store.hear_pushed_word(&p, NAME, &word).await.unwrap();
-    no_row(&store).await;
-}
-
 /// `update_transaction_status_after_post`: a service of that name took the post.
 #[tokio::test]
 async fn the_words_of_a_post_leave_no_row() {

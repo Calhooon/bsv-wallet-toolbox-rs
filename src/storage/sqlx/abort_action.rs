@@ -454,8 +454,10 @@ async fn abort_broadcast(
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it. Also beside another row of the transaction that stands:
-    // its coins were given back, so nothing may post it. That row waits for a
-    // word or a proof, which the unfail pass goes on asking for.
+    // the payment was given up, so nothing may post it. A coin released above
+    // that such a row spends, by bytes the store holds, was closed again as
+    // spent by that row. That row waits for a word or a proof, which the unfail
+    // pass goes on asking for.
     sqlx::query(concat!(
         "UPDATE proven_tx_reqs SET status = 'invalid', ",
         one_more_attempt!(),
