@@ -220,10 +220,11 @@ pub(crate) async fn store_validated_proof_on(
         return Ok(StoreProofOutcome::ProvesNothing);
     }
     let now = chrono::Utc::now();
-    if copy.as_ref().is_some_and(|copy| copy.heals_proof_row) {
+    if copy.as_ref().is_none_or(|copy| copy.heals_proof_row) {
         // The held proof row's own copy, if there is one, is not this
         // transaction's: it takes the copy that hashes, so this proof and every
-        // later one (a re-anchor included) are judged by the right bytes.
+        // later one (a re-anchor included) are judged by the right bytes, and
+        // none where no row has one.
         let own = copy.as_ref().map_or(&[][..], |copy| &copy.raw_tx);
         let righted = sqlx::query(
             "UPDATE proven_txs SET raw_tx = ?1, updated_at = ?2 \
@@ -237,8 +238,9 @@ pub(crate) async fn store_validated_proof_on(
         if righted.rows_affected() > 0 {
             tracing::warn!(
                 txid = %p.txid,
+                own = !own.is_empty(),
                 marker = "proof_row_bytes_healed",
-                "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes"
+                "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes, or none where none is held"
             );
         }
     }
@@ -354,15 +356,16 @@ pub(crate) async fn store_validated_proof_on(
             (proven_tx_id, Written::InPlace)
         }
         None => {
-            // No row: `OR IGNORE` passes over a NULL in place of the bytes too.
+            // No row: `OR IGNORE` passes over a NULL in place of the bytes too,
+            // where nothing holds any. Bytes that are not its own are none.
             let inserted: Option<(i64,)> = sqlx::query_as(
                 r#"
                 INSERT OR IGNORE INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?,
                     COALESCE(
                         ?,
-                        (SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1),
-                        (SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
+                        (SELECT X'' FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1),
+                        (SELECT X'' FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
                     ),
                     ?, ?)
                 RETURNING proven_tx_id
@@ -377,7 +380,7 @@ pub(crate) async fn store_validated_proof_on(
             .bind(
                 copy.as_ref()
                     .map(|copy| &copy.raw_tx[..])
-                    .or(p.raw_tx),
+                    .or(p.raw_tx.map(|_| &[][..])),
             )
             .bind(p.txid)
             .bind(p.txid)

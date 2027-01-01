@@ -271,3 +271,48 @@ async fn a_held_proof_row_is_the_one_row_of_its_txid_whatever_its_spelling() {
         assert_eq!(linked, ("completed".into(), held, i64::from(HEIGHT)));
     }
 }
+
+/// A proof kept where no row holds its transaction's own bytes, and others, or
+/// none, stand where they belong: its row holds empty ones.
+#[tokio::test]
+async fn a_proof_kept_with_no_right_copy_at_hand_holds_no_bytes() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    for (name, action, request) in [
+        ("others in both", Some(&wrong[..]), &wrong[..]),
+        ("others on the action", Some(&wrong[..]), &[][..]),
+        ("others on the request", None, &wrong[..]),
+        ("none", None, &[][..]),
+    ] {
+        let s = storage().await;
+        let (user_id, _) = seed_user(&s).await;
+        insert_req(&s, &txid, request, "unmined", 0, None, Utc::now()).await;
+        seed_completed_tx(&s, user_id, &txid, None, action).await;
+        let kept = keep_proof(&s, &txid).await;
+        assert!(
+            matches!(kept, ProofIngestOutcome::Ingested(_)),
+            "{name}: {kept:?}"
+        );
+        let bytes: Vec<_> = proof_rows(&s).await.into_iter().map(|row| row.2).collect();
+        assert_eq!(bytes, [Vec::<u8>::new()], "{name}");
+    }
+}
+
+/// So does a proof row that is held with another transaction's bytes, whether
+/// it holds the proof that is kept or another.
+#[tokio::test]
+async fn a_held_proof_row_with_no_right_copy_at_hand_is_left_no_bytes() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    for height in [HEIGHT, HEIGHT - 1] {
+        let s = storage().await;
+        let (path, _) = honest_path(&txid, height);
+        let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+        let held = insert_proven(&s, &txid, height, &block, &wrong, &path).await;
+        let (user_id, _) = seed_user(&s).await;
+        seed_completed_tx(&s, user_id, &txid, None, Some(&wrong)).await;
+        keep_proof(&s, &txid).await;
+        let row = (held, txid.clone(), Vec::new());
+        assert_eq!(proof_rows(&s).await, [row], "{height}");
+    }
+}
