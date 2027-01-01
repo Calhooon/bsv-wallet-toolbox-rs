@@ -142,37 +142,48 @@ async fn damaged(table: &str, id: &str, row: i64, bytes: &str, met: Met) -> File
     file
 }
 
-/// What an opening that meets such a row answers, at both doors and again at
-/// the next opening: the first is refused, and so is a later one that reads
-/// bytes that are no text. No opening names the row.
+/// The store opens at both doors, and again: the row is left as it is, named
+/// once by each opening that reads it, and what every other row spends is in
+/// the index. The first opening's mark goes past the row, so the next one does
+/// not read it.
 #[tokio::test]
-async fn an_opening_that_meets_a_txid_stored_as_bytes() {
+async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
     let (heard, _guard) = warnings::Warnings::heard();
     for (table, id, row) in ROWS {
         for bytes in BYTES {
             for by in [By::MakeAvailable, By::Migrate] {
                 for met in [Met::AtFirst, Met::Later, Met::Never] {
                     let scene = format!("{table}, {bytes}, by {by:?}, met {met:?}");
-                    let refused = match met {
-                        Met::AtFirst => true,
-                        Met::Later => bytes != "X'01'",
-                        Met::Never => false,
-                    };
                     let file = damaged(table, id, row, bytes, met).await;
+                    let txid = format!("SELECT hex(txid) FROM {table} WHERE {id} = {row}");
                     for again in [false, true] {
                         heard.with("");
-                        match opened(&file, by).await {
-                            Ok(store) => {
-                                assert!(!refused, "{scene}, again: {again}");
-                                assert_eq!(missing(&store).await, [], "{scene}");
-                                close(store).await;
-                            }
-                            Err(e) => {
-                                assert!(refused, "{scene}, again: {again}: {e}");
-                                assert!(e.contains("decoding column"), "{scene}: {e}");
-                            }
-                        }
-                        assert_eq!(heard.with(LEFT), [""; 0], "{scene}");
+                        let store = opened(&file, by).await;
+                        let store = store.unwrap_or_else(|e| panic!("{scene}, {again}: {e}"));
+                        let named = heard.with(LEFT);
+                        let reads = match met {
+                            Met::AtFirst => !again,
+                            Met::Later => true,
+                            Met::Never => false,
+                        };
+                        assert_eq!(named.len(), usize::from(reads), "{scene}: {named:?}");
+                        let entity = match table {
+                            "transactions" => "transaction",
+                            "proven_tx_reqs" => "provenTxReq",
+                            _ => "provenTx",
+                        };
+                        let its_name = format!("left=1 rows=the row of {entity} {row} cannot");
+                        assert!(named.iter().all(|n| n.contains(&its_name)), "{named:?}");
+                        assert_eq!(missing(&store).await, [], "{scene}");
+                        let held: String = sqlx::query_scalar(sqlx::AssertSqlSafe(txid.clone()))
+                            .fetch_one(store.pool())
+                            .await
+                            .unwrap();
+                        assert!(
+                            held.len() == if bytes == "X'01'" { 2 } else { 64 },
+                            "{held}"
+                        );
+                        close(store).await;
                     }
                 }
             }
