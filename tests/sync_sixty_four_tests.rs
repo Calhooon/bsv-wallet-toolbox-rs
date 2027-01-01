@@ -422,3 +422,29 @@ async fn a_64_byte_transactions_completed_rows_that_name_no_proof_row_are_stored
         ("unproven".into(), false, "unmined".into(), false, 0)
     );
 }
+
+/// What the rows of a 65-byte transaction become where the peer's action and
+/// request carry another transaction's 64 bytes, beside its proof row: judged
+/// by the copy the store holds, which a path can prove.
+#[tokio::test]
+async fn another_transactions_64_bytes_do_not_unlink_a_proof() {
+    let (p, _) = mined(65);
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let mut t = transaction(1, "r", Some(&p.txid));
+    t.status = TransactionStatus::Completed;
+    t.proof_txid = Some(p.txid.clone());
+    t.raw_tx = Some(sixty_four::tx_of_len(64, 0x52));
+    let mut r = request(1, &p.txid, Some(p.proven_tx_id));
+    r.status = ProvenTxReqStatus::Completed;
+    r.raw_tx = t.raw_tx.clone();
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_txs = Some(vec![p.clone()]);
+    chunk.transactions = Some(vec![t]);
+    chunk.proven_tx_reqs = Some(vec![r]);
+    s.process_sync_chunk(args_for(ALICE), chunk).await.unwrap();
+    assert_eq!(
+        held_rows(&s, &p.txid).await,
+        ("unproven".into(), false, "unmined".into(), false, 1)
+    );
+}

@@ -1,0 +1,520 @@
+//! WHAT A SYNC STORES AND SENDS WHERE A ROW'S BYTES ARE NOT ITS TXID'S (#977).
+//!
+//! A chunk brings a transaction in three rows: its action's, its request's and
+//! its proof's. X is a received coin, proven; P is a payment of the wallet's
+//! that waits to be sent. A test puts another transaction's bytes in one of the
+//! rows a chunk brings of them, or in all, for a store that holds nothing of
+//! the transaction and for one that does: what the rows hold after, what the
+//! sender is told, and what each reader then makes of it, recorded in
+//! `vectors/stored_bytes.txt`.
+#![cfg(feature = "sqlite")]
+
+#[path = "common/received_spend.rs"]
+mod common;
+#[path = "common/kept_net.rs"]
+mod kept_net;
+#[path = "common/recorded.rs"]
+mod recorded;
+#[path = "common/standing.rs"]
+mod standing;
+
+use std::fmt::Write;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::transaction::{Beef, Transaction};
+use bsv_rs::wallet::*;
+use bsv_wallet_toolbox_rs::storage::entities::TableProvenTx;
+use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncChunk, SyncOffset};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageSync,
+    WalletStorageWriter,
+};
+use kept_net::Net;
+use recorded::recorded;
+use standing::{each_mined, fund, mined_at, open, payment_of, Headers, APP, HEIGHT, SUFFIXES};
+
+const TABLES: [&str; 3] = ["transactions", "proven_tx_reqs", "proven_txs"];
+
+/// The rows a chunk brings with another transaction's bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wrong {
+    Action,
+    Request,
+    Proof,
+    Every,
+    /// Every row, and with no bytes at all.
+    EveryEmpty,
+}
+
+impl Wrong {
+    fn has(self, row: Wrong) -> bool {
+        self == row || matches!(self, Wrong::Every | Wrong::EveryEmpty)
+    }
+
+    fn brings(self) -> Option<Vec<u8>> {
+        (self != Wrong::EveryEmpty).then(anothers)
+    }
+}
+
+/// What the store that is given the chunk holds of the transaction, in every
+/// row it has of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    NoRow,
+    Own,
+    Anothers,
+    Nothing,
+}
+
+const HELD: [Held; 4] = [Held::NoRow, Held::Own, Held::Anothers, Held::Nothing];
+
+fn anothers() -> Vec<u8> {
+    common::competitor_of(&"22".repeat(32), 0).to_binary()
+}
+
+/// The wallet whose rows travel.
+struct Source {
+    root: PrivateKey,
+    store: StorageSqlx,
+    x: String,
+    p: String,
+}
+
+fn asked(from: &StorageSqlx, to: &str, identity: &str) -> RequestSyncChunkArgs {
+    let names = "provenTx outputBasket outputTag txLabel transaction output txLabelMap \
+                 outputTagMap certificate certificateField commission provenTxReq";
+    let offsets = names.split_whitespace().map(|name| SyncOffset {
+        name: name.into(),
+        offset: 0,
+    });
+    RequestSyncChunkArgs {
+        from_storage_identity_key: from.storage_identity_key().to_string(),
+        to_storage_identity_key: to.to_string(),
+        identity_key: identity.into(),
+        since: None,
+        max_rough_size: 10_000_000,
+        max_items: 1000,
+        offsets: offsets.collect(),
+    }
+}
+
+impl Source {
+    async fn new() -> Self {
+        let root = PrivateKey::random();
+        let (store, w) = open(&root, "1").await;
+        let paid_from = fund(&root, &w, SUFFIXES[0]).await;
+        each_mined(&store, &[paid_from]).await;
+        let paid = w.create_action(payment_of(1000, false, true), APP).await;
+        let p = paid.unwrap().txid.unwrap().to_string();
+        let x = fund(&root, &w, SUFFIXES[1]).await;
+        mined_at(&store, &x, HEIGHT + 2).await;
+        // The bundle X came in carries its bytes: the rows alone are to.
+        for table in &TABLES[..2] {
+            let strip = format!("UPDATE {table} SET input_beef = NULL WHERE txid = ?");
+            let strip = sqlx::query(sqlx::AssertSqlSafe(strip)).bind(&x);
+            strip.execute(store.writer()).await.unwrap();
+        }
+        Self { root, store, x, p }
+    }
+
+    fn args(&self) -> RequestSyncChunkArgs {
+        asked(
+            &self.store,
+            &"2".repeat(64),
+            &self.root.public_key().to_hex(),
+        )
+    }
+
+    async fn chunk(&self) -> SyncChunk {
+        self.store.get_sync_chunk(self.args()).await.unwrap()
+    }
+}
+
+/// The store a chunk is given to, and its wallet.
+struct Given<'a> {
+    source: &'a Source,
+    store: StorageSqlx,
+    w: Wallet<StorageSqlx, Net>,
+}
+
+async fn raw_of(store: &StorageSqlx, table: &str, txid: &str) -> Option<Option<Vec<u8>>> {
+    let read = format!("SELECT raw_tx FROM {table} WHERE txid = ?");
+    let read = sqlx::query_scalar(sqlx::AssertSqlSafe(read)).bind(txid);
+    read.fetch_optional(store.pool()).await.unwrap()
+}
+
+/// What bytes are, asked of `txid`.
+fn whose(raw: Option<&[u8]>, txid: &str) -> &'static str {
+    match raw {
+        None => "none",
+        Some([]) => "empty",
+        Some(raw) => match Transaction::from_binary(raw) {
+            Ok(tx) if tx.id().eq_ignore_ascii_case(txid) => "its own",
+            Ok(_) => "another's",
+            Err(_) => "no transaction's",
+        },
+    }
+}
+
+impl<'a> Given<'a> {
+    async fn new(source: &'a Source) -> Self {
+        let store = StorageSqlx::in_memory().await.unwrap();
+        store.migrate("given", &"2".repeat(64)).await.unwrap();
+        store.make_available().await.unwrap();
+        // The services have the bytes of both.
+        let mut bytes = Vec::new();
+        for txid in [&source.x, &source.p] {
+            let raw = raw_of(&source.store, "transactions", txid).await;
+            bytes.push((txid.clone(), raw.flatten().unwrap()));
+        }
+        let w = Wallet::new(Some(source.root.clone()), store.clone(), Net::with(bytes));
+        let w = w.await.unwrap();
+        store.set_chain_tracker(Arc::new(Headers)).await;
+        MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
+            .await
+            .unwrap();
+        Self { source, store, w }
+    }
+
+    /// The rows of `txid` as `held` says, then a chunk that brings them a day
+    /// newer with other bytes where `wrong` says: what the sender is told.
+    async fn take(&self, txid: &str, held: Held, wrong: Wrong) -> String {
+        let mut chunk = self.source.chunk().await;
+        if held != Held::NoRow {
+            let first = self.store.process_sync_chunk(self.source.args(), chunk);
+            first.await.unwrap();
+            chunk = self.source.chunk().await;
+        }
+        if matches!(held, Held::Anothers | Held::Nothing) {
+            for table in TABLES {
+                let none = if table == "transactions" {
+                    "NULL"
+                } else {
+                    "x''"
+                };
+                let put =
+                    format!("UPDATE {table} SET raw_tx = COALESCE(?1, {none}) WHERE txid = ?2");
+                sqlx::query(sqlx::AssertSqlSafe(put))
+                    .bind((held == Held::Anothers).then(anothers))
+                    .bind(txid)
+                    .execute(self.store.writer())
+                    .await
+                    .unwrap();
+            }
+        }
+        let newer = chrono::Duration::days(1);
+        let of_it = |held: &Option<String>| held.as_deref() == Some(txid);
+        for row in chunk.transactions.iter_mut().flatten() {
+            if of_it(&row.txid) {
+                row.updated_at += newer;
+                if wrong.has(Wrong::Action) {
+                    row.raw_tx = wrong.brings();
+                }
+            }
+        }
+        for row in chunk.proven_tx_reqs.iter_mut().flatten() {
+            if row.txid == txid {
+                row.updated_at += newer;
+                if wrong.has(Wrong::Request) {
+                    row.raw_tx = wrong.brings();
+                }
+            }
+        }
+        for row in chunk.proven_txs.iter_mut().flatten() {
+            if row.txid == txid {
+                row.updated_at += newer;
+                if wrong.has(Wrong::Proof) {
+                    row.raw_tx = wrong.brings().unwrap_or_default();
+                }
+            }
+        }
+        let told = self.store.process_sync_chunk(self.source.args(), chunk);
+        match told.await {
+            Ok(told) => format!(
+                "{} new, {} held, error {:?}",
+                told.inserts, told.updates, told.error
+            ),
+            Err(e) => format!("REFUSED {e}"),
+        }
+    }
+
+    /// Whose bytes each row of `txid` holds: the action's, the request's, the
+    /// proof's.
+    async fn rows(&self, txid: &str) -> String {
+        let mut rows = Vec::new();
+        for table in TABLES {
+            rows.push(match raw_of(&self.store, table, txid).await {
+                None => "no row",
+                Some(raw) => whose(raw.as_deref(), txid),
+            });
+        }
+        rows.join(", ")
+    }
+
+    /// The word of its action and of its request, and what the index says it
+    /// spends.
+    async fn said(&self, txid: &str) -> String {
+        let request = standing::request(&self.store, txid).await;
+        let (inputs, noted): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(source_txid <> ''), 0), COALESCE(SUM(source_txid = ''), 0) \
+             FROM tx_inputs WHERE txid = ?",
+        )
+        .bind(txid)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        // What another transaction's bytes spend is of no txid here.
+        let wrong: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs WHERE source_txid = ?")
+            .bind("22".repeat(32))
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(wrong, 0);
+        format!(
+            "{}, its request {}, {inputs} input on record, noted as unreadable {}",
+            standing::word(&self.store, txid).await,
+            request.unwrap_or_else(|| "none".into()),
+            noted > 0
+        )
+    }
+
+    fn name(&self, text: &str) -> String {
+        text.replace(&self.source.x, "X")
+            .replace(&self.source.p, "P")
+    }
+
+    /// An action over X, kept with `noSend`, and its abort: what it was built
+    /// of, and X's coin after.
+    async fn built_and_aborted(&self) -> String {
+        let made = self.w.create_action(payment_of(5_000, true, true), APP);
+        let made = match made.await {
+            Ok(made) => made.txid.unwrap().to_string(),
+            Err(e) => return self.name(&e.to_string()),
+        };
+        let raw = raw_of(&self.store, "transactions", &made).await;
+        let raw = Transaction::from_binary(&raw.flatten().unwrap()).unwrap();
+        let inputs = raw.inputs().iter();
+        let of: Vec<String> = inputs
+            .map(|input| self.name(&input.get_source_txid().unwrap().to_string()))
+            .collect();
+        let reference = made;
+        let aborted = self.w.abort_action(AbortActionArgs { reference }, APP);
+        let aborted = aborted
+            .await
+            .map_or_else(|e| e.to_string(), |_| "done".into());
+        let (free, _) = standing::coin(&self.store, &self.source.x).await;
+        format!(
+            "built of {}; its abort {}, X's coin {}",
+            of.join("+"),
+            self.name(&aborted),
+            if free { "free" } else { "held" }
+        )
+    }
+
+    /// The default basket listed with its transactions.
+    async fn listing(&self) -> String {
+        let args = r#"{"basket":"default","include":"entire transactions"}"#;
+        let args: ListOutputsArgs = serde_json::from_str(args).unwrap();
+        let listed = match self.w.list_outputs(args, APP).await {
+            Ok(listed) => listed,
+            Err(e) => return self.name(&e.to_string()),
+        };
+        let bundle = listed.beef.map(|beef| Beef::from_binary(&beef).unwrap());
+        let x = bundle
+            .as_ref()
+            .and_then(|b| b.find_txid(self.source.x.parse().unwrap()));
+        let x = whose(x.and_then(|tx| tx.raw_tx()), &self.source.x);
+        let asked = self.w.services().asked(&self.source.x);
+        format!("carries {x} for X, the services asked {asked} times")
+    }
+
+    /// P listed with its inputs.
+    async fn action(&self) -> String {
+        let args = r#"{"labels":[],"includeInputs":true,"includeInputUnlockingScripts":true}"#;
+        let args: ListActionsArgs = serde_json::from_str(args).unwrap();
+        let listed = self.w.list_actions(args, APP).await.unwrap();
+        let p: bsv_rs::Txid = self.source.p.parse().unwrap();
+        let action = listed.actions.into_iter().find(|action| action.txid == p);
+        let inputs = action.unwrap().inputs.unwrap_or_default();
+        let scripts = inputs.iter().map(|input| {
+            let script = input.unlocking_script.as_ref().map_or(0, Vec::len);
+            match script {
+                0 => "no script",
+                // A signature and a key.
+                100.. => "its own script",
+                _ => "another's script",
+            }
+        });
+        let scripts: Vec<&str> = scripts.collect();
+        format!("inputs [{}]", scripts.join(", "))
+    }
+
+    /// The send-waiting pass, two days later: what left.
+    async fn pass(&self) -> String {
+        standing::pass(&self.store, 2 * 24 * 60).await;
+        let pass = self.store.send_waiting_transactions(Duration::ZERO).await;
+        pass.unwrap();
+        let p = &self.source.p;
+        let mut left = Vec::new();
+        for (bundle, named) in self.w.services().take_posted() {
+            let bundle = Beef::from_binary(&bundle).unwrap();
+            let raw = bundle
+                .find_txid(p.parse().unwrap())
+                .and_then(|tx| tx.raw_tx());
+            let named = self.name(&named.join("+"));
+            left.push(format!("{} bytes for {named}", whose(raw, p)));
+        }
+        if left.is_empty() {
+            return "nothing left".into();
+        }
+        left.join("; ")
+    }
+}
+
+/// X by `wrong`, for a store in each state; each reader has a store of its own.
+async fn of_x(test: &str, wrong: Wrong) {
+    let source = Source::new().await;
+    let x = &source.x;
+    let mut said = String::new();
+    for held in HELD {
+        let given = Given::new(&source).await;
+        let told = given.take(x, held, wrong).await;
+        writeln!(said, "HELD {held:?}: told {told}").unwrap();
+        writeln!(said, "  rows: {}", given.rows(x).await).unwrap();
+        writeln!(said, "  X {}", given.said(x).await).unwrap();
+        writeln!(said, "  an action: {}", given.built_and_aborted().await).unwrap();
+        let given = Given::new(&source).await;
+        given.take(x, held, wrong).await;
+        let (listing, rows) = (given.listing().await, given.rows(x).await);
+        writeln!(said, "  a listing {listing}; rows then: {rows}").unwrap();
+        let given = Given::new(&source).await;
+        given.take(x, held, wrong).await;
+        given.store.un_fail().await.unwrap();
+        let (rows, x) = (given.rows(x).await, given.said(x).await);
+        writeln!(said, "  the unfail pass: rows then: {rows}; X {x}").unwrap();
+    }
+    recorded(test, &said);
+}
+
+/// P by `wrong`, for a store in each state; each reader has a store of its own.
+async fn of_p(test: &str, wrong: Wrong) {
+    let source = Source::new().await;
+    let p = &source.p;
+    let mut said = String::new();
+    for held in HELD {
+        let given = Given::new(&source).await;
+        let told = given.take(p, held, wrong).await;
+        writeln!(said, "HELD {held:?}: told {told}").unwrap();
+        writeln!(said, "  rows: {}", given.rows(p).await).unwrap();
+        writeln!(said, "  P {}", given.said(p).await).unwrap();
+        writeln!(said, "  listed with {}", given.action().await).unwrap();
+        let beside = given.built_and_aborted().await;
+        writeln!(said, "  an action beside it: {beside}").unwrap();
+        given.store.un_fail().await.unwrap();
+        let (free, _) = standing::coin(&given.store, &source.x).await;
+        let (rows, free) = (given.rows(p).await, if free { "free" } else { "held" });
+        writeln!(
+            said,
+            "  the unfail pass: rows then: {rows}; X's coin {free}"
+        )
+        .unwrap();
+        writeln!(said, "  the send pass after it: {}", given.pass().await).unwrap();
+        let given = Given::new(&source).await;
+        given.take(p, held, wrong).await;
+        writeln!(said, "  the send pass alone: {}", given.pass().await).unwrap();
+        let (rows, said_of_p) = (given.rows(p).await, given.said(p).await);
+        writeln!(said, "  rows then: {rows}; P {said_of_p}").unwrap();
+    }
+    recorded(test, &said);
+}
+
+macro_rules! chunks {
+    ($($name:ident: $of:ident $wrong:ident;)*) => {$(
+        #[tokio::test]
+        async fn $name() {
+            $of(&stringify!($name).replace('_', " "), Wrong::$wrong).await;
+        }
+    )*};
+}
+
+chunks! {
+    a_chunk_with_anothers_bytes_in_a_coins_action: of_x Action;
+    a_chunk_with_anothers_bytes_in_a_coins_request: of_x Request;
+    a_chunk_with_anothers_bytes_in_a_coins_proof: of_x Proof;
+    a_chunk_with_anothers_bytes_in_every_row_of_a_coin: of_x Every;
+    a_chunk_with_no_bytes_in_any_row_of_a_coin: of_x EveryEmpty;
+    a_chunk_with_anothers_bytes_in_a_payments_action: of_p Action;
+    a_chunk_with_anothers_bytes_in_a_payments_request: of_p Request;
+    a_chunk_with_anothers_bytes_in_every_row_of_a_payment: of_p Every;
+    a_chunk_with_no_bytes_in_any_row_of_a_payment: of_p EveryEmpty;
+}
+
+/// The bytes the chunk of `store` carries of `txid`, as [`Given::rows`] has
+/// those of a store.
+async fn carried(source: &Source, txid: &str) -> String {
+    let chunk = source.chunk().await;
+    let of_it = |held: &str| held.eq_ignore_ascii_case(txid);
+    let mut actions = chunk.transactions.iter().flatten();
+    let action = actions.find(|row| row.txid.as_deref().is_some_and(of_it));
+    let request = chunk.proven_tx_reqs.iter().flatten();
+    let request = request.into_iter().find(|row| of_it(&row.txid));
+    let mut proofs = chunk.proven_txs.iter().flatten();
+    let proof: Option<&TableProvenTx> = proofs.find(|row| of_it(&row.txid));
+    let rows = [
+        action.map(|row| whose(row.raw_tx.as_deref(), txid)),
+        request.map(|row| whose(row.raw_tx.as_deref(), txid)),
+        proof.map(|row| whose(Some(&row.raw_tx), txid)),
+    ];
+    rows.map(|row| row.unwrap_or("no row")).join(", ")
+}
+
+/// A store whose own rows hold another's bytes, or none, in one table, in all
+/// but one or in all, X's proof spelled as it is and in capitals: what its chunk
+/// carries.
+#[tokio::test]
+async fn a_chunk_sent_from_rows_with_anothers_bytes() {
+    let source = Source::new().await;
+    let store = &source.store;
+    let mut said = String::new();
+    for (name, txid, tables) in [
+        ("X", &source.x, &TABLES[..]),
+        ("P", &source.p, &TABLES[..2]),
+    ] {
+        let own = raw_of(store, "transactions", txid).await.flatten().unwrap();
+        let spellings = if name == "X" {
+            &[false, true][..]
+        } else {
+            &[false]
+        };
+        for upper in spellings.iter().copied() {
+            for raw in [Some(anothers()), None] {
+                for planted in 1..1u32 << tables.len() {
+                    let mut rows = Vec::new();
+                    for (at, table) in tables.iter().enumerate() {
+                        let here = planted & (1 << at) != 0;
+                        let none = if at == 0 { "NULL" } else { "x''" };
+                        let spelled = if upper && at == 2 { "upper" } else { "lower" };
+                        let put = format!(
+                            "UPDATE {table} SET raw_tx = COALESCE(?1, {none}), \
+                             txid = {spelled}(txid) WHERE txid IN (?2, upper(?2))"
+                        );
+                        let bytes = if here { raw.clone() } else { Some(own.clone()) };
+                        rows.push(match (here, &raw) {
+                            (false, _) => "its own",
+                            (true, Some(_)) => "another's",
+                            (true, None) => "none",
+                        });
+                        let put = sqlx::query(sqlx::AssertSqlSafe(put)).bind(bytes).bind(txid);
+                        put.execute(store.writer()).await.unwrap();
+                    }
+                    let spelled = if upper { ", the proof in capitals" } else { "" };
+                    let (rows, carried) = (rows.join(", "), carried(&source, txid).await);
+                    writeln!(said, "{name} holds {rows}{spelled}: sends {carried}").unwrap();
+                }
+            }
+        }
+    }
+    recorded("a chunk sent from rows with anothers bytes", &said);
+}
