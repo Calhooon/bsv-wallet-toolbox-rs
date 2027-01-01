@@ -47,6 +47,36 @@ async fn every_road_ends_what_is_built_on_the_payment_it_ends() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// U, never signed, holds a coin of its own beside C's change. Each road that
+/// ends it with what it is built on gives that coin back in its write, on no
+/// explorer's word; C, which was signed, keeps its own. A sync gives back none:
+/// the other store may have signed U.
+#[tokio::test]
+async fn every_road_gives_back_the_other_coin_of_an_action_never_signed() {
+    let mut wrong = Vec::new();
+    for road in ROADS {
+        let mut line = line("sending", "unsent").await;
+        let own = fund(&line.root, &line.w, "b3du").await;
+        let taken = "UPDATE outputs SET spendable = 0, spent_by = ? WHERE txid = ?";
+        let taken = sqlx::query(taken).bind(line.u).bind(&own);
+        taken.execute(line.store.writer()).await.unwrap();
+        line.ready(road).await;
+        // An explorer that is asked lists no coin.
+        serve(&line.store, nobody_knows().build());
+        let answered = line.take(road).await;
+        let ended = line.words().await[2] == "failed";
+        let free = coin(&line.store, &own).await == (true, None);
+        let listed = listed(&line.w).await.contains(&own);
+        let waits = road == Road::Sync;
+        if answered.is_err() || !ended || free == waits || listed == waits {
+            wrong.push(format!(
+                "{road:?}: {answered:?} ended {ended} free {free} listed {listed}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A fault between P's end and C's: neither has ended, and the road taken
 /// again ends the line.
 #[tokio::test]

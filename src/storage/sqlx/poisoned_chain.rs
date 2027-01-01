@@ -184,7 +184,8 @@ pub struct PoisonReport {
     pub chain: Vec<PoisonedTx>,
     /// Transactions turned `failed`.
     pub failed: u32,
-    /// Outside inputs in an explorer's unspent set (a hint) and released.
+    /// Outside inputs released: in an explorer's unspent set (a hint), or held
+    /// by an action never signed, of which nobody is asked.
     pub restored: u32,
     /// Satoshis of the released inputs.
     pub restored_sats: i64,
