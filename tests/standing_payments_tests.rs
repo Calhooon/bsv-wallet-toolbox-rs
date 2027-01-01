@@ -4,7 +4,10 @@
 //! of a transaction that had ended is recorded; a release frees a coin only
 //! in the write that ends the transaction it was held for; of two standing
 //! payments that share a coin one is offered; and a payment built on an
-//! ended one is not offered, unless its own proof shows the other mined.
+//! ended one is not offered, unless its own proof shows the other mined. A
+//! payment the network took after its abort pays for the next action from its
+//! change (#969); and a success reported for an ended payment brings it back
+//! whole or changes nothing, and leaves no request asked about for ever (#992).
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -17,7 +20,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::primitives::{to_base64, PrivateKey};
+use bsv_rs::transaction::Transaction;
 use bsv_rs::wallet::*;
+use bsv_wallet_toolbox_rs::monitor::tasks::CheckForProofsTask;
+use bsv_wallet_toolbox_rs::monitor::MonitorTask;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
@@ -725,5 +731,267 @@ async fn the_change_of_a_kept_payment_comes_back_with_it_after_a_review() {
         assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
         mined(&store, &x).await;
         assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
+    }
+}
+
+/// The change of `txid`: its one outpoint and its satoshis.
+async fn change_of(store: &StorageSqlx, txid: &str) -> (Outpoint, u64) {
+    let rows: Vec<(u32, i64)> =
+        sqlx::query_as("SELECT vout, satoshis FROM outputs WHERE change = 1 AND txid = ?")
+            .bind(txid)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    let [(vout, satoshis)] = rows[..] else {
+        panic!("one change output: {rows:?}")
+    };
+    ((txid.to_string(), vout), satoshis as u64)
+}
+
+type Outpoint = (String, u32);
+
+/// The outpoints the signed bytes of `txid` spend.
+async fn spent_by(store: &StorageSqlx, txid: &str) -> Vec<Outpoint> {
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let tx = Transaction::from_binary(&raw).unwrap();
+    let inputs = tx.inputs().iter();
+    inputs
+        .map(|i| {
+            let source = i.get_source_txid().unwrap().to_string();
+            (source, i.source_output_index)
+        })
+        .collect()
+}
+
+/// The same payment after the take, and after its proof, its change the one
+/// coin of the wallet: the balance is that change once, an action is funded by
+/// it, and then the balance is the action's own change.
+#[tokio::test]
+async fn the_change_of_a_kept_payment_funds_an_action_once_it_is_back() {
+    for reviewed in [false, true] {
+        for proven in [false, true] {
+            let case = format!("reviewed: {reviewed}, proven: {proven}");
+            let (store, w, _) = funded(1).await;
+            let x = pay(&w, 1000).await;
+            abort(&w, &x).await;
+            if reviewed {
+                MonitorStorage::review_status(&store).await.unwrap();
+            }
+            seen(&store, &x).await;
+            if proven {
+                mined(&store, &x).await;
+            }
+            let (change, satoshis) = change_of(&store, &x).await;
+            assert_eq!(w.balance().await.unwrap().total, satoshis, "{case}");
+            let next = pay(&w, 3000).await;
+            assert_eq!(spent_by(&store, &next).await, [change], "{case}");
+            let (_, left) = change_of(&store, &next).await;
+            assert_eq!(w.balance().await.unwrap().total, left, "{case}");
+        }
+    }
+}
+
+// ---- a success reported for an ended payment
+
+/// A host's word that a post of `txid` succeeded, naming no broadcaster.
+async fn reported(store: &StorageSqlx, txid: &str) {
+    store
+        .update_transaction_status_after_broadcast(txid, &BroadcastOutcome::Success)
+        .await
+        .unwrap();
+}
+
+/// Every transaction, request and output of the store as its words read, what
+/// is listed and the balance.
+async fn everything(store: &StorageSqlx, w: &W) -> Vec<String> {
+    let mut all: Vec<String> = sqlx::query_scalar(
+        "SELECT 'transaction ' || txid || ' ' || status FROM transactions \
+         UNION ALL SELECT 'request ' || txid || ' ' || status FROM proven_tx_reqs \
+         UNION ALL SELECT 'output ' || txid || '.' || vout || ' ' || spendable || ' ' \
+           || COALESCE(spent_by, 'unspent') FROM outputs ORDER BY 1",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    all.push(format!("listed {:?}", listed(w).await));
+    all.push(format!("balance {}", w.balance().await.unwrap().total));
+    all
+}
+
+/// The requests that wait beside rows that are all ended, by txid and word.
+async fn waiting_for_nothing(store: &StorageSqlx) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT r.txid, r.status FROM proven_tx_reqs r \
+         WHERE r.status NOT IN ('completed', 'invalid', 'doubleSpend', 'failed') \
+           AND NOT EXISTS (SELECT 1 FROM transactions t \
+                           WHERE t.txid = r.txid AND t.status <> 'failed')",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+/// X, ended by `abortAction`: its row `failed`, its request `invalid`.
+async fn ended_by_its_abort(store: &StorageSqlx, w: &W) -> String {
+    let x = pay(w, 1000).await;
+    abort(w, &x).await;
+    assert_eq!(word(store, &x).await, "failed");
+    assert_eq!(request(store, &x).await.as_deref(), Some("invalid"));
+    x
+}
+
+/// X's coin is free when the success is reported: X is back whole. Its row and
+/// its request live, it holds its coin, and its change is listed and funds the
+/// next action.
+#[tokio::test]
+async fn a_success_reported_for_an_ended_payment_whose_coin_is_free_brings_it_back_whole() {
+    let (store, w, funds) = funded(1).await;
+    let x = ended_by_its_abort(&store, &w).await;
+    assert_eq!(coin(&store, &funds[0]).await, (true, None));
+    assert_eq!(listed(&w).await, only(&[&funds[0]]));
+    reported(&store, &x).await;
+    assert_eq!(waiting_for_nothing(&store).await, []);
+    assert_eq!(word(&store, &x).await, "unproven");
+    assert_eq!(request(&store, &x).await.as_deref(), Some("unmined"));
+    assert_eq!(coin(&store, &funds[0]).await, (false, Some(x.clone())));
+    assert_eq!(listed(&w).await, only(&[&x]));
+    assert!(!offered(&store, &w, &funds[0]).await);
+    let (change, satoshis) = change_of(&store, &x).await;
+    assert_eq!(w.balance().await.unwrap().total, satoshis);
+    let next = pay(&w, 3000).await;
+    assert_eq!(spent_by(&store, &next).await, [change]);
+}
+
+/// X ended, and Y, a later payment of its coin, in a block.
+async fn beaten_in_a_block() -> (StorageSqlx, W, String, String, String) {
+    let (store, w, funds) = funded(1).await;
+    let x = ended_by_its_abort(&store, &w).await;
+    let y = pay(&w, 1100).await;
+    mined(&store, &y).await;
+    let fund = funds[0].clone();
+    assert_eq!(coin(&store, &fund).await, (false, Some(y.clone())));
+    (store, w, fund, x, y)
+}
+
+/// X's coin is spent by a payment a block holds when the success is reported:
+/// nothing changes, and the next action is funded by that payment's change.
+#[tokio::test]
+async fn a_success_reported_for_an_ended_payment_a_block_has_beaten_changes_nothing() {
+    let (store, w, fund, x, y) = beaten_in_a_block().await;
+    let before = everything(&store, &w).await;
+    reported(&store, &x).await;
+    assert_eq!(waiting_for_nothing(&store).await, []);
+    assert_eq!(everything(&store, &w).await, before);
+    assert_eq!(word(&store, &x).await, "failed");
+    assert_eq!(request(&store, &x).await.as_deref(), Some("invalid"));
+    assert_eq!(listed(&w).await, only(&[&y]));
+    for ended in [&x, &fund] {
+        assert!(!offered(&store, &w, ended).await);
+    }
+    let (change, _) = change_of(&store, &y).await;
+    let next = pay(&w, 3000).await;
+    assert_eq!(spent_by(&store, &next).await, [change]);
+}
+
+/// The Monitor's proof task over services that know every one of `held` and
+/// have a proof of none; every status read by txid is on their record.
+struct Blocks {
+    store: StorageSqlx,
+    services: Arc<MockWalletServices>,
+    task: CheckForProofsTask<StorageSqlx, MockWalletServices>,
+    height: u32,
+}
+
+impl Blocks {
+    fn over(store: &StorageSqlx, held: &[&String]) -> Self {
+        let mut answer = status_of(held[0], "known");
+        let details = held.iter().map(|t| TxStatusDetail::new(*t, "known", None));
+        answer.results = details.collect();
+        let services = Arc::new(
+            MockWalletServices::builder()
+                .get_status_for_txids_response(MockResponse::Success(answer))
+                .build(),
+        );
+        store.set_services(services.clone() as Arc<dyn WalletServices>);
+        Self {
+            store: store.clone(),
+            task: CheckForProofsTask::new(Arc::new(store.clone()), services.clone()),
+            services,
+            height: HEIGHT,
+        }
+    }
+
+    /// `blocks` new blocks, the task run at each: how often each block read
+    /// the status of each of `txids`.
+    async fn reads<const N: usize>(
+        &mut self,
+        blocks: usize,
+        txids: [&String; N],
+    ) -> [Vec<usize>; N] {
+        let mut reads = txids.map(|_| Vec::new());
+        for _ in 0..blocks {
+            self.height += 1;
+            MonitorStorage::set_max_acceptable_proof_height(&self.store, self.height)
+                .await
+                .unwrap();
+            self.services.reset_history();
+            self.task.trigger();
+            let ran = self.task.run().await.unwrap();
+            assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+            let calls = self.services.call_history();
+            for (txid, read) in txids.iter().zip(&mut reads) {
+                let asked = calls
+                    .iter()
+                    .filter(|c| c.method == "get_status_for_txids" && c.args[0].contains(*txid));
+                read.push(asked.count());
+            }
+        }
+        reads
+    }
+}
+
+/// Twelve blocks after the report that changed nothing: no status read of X.
+/// The coin it was made on, which waits for its own proof, is read.
+#[tokio::test]
+async fn an_ended_payment_a_success_did_not_bring_back_is_asked_about_at_no_block() {
+    let (store, _w, fund, x, y) = beaten_in_a_block().await;
+    reported(&store, &x).await;
+    let mut blocks = Blocks::over(&store, &[&fund, &x, &y]);
+    let [of_x, of_fund] = blocks.reads(12, [&x, &fund]).await;
+    assert_eq!(of_x, [0; 12]);
+    assert!(of_fund.iter().sum::<usize>() > 0, "the task asked nothing");
+}
+
+/// Twelve blocks after the report that brought X back: its status is read at
+/// the blocks that read a payment posted and taken, six of them. Proven at the
+/// third block, it is read at none after, while the other still is.
+#[tokio::test]
+async fn a_payment_a_success_brought_back_is_asked_about_as_any_taken_one_until_its_proof() {
+    for proven_at in [None, Some(3)] {
+        let (store, w, _) = funded(2).await;
+        let x = ended_by_its_abort(&store, &w).await;
+        reported(&store, &x).await;
+        let mut at_once = payment_of(1100, false, true);
+        at_once.options.as_mut().unwrap().accept_delayed_broadcast = Some(false);
+        let taken = w.create_action(at_once, APP).await.unwrap();
+        let taken = taken.txid.unwrap().to_string();
+        for txid in [&x, &taken] {
+            assert_eq!(word(&store, txid).await, "unproven");
+            assert_eq!(request(&store, txid).await.as_deref(), Some("unmined"));
+        }
+        let mut blocks = Blocks::over(&store, &[&x, &taken]);
+        let first = proven_at.unwrap_or(12);
+        let [of_x, of_taken] = blocks.reads(first, [&x, &taken]).await;
+        assert_eq!(of_x, of_taken, "{proven_at:?}");
+        assert_eq!(of_x.iter().sum::<usize>(), first.min(6), "{proven_at:?}");
+        mined(&store, &x).await;
+        assert_eq!(word(&store, &x).await, "completed");
+        let [of_x, of_taken] = blocks.reads(12, [&x, &taken]).await;
+        assert_eq!(of_x, [0; 12], "{proven_at:?}");
+        assert_eq!(of_taken.iter().sum::<usize>(), 6 - first.min(6));
     }
 }
