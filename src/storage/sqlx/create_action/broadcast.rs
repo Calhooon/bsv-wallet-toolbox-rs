@@ -329,9 +329,9 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
 
 /// The bytes of `txid` a provider gave, which hash to it (the caller has seen
 /// to that), stored in each row of it that held a wrong copy or an empty one,
-/// with what they spend, and as a request that waits for its proof, but where
-/// the store holds that proof and has checked it: there is nothing to wait
-/// for. One write, all or nothing.
+/// with what they spend and the end of its note, and as a request that waits
+/// for its proof, but where the store holds that proof and has checked it:
+/// there is nothing to wait for. One write, all or nothing.
 async fn store_fetched_bytes(
     storage: &StorageSqlx,
     txid: &str,

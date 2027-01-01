@@ -11,8 +11,10 @@
 //! end of a received payment's offers; until then the coins wait.
 
 use super::super::abort_recovery;
-use super::super::unread_bytes::{end_holds_on, read_on, settle_on, ANY_NOTE};
+use super::super::recovery_records::record_inputs_on;
+use super::super::unread_bytes::{end_holds_on, settle_on, ANY_NOTE};
 use super::{Result, StorageSqlx, WalletServices};
+use crate::proof_leaf::hashes_to;
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::WalletStorageReader;
 
@@ -59,9 +61,13 @@ impl StorageSqlx {
             Err(e) => return waits(e.to_string()),
         };
         let raw = answer.raw_tx.as_deref();
-        if let Some(tx) = raw.and_then(|raw| abort_recovery::transaction_of(txid, raw)) {
+        // The bytes stored are the service's own, so it is they that are to hash.
+        let own = |raw: &&[u8]| {
+            hashes_to(raw, txid) && abort_recovery::transaction_of(txid, raw).is_some()
+        };
+        if let Some(raw) = raw.filter(own) {
             let mut write = self.write_tx().await?;
-            read_on(&mut write, txid, tx).await?;
+            record_inputs_on(&mut write, txid, raw).await?;
             tracing::info!(txid = %txid, "a service has the bytes of a payment that could not be read");
             return super::commit(write).await;
         }
