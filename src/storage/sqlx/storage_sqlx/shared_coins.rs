@@ -12,7 +12,7 @@
 //! It is a row of `monitor_events`, beside the records it speaks of: whatever
 //! empties that table takes it too (an earlier version's `destroy` leaves
 //! `monitor_state` and the index). Of the bytes an earlier version writes after that, an
-//! opening records the pairs as it indexes them (`unread_bytes::read_on`).
+//! opening records the pairs as it indexes them (`unread_bytes::end_note_on`).
 //! Where the whole index is read in again the mark is taken away.
 //!
 //! NOT FOUND: a pair an earlier version made since the mark by bringing back a

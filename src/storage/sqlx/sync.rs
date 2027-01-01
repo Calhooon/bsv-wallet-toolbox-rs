@@ -17,7 +17,7 @@ use super::amounts::{self, IS_INDEX, IS_PROOF};
 use super::brought_bytes::{lacks, Brought};
 use super::kept_script::{KeptScript, KeptScripts};
 use super::left_out;
-use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
+use super::recovery_records::record_posted_of_proof_on;
 use super::storage_sqlx::output_from_row;
 use super::stored_rows::{self, get, read_row, read_rows, whole};
 use super::unread_bytes::{bytes_of_on, bytes_of_row_on};
@@ -970,7 +970,7 @@ async fn apply_chunk(
 
     // After the requests: one may carry bytes no other row does. What cannot be
     // read is noted ahead of what opens a coin.
-    super::unread_bytes::note_brought_on(&mut *conn, &moved).await?;
+    super::unread_bytes::note_brought_on(&mut *conn, &moved, chunk).await?;
     if !moved.is_empty() || !coins.is_empty() {
         after = record_moved(storage, &mut *conn, user_id, &moved, &coins).await?;
     }
@@ -1931,7 +1931,7 @@ async fn upsert_proven_tx(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
-            record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
+            brought.index_on(conn, Some(&ptx.txid)).await?;
         } else if get(&row, "lacks")? {
             let held = ("proven_txs", local_id);
             brought.store_alone_on(conn, held, &ptx.txid).await?;
@@ -1960,7 +1960,7 @@ async fn upsert_proven_tx(
         .bind(ptx.updated_at)
         .execute(&mut *conn)
         .await?;
-        record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
+        brought.index_on(conn, Some(&ptx.txid)).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -2039,8 +2039,7 @@ async fn upsert_proven_tx_req(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
-            let stored = bytes.as_deref();
-            brought.record_on(conn, Some(&req.txid), stored).await?;
+            brought.index_on(conn, Some(&req.txid)).await?;
         } else if get(&row, "lacks")? {
             let held = ("proven_tx_reqs", local_id);
             brought.store_alone_on(conn, held, &req.txid).await?;
@@ -2078,8 +2077,7 @@ async fn upsert_proven_tx_req(
         .bind(req.updated_at)
         .execute(&mut *conn)
         .await?;
-        let stored = bytes.as_deref();
-        brought.record_on(conn, Some(&req.txid), stored).await?;
+        brought.index_on(conn, Some(&req.txid)).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -2273,7 +2271,7 @@ async fn upsert_transaction(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
-            brought.record_on(conn, txid, bytes.as_deref()).await?;
+            brought.index_on(conn, txid).await?;
             let read: String = get(&row, "status")?;
             match (read.as_str(), status_str) {
                 ("failed", "failed") => {}
@@ -2317,7 +2315,7 @@ async fn upsert_transaction(
         .bind(tx.updated_at)
         .execute(&mut *conn)
         .await?;
-        brought.record_on(conn, txid, bytes.as_deref()).await?;
+        brought.index_on(conn, txid).await?;
 
         let local_id = result.last_insert_rowid();
         if status_str == "failed" {

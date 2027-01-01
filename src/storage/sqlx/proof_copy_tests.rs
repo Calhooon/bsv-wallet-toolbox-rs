@@ -323,3 +323,48 @@ async fn a_held_proof_row_with_no_right_copy_at_hand_is_left_no_bytes() {
         assert_eq!(proof_rows(&s).await, [row], "{height}");
     }
 }
+
+/// The transaction noted as one whose bytes cannot be read.
+async fn noted(s: &StorageSqlx, txid: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND txid = ?)",
+    )
+    .bind(txid)
+    .fetch_one(s.pool())
+    .await
+    .unwrap()
+}
+
+/// A proof kept with the right copy ends the note of its transaction in that
+/// write, and the action's row takes the copy.
+#[tokio::test]
+async fn a_proof_kept_with_the_right_copy_ends_the_note() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    for held in [false, true] {
+        let s = storage().await;
+        let (user_id, _) = seed_user(&s).await;
+        let action = seed_completed_tx(&s, user_id, &txid, None, Some(&wrong)).await;
+        if held {
+            let (path, _) = honest_path(&txid, HEIGHT);
+            let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+            insert_proven(&s, &txid, HEIGHT, &block, &wrong, &path).await;
+        }
+        let mut write = s.write_tx().await.unwrap();
+        super::recovery_records::record_inputs_on(&mut write, &txid, &wrong)
+            .await
+            .unwrap();
+        super::storage_sqlx::commit(write).await.unwrap();
+        assert!(noted(&s, &txid).await);
+        insert_req(&s, &txid, &raw, "unmined", 0, None, Utc::now()).await;
+        keep_proof(&s, &txid).await;
+        assert!(!noted(&s, &txid).await, "{held}");
+        let held: Vec<u8> =
+            sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE transaction_id = ?")
+                .bind(action)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(held, raw);
+    }
+}

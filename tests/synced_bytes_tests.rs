@@ -731,6 +731,85 @@ async fn a_newer_row_without_its_bytes_takes_them_from_an_older_chunk_row() {
     }
 }
 
+/// A chunk of `source` that carries the requests alone.
+async fn requests_alone(source: &Source) -> SyncChunk {
+    let mut chunk = source.chunk().await;
+    (chunk.proven_txs, chunk.transactions, chunk.outputs) = (None, None, None);
+    for row in chunk.proven_tx_reqs.iter_mut().flatten() {
+        row.updated_at += chrono::Duration::days(1);
+    }
+    chunk
+}
+
+/// A store whose request of `txid` holds no bytes, and its action `held`.
+async fn with_no_bytes_in_the_request<'a>(
+    source: &'a Source,
+    txid: &str,
+    held: Option<Vec<u8>>,
+) -> Given<'a> {
+    let given = Given::new(source).await;
+    synced(source, &source.store, &given.store, None).await;
+    for (table, bytes) in [("transactions", held), ("proven_tx_reqs", Some(Vec::new()))] {
+        let put = format!("UPDATE {table} SET raw_tx = COALESCE(?1, raw_tx) WHERE txid = ?2");
+        let put = sqlx::query(sqlx::AssertSqlSafe(put)).bind(bytes).bind(txid);
+        put.execute(given.store.writer()).await.unwrap();
+    }
+    given
+}
+
+/// A chunk of requests alone that brings other bytes: a payment whose action's
+/// row holds the right copy, and one whose proof's row does, are not noted.
+#[tokio::test]
+async fn other_bytes_on_a_request_note_no_payment_another_row_holds_the_bytes_of() {
+    let source = Source::new().await;
+    for (txid, action) in [(&source.p, None), (&source.x, Some(anothers()))] {
+        let given = with_no_bytes_in_the_request(&source, txid, action).await;
+        let mut chunk = requests_alone(&source).await;
+        for row in chunk.proven_tx_reqs.iter_mut().flatten() {
+            row.raw_tx = Some(anothers());
+        }
+        let told = given.store.process_sync_chunk(source.args(), chunk);
+        told.await.unwrap();
+        let said = given.said(txid).await;
+        assert!(said.ends_with("noted as unreadable false"), "{said}");
+    }
+}
+
+/// P is noted, and its coin held, in a store whose action's row holds other
+/// bytes. Each road that stores the right copy ends both in its write, and the
+/// action's row takes the copy.
+#[tokio::test]
+async fn the_write_that_stores_a_right_copy_ends_the_note() {
+    for road in ["a chunk of requests alone", "a listing that fetches them"] {
+        let source = Source::new().await;
+        let p = &source.p;
+        let own = raw_of(&source.store, "transactions", p).await.flatten();
+        let given = Given::new(&source).await;
+        put(&source.store, p, anothers()).await;
+        synced(&source, &source.store, &given.store, None).await;
+        let actions = "UPDATE transactions SET raw_tx = ?1 WHERE txid = ?2";
+        let actions = sqlx::query(actions).bind(anothers()).bind(p);
+        actions.execute(given.store.writer()).await.unwrap();
+        assert!(given.said(p).await.ends_with("unreadable true"), "{road}");
+        let beside = given.built_and_aborted().await;
+        assert!(beside.ends_with("X's coin held"), "{road}: {beside}");
+        if road.starts_with("a chunk") {
+            put(&source.store, p, own.unwrap()).await;
+            let chunk = requests_alone(&source).await;
+            let told = given.store.process_sync_chunk(source.args(), chunk);
+            told.await.unwrap();
+        } else {
+            given.listing().await;
+            assert_eq!(given.w.services().asked(p), 1);
+        }
+        let said = given.said(p).await;
+        assert!(said.ends_with("unreadable false"), "{road}: {said}");
+        assert_eq!(given.rows(p).await, "its own, its own, no row", "{road}");
+        let (free, _) = standing::coin(&given.store, &source.x).await;
+        assert!(free, "{road}");
+    }
+}
+
 /// An action that names no txid and holds bytes is sent and stored as it
 /// stands: there is no txid they could be another's of, and nothing is noted.
 #[tokio::test]

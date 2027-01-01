@@ -5,9 +5,8 @@
 //! write ([`Brought::by`], by the function the one read asks, `hashes_to`). A
 //! row whose bytes do not hash is stored with every other column as the chunk
 //! gives it and its bytes empty, and the chunk is answered as any other; the
-//! log says which row. Its transaction is noted as one that cannot be read
-//! (`unread_bytes`), so that no coin it may spend is given back beside it. A
-//! right copy the row holds stays, whatever the chunk brings in its place.
+//! log says which row. A right copy the row holds stays, whatever the chunk
+//! brings in its place.
 //!
 //! A row merges by its stamp, ITS BYTES BY THEMSELVES: a held row no older than
 //! the chunk's, which lacks the bytes the chunk brings of its txid, takes those
@@ -21,8 +20,7 @@ use std::borrow::Cow;
 
 use sqlx::SqliteConnection;
 
-use super::recovery_records::record_inputs_on;
-use super::unread_bytes::note_on;
+use super::recovery_records::index_inputs_on;
 use crate::error::Result;
 use crate::proof_leaf::hashes_to;
 
@@ -115,27 +113,20 @@ impl<'a> Brought<'a> {
             .bind(id)
             .execute(&mut *conn)
             .await?;
-        record_inputs_on(conn, txid, raw).await
+        self.index_on(conn, Some(txid)).await
     }
 
-    /// Records, in the write that stored the row with `stored`, what its
-    /// transaction spends; or, where the row was left with no bytes for the
-    /// ones it brought, that they cannot be read.
-    pub(super) async fn record_on(
+    /// Indexes, in the write that stored the row, what its transaction spends.
+    /// That one cannot be read is noted at the end of the chunk's rows alone
+    /// (`unread_bytes::note_brought_on`).
+    pub(super) async fn index_on(
         &self,
         conn: &mut SqliteConnection,
         txid: Option<&str>,
-        stored: Option<&[u8]>,
     ) -> Result<()> {
-        let Some(txid) = txid.filter(|txid| !txid.is_empty()) else {
-            return Ok(());
-        };
-        match self {
-            Self::Own(raw) => record_inputs_on(conn, txid, raw).await,
-            Self::Others if stored.is_none_or(<[u8]>::is_empty) => {
-                note_on(conn, &txid.to_ascii_lowercase()).await
-            }
-            Self::Others | Self::Nothing(_) => Ok(()),
+        if let (Self::Own(raw), Some(txid)) = (self, txid) {
+            index_inputs_on(conn, txid, raw).await?;
         }
+        Ok(())
     }
 }
