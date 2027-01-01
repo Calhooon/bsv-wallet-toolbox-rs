@@ -129,28 +129,32 @@ impl World {
     }
 }
 
-/// The amount has a relinquished coin; no listing and no pick does.
+/// A relinquished coin is in no basket, so in no listing, in no pick and not
+/// in the amount; nor is one whose basket was deleted.
 #[tokio::test]
-async fn a_relinquished_coin_is_in_the_amount_as_recorded() {
+async fn a_relinquished_coin_is_not_in_the_amount() {
     let mut w = World::new(&[NODE], &["unknown"]).await;
     two_coins(&mut w);
     w.presented().await;
     w.push().await;
-    let both = MANAGED + IN_A_BASKET;
     let txid = w.paid.txid.clone();
-    assert_eq!(
-        (w.read().await.satoshis, w.listed(&txid).await),
-        (both, both)
-    );
+    let amounts = || async { (w.read().await.satoshis, w.listed(&txid).await) };
+    let both = MANAGED + IN_A_BASKET;
+    assert_eq!(amounts().await, (both, both));
+
+    w.run("UPDATE output_baskets SET is_deleted = 1 WHERE name = 'kept'")
+        .await;
+    assert_eq!(amounts().await, (MANAGED, MANAGED));
+    w.run("UPDATE output_baskets SET is_deleted = 0").await;
+    assert_eq!(amounts().await, (both, both));
 
     w.relinquishes(1, KEPT).await;
-    let now = (w.read().await.satoshis, w.listed(&txid).await);
-    assert_eq!(now, (both, MANAGED));
+    assert_eq!(amounts().await, (MANAGED, MANAGED));
     w.relinquishes(0, "default").await;
-    let now = (w.read().await.satoshis, w.listed(&txid).await);
-    assert_eq!(now, (both, 0));
-    assert_eq!(w.does(Road::Pick, &[]).await, Did::NotOffered);
-    assert_eq!(w.does(Road::Allocator, &[]).await, Did::NotOffered);
+    assert_eq!(amounts().await, (0, 0));
+    for road in [Road::Pick, Road::Allocator] {
+        assert_eq!(w.does(road, &[]).await, Did::NotOffered, "{road:?}");
+    }
 }
 
 /// A payment the store holds back is worth nothing in the read, as in the

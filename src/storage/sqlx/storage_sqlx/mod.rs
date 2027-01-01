@@ -22,6 +22,7 @@ mod door_notes;
 mod labels;
 mod last_copy;
 mod list_outputs;
+pub(in crate::storage::sqlx) use list_outputs::listed_coin;
 mod maintenance;
 mod monitor;
 #[cfg(test)]

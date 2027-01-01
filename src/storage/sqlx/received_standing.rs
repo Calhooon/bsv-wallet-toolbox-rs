@@ -10,12 +10,11 @@
 
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
-use super::amounts::IS_COIN;
 use super::beaten::beaten_condition;
 use super::contested_change::{leaving_out, withheld_of, Makers, ANY_RECORD};
 use super::held_receipts::{checked_proof_condition, node_condition, take_of, RECEIVED_TAKE_KEY};
 use super::received_rule::{spend_columns, spends_of};
-use super::storage_sqlx::Withheld;
+use super::storage_sqlx::{listed_coin, Withheld};
 use super::stored_rows::{fits, get, Unreadable};
 use crate::storage::{
     ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord,
@@ -121,8 +120,8 @@ pub(super) async fn standing_on(
 }
 
 /// The user's received payments that have not ended, the oldest first. The
-/// amount is of the coins a listing counts: free, and not withheld
-/// (`contested_change.rs`).
+/// amount is of the coins a listing counts ([`listed_coin`]) that are not
+/// withheld (`contested_change.rs`).
 pub(super) async fn payments_on(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -132,12 +131,12 @@ pub(super) async fn payments_on(
     let sql = format!(
         "SELECT t.txid, \
            (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
-            WHERE o.transaction_id = t.transaction_id AND +o.spendable = 1 \
-              AND {IS_COIN} {not_withheld}) AS satoshis, {} \
+            WHERE o.transaction_id = t.transaction_id AND {} {not_withheld}) AS satoshis, {} \
          FROM transactions t \
          WHERE t.user_id = +? AND t.is_outgoing = 0 AND t.status <> 'failed' \
            AND t.txid IS NOT NULL \
          ORDER BY t.transaction_id",
+        listed_coin(),
         columns(&withheld.makers)
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))

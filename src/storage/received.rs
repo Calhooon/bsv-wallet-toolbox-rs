@@ -151,9 +151,10 @@ pub enum ReceivedWait {
 pub struct ReceivedPayment {
     /// Its transaction.
     pub txid: String,
-    /// The amount of its coins the wallet holds, in every basket: those not
-    /// spent, as a listing counts them once the payment is taken. 0 where all
-    /// are spent, or held back ([`ReceivedWait::Withheld`]).
+    /// The amount of its coins that `listOutputs` counts, over every basket of
+    /// the wallet, once the payment is taken: those not spent and in a basket.
+    /// One that was relinquished is in none. 0 where none is left, or where
+    /// the store holds them back ([`ReceivedWait::Withheld`]).
     pub satoshis: u64,
     /// Where it stands.
     pub standing: ReceivedStanding,
