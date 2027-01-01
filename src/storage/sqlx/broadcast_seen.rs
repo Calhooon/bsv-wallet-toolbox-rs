@@ -295,25 +295,44 @@ pub(crate) async fn end_words_on(conn: &mut SqliteConnection, txids: &[&str]) ->
     let Some(over) = over_on(conn, txids).await? else {
         return Ok(());
     };
+    let checked = super::held_receipts::checked_proof_condition("broadcast_seen.txid");
+    end_words_of(conn, &over, &checked).await
+}
+
+/// The words of `over`, a JSON list of payments no row stands of. `checked` is
+/// the SQL condition that a checked proof of the row's payment stands.
+async fn end_words_of(conn: &mut SqliteConnection, over: &str, checked: &str) -> Result<()> {
     sqlx::query(
         "DELETE FROM broadcast_seen WHERE txid IN (SELECT value FROM json_each(?)) \
          AND provider GLOB ? || '*'",
     )
-    .bind(&over)
+    .bind(over)
     .bind(KEPT_WORD)
     .execute(&mut *conn)
     .await?;
-    let checked = super::held_receipts::checked_proof_condition("broadcast_seen.txid");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
          WHERE txid IN (SELECT value FROM json_each(?)) AND status <> 'rejected' \
            AND NOT (status = 'mined' AND {checked})"
     )))
     .bind(BROADCAST_STATUS_REJECTED)
-    .bind(&over)
+    .bind(over)
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// Whether the database holds any of the tables by which a payment's end is
+/// judged: `transactions` (a row that stands), `proven_txs` and
+/// `proof_root_checks` (a checked proof). With none of them it is no store but
+/// the tables of a memory alone ([`SqlxBroadcastMemory::new`]).
+async fn is_a_store_on(conn: &mut SqliteConnection) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('transactions', 'proven_txs', 'proof_root_checks'))",
+    )
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// THE ONE RULE OF WHOSE WORDS END: the words are of the transaction, not of
@@ -343,6 +362,11 @@ pub(crate) async fn network_rejects_on(conn: &mut SqliteConnection, txids: &[&st
     let Some(over) = over_on(conn, txids).await? else {
         return Ok(());
     };
+    network_rejects_of(conn, &over).await
+}
+
+/// [`network_rejects_on`] of `over`, a JSON list of payments no row stands of.
+async fn network_rejects_of(conn: &mut SqliteConnection, over: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
          SELECT value, ?, ?, CURRENT_TIMESTAMP FROM json_each(?) WHERE true \
@@ -350,7 +374,7 @@ pub(crate) async fn network_rejects_on(conn: &mut SqliteConnection, txids: &[&st
     )
     .bind(BROADCAST_PROVIDER_NETWORK)
     .bind(BROADCAST_STATUS_REJECTED)
-    .bind(&over)
+    .bind(over)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -497,12 +521,19 @@ impl SqlxBroadcastMemory {
 
     /// The words by which services had `txid` end, as in the write that ends a
     /// payment, where no row of it stands: beside one that does, nothing is
-    /// written. This crate's own ends do not call it.
+    /// written. Over a pool that holds no table of a store no row can stand and
+    /// no proof is checked: the words end. This crate's own ends do not call it.
     pub async fn mark_rejected(&self, txid: &str) -> Result<()> {
         self.ensure_schema().await?;
         let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
-        end_words_on(&mut tx, &[txid]).await?;
-        network_rejects_on(&mut tx, &[txid]).await?;
+        if is_a_store_on(&mut tx).await? {
+            end_words_on(&mut tx, &[txid]).await?;
+            network_rejects_on(&mut tx, &[txid]).await?;
+        } else {
+            let over = serde_json::to_string(&[txid])?;
+            end_words_of(&mut tx, &over, "false").await?;
+            network_rejects_of(&mut tx, &over).await?;
+        }
         super::storage_sqlx::commit(tx).await
     }
 }
@@ -1191,6 +1222,43 @@ mod tests {
             .await
             .unwrap()
             .contains(&other));
+    }
+
+    /// A memory made by [`SqlxBroadcastMemory::new`] over a pool with no table of
+    /// a store: the words of a payment that ended end there too, the kept one
+    /// goes, a `mined` one is a refusal (no checked proof can stand), and the
+    /// network has its row. Another payment's words stay.
+    #[tokio::test]
+    async fn mark_rejected_ends_the_words_over_a_pool_of_the_memory_alone() {
+        let one = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+        let pool = one.connect("sqlite::memory:").await.unwrap();
+        let memory = SqlxBroadcastMemory::new(pool.clone());
+        let [txid, other] = ["ca".repeat(32), "cb".repeat(32)];
+        for (txid, provider, word) in [
+            (&txid, PROVIDER_ARCADE_V2, "seen"),
+            (&txid, PROVIDER_ARCADE_V2, "unknown"),
+            (&txid, PROVIDER_TAAL_ARC, "accepted"),
+            (&txid, PROVIDER_GORILLAPOOL_ARC, "mined"),
+            (&other, PROVIDER_ARCADE_V2, "seen"),
+        ] {
+            let told = memory.record_broadcast_status(txid, provider, word);
+            told.await.unwrap();
+        }
+        memory.mark_rejected(&txid).await.unwrap();
+        let rows = "SELECT txid, provider, status FROM broadcast_seen ORDER BY txid, provider";
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as(rows).fetch_all(&pool).await.unwrap();
+        let mut want: Vec<(String, String, String)> = [
+            PROVIDER_ARCADE_V2,
+            PROVIDER_TAAL_ARC,
+            PROVIDER_GORILLAPOOL_ARC,
+            BROADCAST_PROVIDER_NETWORK,
+        ]
+        .map(|by| (txid.clone(), by.to_string(), "rejected".to_string()))
+        .to_vec();
+        want.push((other, PROVIDER_ARCADE_V2.to_string(), "seen".to_string()));
+        want.sort();
+        assert_eq!(rows, want);
     }
 
     /// A word that says the transaction is held stays beside every later
