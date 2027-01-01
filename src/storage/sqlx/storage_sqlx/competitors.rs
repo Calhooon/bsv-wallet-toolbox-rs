@@ -2,8 +2,9 @@ use super::send_waiting::history_object;
 use super::{
     append_req_history_note, commit, GetRawTxResult, MerklePath, MonitorStorage, ProvenTxReqStatus,
     Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
-    WalletStorageReader,
+    WalletStorageReader, WriteOne,
 };
+use crate::storage::sqlx::post_record;
 use crate::storage::sqlx::stored_rows::{self, attempts_of, get, readable};
 
 /// The key of a request's history that holds the competitors queued for a
@@ -11,8 +12,8 @@ use crate::storage::sqlx::stored_rows::{self, attempts_of, get, readable};
 const COMPETITORS_QUEUED: &str = "competitorsQueued";
 
 /// A request with competitors queued: its id, txid, attempts, history and
-/// the raw bytes of our transaction.
-type QueuedCompetitorRow = (i64, String, i64, String);
+/// whether its caller keeps its transaction (`nosend`).
+type QueuedCompetitorRow = (i64, String, i64, String, bool);
 
 /// The competitors queued on a request's history.
 pub(crate) fn queued_competitors(history: &str) -> Vec<String> {
@@ -51,33 +52,55 @@ pub(crate) struct CheckedCompetitorProof {
     pub(crate) idx: i64,
 }
 
+/// What one ask of a named competitor came to.
+#[derive(Debug)]
+enum Asked<T> {
+    /// It is mined, by its proof checked against our headers.
+    Proven(T),
+    /// A path of its bytes was served, and our headers refute its root.
+    Refuted,
+    /// Neither: no bytes or no path of it, a block the gate has not let
+    /// through, or no answer of the header service.
+    NotKnown,
+}
+
 /// Is `competitor`'s proof, as `get_merkle_path` served it, a proof of its
 /// bytes `competitor_raw` for the root our header names at its height? A proof for a block the header gate has not
 /// let through yet is not checked (as `ingest_merkle_proof` defers it).
-/// `Some` with the path's bytes, height, root and leaf offset when it is.
+/// `Proven` with the path's bytes, height, root and leaf offset when it is.
 async fn competitor_proof_meets_our_header(
     tracker: &dyn bsv_rs::transaction::ChainTracker,
     competitor: &str,
     competitor_raw: &[u8],
     merkle_path_hex: &str,
     gate: u32,
-) -> Option<(Vec<u8>, u32, String, i64)> {
-    let bytes = hex::decode(merkle_path_hex).ok()?;
-    let bump = MerklePath::from_binary(&bytes).ok()?;
+) -> Asked<(Vec<u8>, u32, String, i64)> {
+    let Ok(bytes) = hex::decode(merkle_path_hex) else {
+        return Asked::NotKnown;
+    };
+    let Ok(bump) = MerklePath::from_binary(&bytes) else {
+        return Asked::NotKnown;
+    };
     // The competitor's own bytes are what the path must prove (BRC-237,
     // `proof_leaf`): a 64-byte competitor is no evidence against ours.
-    let root = crate::proof_leaf::proven_by(competitor_raw, competitor, &bump)?;
-    let checked = bump.block_height <= gate
-        && matches!(
-            tracker
-                .is_valid_root_for_height(&root.to_string(), bump.block_height)
-                .await,
-            Ok(true)
-        );
-    checked.then(|| {
-        let idx = super::proven_txs::bump_leaf_index(&bump, competitor);
-        (bytes, bump.block_height, root.to_string(), idx)
-    })
+    let Some(root) = crate::proof_leaf::proven_by(competitor_raw, competitor, &bump) else {
+        return Asked::NotKnown;
+    };
+    if bump.block_height > gate {
+        return Asked::NotKnown;
+    }
+    let root = root.to_string();
+    match tracker
+        .is_valid_root_for_height(&root, bump.block_height)
+        .await
+    {
+        Ok(true) => {
+            let idx = super::proven_txs::bump_leaf_index(&bump, competitor);
+            Asked::Proven((bytes, bump.block_height, root, idx))
+        }
+        Ok(false) => Asked::Refuted,
+        Err(_) => Asked::NotKnown,
+    }
 }
 
 /// The competitor's word for our transaction: the proof path's evidence.
@@ -171,8 +194,9 @@ impl StorageSqlx {
     /// Does `competitor` spend one of `our_inputs` (read from our bytes bound
     /// to our txid by their hash), by its own
     /// bytes, and is it mined, by its proof checked against our headers?
-    /// `Some` with the outpoints of ours it spends (`txid`, `vout`), lost to
-    /// it, when it is; `None` otherwise.
+    /// `Proven` with the outpoints of ours it spends (`txid`, `vout`), lost to
+    /// it, when it is; `Refuted` where it spends one and the headers refute
+    /// its proof.
     ///
     /// The existing proof path's two asks (`get_raw_tx`, `get_merkle_path`,
     /// the sources the proof pass asks) and the check of
@@ -188,21 +212,25 @@ impl StorageSqlx {
         our_inputs: &[(String, u32)],
         competitor: &str,
         gate: u32,
-    ) -> Option<(Vec<(String, u32)>, CheckedCompetitorProof)> {
-        let tracker = self.get_chain_tracker().await?;
+    ) -> Asked<(Vec<(String, u32)>, CheckedCompetitorProof)> {
+        let Some(tracker) = self.get_chain_tracker().await else {
+            return Asked::NotKnown;
+        };
         let raw = match services.get_raw_tx(competitor, false).await {
             Ok(GetRawTxResult {
                 raw_tx: Some(raw), ..
             }) => raw,
-            _ => return None,
+            _ => return Asked::NotKnown,
         };
-        let theirs = bsv_rs::transaction::Transaction::from_binary(&raw).ok()?;
+        let Ok(theirs) = bsv_rs::transaction::Transaction::from_binary(&raw) else {
+            return Asked::NotKnown;
+        };
         if !theirs.id().eq_ignore_ascii_case(competitor) {
             tracing::warn!(
                 competitor = %competitor,
                 "competitor proof ask: the bytes served are not the competitor's; dropped"
             );
-            return None;
+            return Asked::NotKnown;
         }
         let theirs_inputs = crate::storage::sqlx::competitor_proof::inputs_of(&theirs);
         let lost: Vec<(String, u32)> = our_inputs
@@ -215,16 +243,26 @@ impl StorageSqlx {
                 competitor = %competitor,
                 "competitor proof ask: the competitor's bytes spend none of our inputs; no evidence"
             );
-            return None;
+            return Asked::NotKnown;
         }
-        let merkle_path = match services.get_merkle_path(competitor, false).await {
-            Ok(found) => found.merkle_path?,
-            Err(_) => return None,
+        let served = services.get_merkle_path(competitor, false).await;
+        let Some(merkle_path) = served.ok().and_then(|found| found.merkle_path) else {
+            return Asked::NotKnown;
         };
-        let (merkle_path, height, root, idx) =
-            competitor_proof_meets_our_header(&*tracker, competitor, &raw, &merkle_path, gate)
-                .await?;
-        Some((
+        let (merkle_path, height, root, idx) = match competitor_proof_meets_our_header(
+            &*tracker,
+            competitor,
+            &raw,
+            &merkle_path,
+            gate,
+        )
+        .await
+        {
+            Asked::Proven(proof) => proof,
+            Asked::Refuted => return Asked::Refuted,
+            Asked::NotKnown => return Asked::NotKnown,
+        };
+        Asked::Proven((
             lost,
             CheckedCompetitorProof {
                 raw_tx: raw,
@@ -237,18 +275,21 @@ impl StorageSqlx {
     }
 
     /// The proof path's first step (bsv-stack-lean #66): every request with
-    /// a queued competitor and no word yet asks for that competitor's bytes
-    /// and proof. A competitor proven to spend one of our inputs writes the
+    /// a queued competitor and no word yet, one its caller keeps (`nosend`)
+    /// among them, asks for that competitor's bytes and proof. A competitor proven to spend one of our inputs writes the
     /// double-spend word through the release rule (`retire_undeliverable_tx`
     /// with `doubleSpend`); anything less writes nothing and the competitor
-    /// stays queued for the next pass. One ask and one retire a request,
+    /// stays queued for the next pass; where the headers refute the proof of
+    /// every one named beside a `nosend` payment, its abort is open again
+    /// (`reopen_abort`). One ask and one retire a request,
     /// however many users hold a row of its txid (the retire ends every
     /// row of it).
     pub(super) async fn ask_queued_competitor_proofs(&self) -> Result<Vec<TxSynchronizedStatus>> {
         let rows = sqlx::query(
-            "SELECT r.proven_tx_req_id, r.txid, r.attempts, r.history \
+            "SELECT r.proven_tx_req_id, r.txid, r.attempts, r.history, \
+               r.status = 'nosend' AS kept \
              FROM proven_tx_reqs r \
-             WHERE r.status IN ('unsent', 'sending', 'unmined', 'unknown', 'callback', 'unconfirmed') \
+             WHERE r.status IN ('nosend', 'unsent', 'sending', 'unmined', 'unknown', 'callback', 'unconfirmed') \
                AND r.history LIKE '%\"competitorsQueued\"%'",
         )
         .fetch_all(self.pool())
@@ -266,10 +307,11 @@ impl StorageSqlx {
         let rows: Vec<QueuedCompetitorRow> = readable(&rows, |row| {
             let id = get(row, "proven_tx_req_id")?;
             let attempts = attempts_of(row)?.into();
-            Ok((id, get(row, "txid")?, attempts, get(row, "history")?))
+            let (txid, history) = (get(row, "txid")?, get(row, "history")?);
+            Ok((id, txid, attempts, history, get(row, "kept")?))
         })?;
         let mut results = Vec::new();
-        for (proven_tx_req_id, txid, attempts, history) in rows {
+        for (proven_tx_req_id, txid, attempts, history, kept) in rows {
             // Our bytes (the request's or a row's) bound to the txid by
             // their hash before their inputs are read; a copy that does not
             // hash to it is skipped (`held_transaction_on` notes it).
@@ -282,14 +324,19 @@ impl StorageSqlx {
             let Some(ours) = ours else {
                 continue;
             };
-            for competitor in queued_competitors(&history) {
-                let Some((lost, proof)) = self
+            let competitors = queued_competitors(&history);
+            let mut all_refuted = !competitors.is_empty();
+            for competitor in competitors {
+                let asked = self
                     .competitor_is_proven(services.as_ref(), &ours, &competitor, gate)
-                    .await
-                else {
+                    .await;
+                let refuted = matches!(asked, Asked::Refuted);
+                all_refuted &= refuted;
+                let Asked::Proven((lost, proof)) = asked else {
                     tracing::info!(
                         txid = %txid,
                         competitor = %competitor,
+                        refuted,
                         marker = "competitor_not_proven",
                         "competitor proof ask: no checked proof of a conflicting spend; no word, asked again next pass"
                     );
@@ -331,14 +378,47 @@ impl StorageSqlx {
                 }
                 break;
             }
+            if kept && all_refuted {
+                self.reopen_abort(proven_tx_req_id, &txid, &history).await?;
+            }
         }
         Ok(results)
+    }
+
+    /// The headers refuted the proof of every competitor named on the request
+    /// of `txid`, which its caller keeps and this store never posted: the
+    /// double-spend words that named them close its abort no longer
+    /// (`post_record::without_pushed_double_spends`). Written only over
+    /// `history`, the one the competitors were read from: where a word came
+    /// meanwhile nothing is, and the next pass asks again. As when such a word
+    /// is kept, the row's stamp does not move.
+    async fn reopen_abort(&self, request: i64, txid: &str, history: &str) -> Result<()> {
+        let Some(without) = post_record::without_pushed_double_spends(history) else {
+            return Ok(());
+        };
+        let reopened = sqlx::query(
+            "UPDATE proven_tx_reqs SET history = ?1 \
+             WHERE proven_tx_req_id = ?2 AND status = 'nosend' AND history = ?3",
+        )
+        .bind(without)
+        .bind(request)
+        .bind(history)
+        .write_on(self)
+        .await?;
+        if reopened.rows_affected() > 0 {
+            tracing::info!(
+                txid = %txid,
+                marker = "double_spend_word_refuted",
+                "the headers refute the proof of every named competitor: the word that named them keeps the abort closed no longer"
+            );
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod proof_leaf_witnesses {
-    use super::competitor_proof_meets_our_header;
+    use super::{competitor_proof_meets_our_header, Asked};
     use crate::proof_leaf::{honest_path, tx_of_len, txid_of};
     use bsv_rs::transaction::MockChainTracker;
 
@@ -350,9 +430,9 @@ mod proof_leaf_witnesses {
         let (path, root) = honest_path(&txid, 900);
         let mut tracker = MockChainTracker::new(906);
         tracker.add_root(900, root);
-        competitor_proof_meets_our_header(&tracker, &txid, &raw, &path.to_hex().unwrap(), 900)
-            .await
-            .is_some()
+        let path = path.to_hex().unwrap();
+        let asked = competitor_proof_meets_our_header(&tracker, &txid, &raw, &path, 900).await;
+        matches!(asked, Asked::Proven(_))
     }
 
     #[tokio::test]

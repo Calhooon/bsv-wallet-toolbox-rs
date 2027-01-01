@@ -224,8 +224,8 @@ impl StorageSqlx {
     /// read under it and refuses; one committed after finds the row
     /// `failed`. Nothing awaits a service in here. Returns what ended with it,
     /// the inputs the head still holds (`output_id`, source txid, `vout`) and
-    /// how many of them are free again, or `None` when no `sending` /
-    /// `unproven` transaction holds `txid` (the req is still written then).
+    /// how many of them are free again, or `None` when it ends no row of
+    /// `txid` (`retired_rows_on`; the req is still written then).
     async fn retire_rows(
         &self,
         rows: &RetireRows<'_>,
@@ -457,8 +457,8 @@ impl StorageSqlx {
 }
 
 /// The rows of `txid` a retire ends, read on its write transaction: every
-/// `sending` or `unproven` row on evidence (`word` `None`, or evidence the
-/// word's read finds, `word` its ask), else the outgoing ones alone (a word ends the rows of the user
+/// `nosend`, `sending` or `unproven` row on evidence (`word` `None`, or evidence the
+/// word's read finds, `word` its ask), else the outgoing `sending` and `unproven` ones alone (a word ends the rows of the user
 /// whose word it is, `word_scope`). Ordered outgoing before received: the
 /// head of the list is the row whose inputs and descendants the retire
 /// reads.
@@ -470,10 +470,11 @@ async fn retired_rows_on(
 ) -> Result<Vec<i64>> {
     let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
         "SELECT transaction_id, txid, is_outgoing = 1 FROM transactions \
-         WHERE txid = ? AND status IN ('sending', 'unproven') \
+         WHERE txid = ?1 AND (status IN ('sending', 'unproven') OR (?2 AND status = 'nosend')) \
          ORDER BY is_outgoing DESC, transaction_id",
     )
     .bind(txid)
+    .bind(word.is_none())
     .fetch_all(&mut *conn)
     .await?;
     match word {

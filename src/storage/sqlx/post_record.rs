@@ -40,8 +40,9 @@
 //! a store that later holds the payment reads the same.
 //!
 //! THE TWO RULES of what is kept of a payment T written as leaving. Each
-//! moves one way, whatever the order of posts and reports, and one thing
-//! alone turns it back: the report of a SOLO POST OF T.
+//! moves one way, whatever the order of posts and reports, and for a payment
+//! this store has posted one thing alone turns it back: the report of a SOLO
+//! POST OF T.
 //! DIRTY: every start that marks T sets it. The report of a solo post of T
 //! clears it.
 //! HOLDING, of each broadcaster on T's record: any word about T that is not
@@ -50,6 +51,10 @@
 //! in the report of a solo post of T clears it.
 //! A DOUBLE-SPEND WORD A BROADCASTER'S STREAM PUSHES is such a word from no
 //! post ([`double_spend_pushed`]): the broadcaster keeps both transactions.
+//! Of a `nosend` payment this store never posted, where such a word is all
+//! there is, it stands until the proof of the transaction it names is answered
+//! for: checked, the payment ends; refuted by the headers, the word goes
+//! ([`without_pushed_double_spends`]) and the abort is as open as it was.
 //! A SOLO POST OF T is one made for T (each member of a batch is), with no
 //! other post that carries T in flight in this process from its guard to its
 //! report: a fact of the post's OWN guard, which its report presents
@@ -358,6 +363,31 @@ pub(super) fn double_spend_pushed(history: &str, broadcaster: &str) -> String {
     hold(&mut posts.words, result_name(broadcaster), word);
     posts.write(&mut history);
     serde_json::Value::Object(history).to_string()
+}
+
+/// `history` without the double-spend words that streams pushed
+/// ([`double_spend_pushed`]); none where it holds none, or where a post of the
+/// payment was written as leaving: a word there may be the answer to it.
+pub(super) fn without_pushed_double_spends(history: &str) -> Option<String> {
+    let mut history = history_object(history);
+    let mut posts = Posts::read(&history)?;
+    let noted = matches!(history.get("notes"), Some(serde_json::Value::Array(notes))
+        if notes.iter().any(is_submission_started));
+    if noted || posts.dirty || posts.started.is_some() {
+        return None;
+    }
+    let kept = posts.words.len();
+    let pushed = |word: &Word| !word.keeps_nothing && word.answer.as_deref() == Some(DOUBLE_SPEND);
+    posts.words.retain(|_, word| !pushed(word));
+    if posts.words.len() == kept {
+        return None;
+    }
+    if posts.words.is_empty() {
+        history.remove(POSTS);
+    } else {
+        posts.write(&mut history);
+    }
+    Some(serde_json::Value::Object(history).to_string())
 }
 
 /// `history` with the mark of a post's start: dirty, and the reference's
@@ -1143,6 +1173,33 @@ mod tests {
                 "{word:?}"
             );
         }
+    }
+
+    /// The double-spend words pushed of a payment this store never posted go,
+    /// each service's, and another word stays; beside the start of a post none
+    /// goes, since a word there may be the answer to it.
+    #[test]
+    fn pushed_double_spends_go_where_no_post_was_started() {
+        let txid = "aa".repeat(32);
+        let without = |history: &str| {
+            let history = without_pushed_double_spends(history)?;
+            Some(Posts::read(&history_object(&history)))
+        };
+        let pushed = double_spend_pushed(r#"{"kept":1}"#, "ArcadeV2");
+        let pushed = double_spend_pushed(&pushed, "another");
+        assert_eq!(without(&pushed), Some(None));
+        assert_eq!(without("{}"), None);
+
+        let mut beside = history_object(&pushed);
+        beside["posts"]["words"]["arc"] =
+            serde_json::json!({"answer": "success", "keepsNothing": false});
+        let left = without(&serde_json::Value::Object(beside).to_string());
+        let left = left.unwrap().unwrap().words;
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["arc"]);
+
+        let started = marked(history_object("{}"), &txid);
+        assert_eq!(without(&double_spend_pushed(&started, "ArcadeV2")), None);
+        assert_eq!(without(&marked(history_object(&pushed), &txid)), None);
     }
 
     /// A flag that does not read is dirty; an answer whose mark is

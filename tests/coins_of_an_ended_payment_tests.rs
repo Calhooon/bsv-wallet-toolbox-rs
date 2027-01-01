@@ -874,3 +874,146 @@ async fn a_no_send_payment_with_no_rival_keeps_its_coins_until_its_abort() {
     )
     .await;
 }
+
+/// Where the event stream names X beside a `noSend` P, the proof task asks for
+/// X's bytes and its proof, and the write that keeps the checked proof ends P: B
+/// is free in it.
+#[tokio::test]
+async fn a_no_send_payment_ends_on_the_proof_of_a_rival_an_event_names() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+    s.forget_who_was_asked();
+    beaten_at(&mut s, "A").await;
+    let after = "A: held by P (spent-proven)
+        B: free
+        P failed/doubleSpend, outputs closed
+        balance 10000
+        asked:";
+    let asked = "bytes X x1, path X x1, root X x1";
+    s.reads("X's proof is checked", &format!("{after} {asked}"))
+        .await;
+    assert_eq!(standing(&s, "P").await.may, SentMay::PayAgain);
+    s.the_day().await;
+    let asked = "header x426, path P x23, status P x23";
+    s.reads("a day later", &format!("{after} {asked}")).await;
+}
+
+/// The refusal of P's abort while a broadcaster's word of a double spend stands.
+const HELD_BY_THE_WORD: &str = "Invalid transaction status: cannot abort action: transaction P was handed to ArcadeV2, which answered 'doubleSpend'; only a transaction every broadcaster keeps nothing of can be aborted";
+
+/// A rival that is only named ends nothing: its bytes and its path are asked for
+/// once a pass, as beside any payment, and a broadcaster that says "double
+/// spend" keeps both transactions, so P's abort waits for the answer. So it does
+/// where a path is served and no header service answers for its root.
+#[tokio::test]
+async fn a_no_send_payment_beside_a_rival_only_named_stands_and_its_proof_is_asked_for() {
+    for mined in [false, true] {
+        let mut s = Scene::with(&["A", "B"]).await;
+        s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+        s.forget_who_was_asked();
+        let x = s.stranger("X", "A");
+        if mined {
+            s.net.mines(&x);
+            s.net.root_of(&x.id(), Root::NoAnswer);
+        } else {
+            s.net.knows(&x.id(), x.to_binary());
+        }
+        s.event("P", "DOUBLE_SPEND_ATTEMPTED", &["X"]).await;
+        let held = "A: held by P
+            B: held by P
+            P nosend/nosend, outputs free
+            balance 7962
+            asked:";
+        let root = |times: usize| match mined {
+            true => format!(", root X x{times}"),
+            false => String::new(),
+        };
+        s.next_pass().await;
+        let asked = format!("bytes X x1, header x1, path X x1{}", root(1));
+        s.reads("the next pass", &format!("{held} {asked}")).await;
+        s.the_day().await;
+        let asked = format!(
+            "bytes X x143, header x428, path P x1, path X x143{}",
+            root(143)
+        );
+        s.reads("a day later", &format!("{held} {asked}")).await;
+        assert_eq!(s.abort("P").await, HELD_BY_THE_WORD);
+        assert_eq!(standing(&s, "P").await.may, SentMay::Wait);
+    }
+}
+
+/// Where the headers refute the proof a source serves of X, the word that named X
+/// closes P's abort no longer: P stands, and its abort gives both coins back. The
+/// same word pushed again closes it until the next answer. Beside Y, named and
+/// not answered for, it stays closed.
+#[tokio::test]
+async fn the_abort_of_a_no_send_payment_opens_when_the_headers_refute_its_rivals_proof() {
+    for beside_another in [false, true] {
+        let mut s = Scene::with(&["A", "B"]).await;
+        s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+        s.forget_who_was_asked();
+        let x = s.stranger("X", "A");
+        s.net.mines(&x);
+        s.net.root_of(&x.id(), Root::Gone);
+        let mut named = vec!["X"];
+        if beside_another {
+            let y = s.stranger("Y", "B");
+            s.net.knows(&y.id(), y.to_binary());
+            named.push("Y");
+        }
+        for _ in 0..2 {
+            s.event("P", "DOUBLE_SPEND_ATTEMPTED", &named).await;
+            assert_eq!(s.abort("P").await, HELD_BY_THE_WORD);
+            s.proof_task().await;
+            let may = standing(&s, "P").await.may;
+            assert_eq!(may == SentMay::Abort, !beside_another, "{may:?}");
+        }
+        if beside_another {
+            assert_eq!(s.abort("P").await, HELD_BY_THE_WORD);
+            continue;
+        }
+        s.forget_who_was_asked();
+        s.reads(
+            "X's proof is refuted",
+            "A: held by P
+            B: held by P
+            P nosend/nosend, outputs free
+            balance 7962
+            asked: nobody",
+        )
+        .await;
+        assert_eq!(s.abort("P").await, "aborted: true");
+        s.reads(
+            "P is aborted",
+            "A: free
+            B: free
+            P failed/invalid, outputs free, not listed
+            balance 20000
+            asked: nobody",
+        )
+        .await;
+    }
+}
+
+/// A `noSend` payment that its own checked proof has completed stands whatever a
+/// broadcaster names beside it, and nobody is asked about that one.
+#[tokio::test]
+async fn a_mined_no_send_payment_stands_beside_a_named_rival() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+    let p = Transaction::from_binary(&s.bytes("P").await).unwrap();
+    s.net.mines(&p);
+    s.proof_pushed("P").await;
+    s.forget_who_was_asked();
+    beaten_at(&mut s, "A").await;
+    s.next_pass().await;
+    s.reads(
+        "X is named",
+        "A: held by P
+        B: held by P
+        P completed/completed, outputs free
+        balance 7962
+        asked: header x1",
+    )
+    .await;
+}
