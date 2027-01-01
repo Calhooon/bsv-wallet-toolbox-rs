@@ -12,11 +12,13 @@
 //!
 //! THE COINS THE ENDED ONES HELD from outside the line stay locked in that
 //! write, and one another transaction's checked proof spends (`held::lost_on`)
-//! is marked `spent-proven` in it: no later ask offers it. After the others
+//! is marked `spent-proven` in it: no later ask offers it. Where the end stands
+//! on such a proof ([`With::All`]) the others come back in that write, on that
+//! proof ([`give_back_on`]). After what is still held
 //! [`StorageSqlx::settle_ended`] asks once it is committed: a service is never
 //! asked while the write is held.
 
-use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::amounts::{and_held, IS_COIN};
 use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -25,7 +27,7 @@ use sqlx::SqliteConnection;
 
 use super::contested_change::shown_mined_on;
 use super::end_record::{record_ends_on, Turned, Why};
-use super::held::{lost_on, Lost};
+use super::held::{beaten_for_good_on, lost_on, Lost};
 use super::kept_script::KeptScripts;
 use super::locked_inputs::{
     locked_verdict_label, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
@@ -307,6 +309,119 @@ async fn mark_lost_of(
         lost_by.extend(to_another.map(|(output_id, _)| (holder, *output_id)));
     }
     Ok(lost_by)
+}
+
+/// THE OTHER COINS OF A PAYMENT A COMPETING SPEND'S CHECKED PROOF HAS ENDED,
+/// back on that same proof, in the write that ends it (#989): each coin that
+/// `roots` and what ended with them, `ended`, hold is set free, and no service
+/// is asked about it, then or later. `height` is the proof's.
+///
+/// Left as it is, for the re-check of locked inputs (`locked_inputs`):
+/// - a coin a checked proof has marked lost;
+/// - a coin that a transaction spends which does not stand here and which no
+///   proof shows dead: a stranger's, or one that ended on a word. It is mined,
+///   or may still be;
+/// - every coin, where the proof is not as deep as this store asks, or where the
+///   store holds bytes it cannot read and so does not know all that is spent.
+///
+/// One that a transaction which stands spends is that one's
+/// (`stored_spenders::close_if_spent_here`); an ended one that the chain shows
+/// stands, and keeps its own.
+pub(crate) async fn give_back_on(
+    conn: &mut SqliteConnection,
+    roots: &[i64],
+    ended: &Ended,
+    height: u32,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if height > super::monitor_state::read_proof_gate_on(conn).await? {
+        return Ok(());
+    }
+    let unread = sqlx::query_scalar(super::unread_bytes::ANY_NOTE);
+    if unread.fetch_one(&mut *conn).await? {
+        return Ok(());
+    }
+    let holders = roots.iter().chain(&ended.with_it).chain(&ended.before);
+    let holders: Vec<i64> = holders.copied().collect();
+    let mut coins: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT o.output_id FROM json_each(?) j CROSS JOIN outputs o ON o.spent_by = j.value \
+         CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+         WHERE o.spendable = 0 AND m.status <> 'failed' AND {IS_COIN} \
+           AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
+                           WHERE c.output_id = o.output_id AND c.last_verdict = ?)"
+    )))
+    .bind(serde_json::to_string(&holders)?)
+    .bind(LOCKED_VERDICT_SPENT_PROVEN)
+    .fetch_all(&mut *conn)
+    .await?;
+    let held = may_go_to_another_on(conn, &coins, &ended.dead_txids).await?;
+    coins.retain(|output_id| !held.contains(output_id));
+    if coins.is_empty() {
+        return Ok(());
+    }
+    let free = serde_json::to_string(&coins)?;
+    sqlx::query(
+        "UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, \
+           updated_at = ? WHERE output_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(now)
+    .bind(&free)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM locked_input_checks WHERE output_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&free)
+    .execute(&mut *conn)
+    .await?;
+    let taken = super::stored_spenders::close_if_spent_here(conn, &coins, None).await?;
+    tracing::info!(
+        ended = ?holders,
+        given_back = coins.len().saturating_sub(taken.len()),
+        taken = taken.len(),
+        held = held.len(),
+        marker = "given_back_on_a_rivals_proof",
+        "a checked proof of a competing spend ended a payment: its other coins are free on that proof"
+    );
+    Ok(())
+}
+
+/// Those of `coins` that a transaction spends which does not stand in this
+/// store and may still be mined: by the index of inputs, none of `dead` (txids
+/// in lower case) and none a checked proof shows dead.
+async fn may_go_to_another_on(
+    conn: &mut SqliteConnection,
+    coins: &[i64],
+    dead: &HashSet<String>,
+) -> Result<HashSet<i64>> {
+    let named: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT o.output_id, i.txid FROM json_each(?) j \
+         CROSS JOIN outputs o ON o.output_id = j.value \
+         CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+         CROSS JOIN tx_inputs i ON i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
+           AND i.source_vout = o.vout AND i.vin IS NOT NULL \
+         WHERE NOT EXISTS (SELECT 1 FROM transactions t \
+           WHERE t.txid IN (i.txid, upper(i.txid)) AND t.status <> 'failed')",
+    )
+    .bind(serde_json::to_string(coins)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut over: HashMap<String, bool> = HashMap::new();
+    let mut held = HashSet::new();
+    for (output_id, txid) in named {
+        if dead.contains(&txid) {
+            continue;
+        }
+        let is_over = match over.get(&txid) {
+            Some(is_over) => *is_over,
+            None => beaten_for_good_on(conn, &txid).await?,
+        };
+        if !is_over {
+            held.insert(output_id);
+        }
+        over.insert(txid, is_over);
+    }
+    Ok(held)
 }
 
 /// The terminal mark of each of `lost` that another transaction's checked

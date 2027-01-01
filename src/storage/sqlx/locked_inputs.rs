@@ -1,13 +1,17 @@
 //! Locked inputs of failed transactions, re-checked with backoff (migration
 //! `003_locked_input_checks`).
 //!
-//! THE RELEASE RULE keeps every input of a retired transaction locked at
-//! retire time: no explorer's unspent set releases one there
+//! THE RELEASE RULE keeps every input of a transaction retired on a word
+//! locked at retire time: no explorer's unspent set releases one there
 //! (bsv-wallet-toolbox-rs #42 point 5), and an input a proven competitor
 //! spent is scheduled `spent-proven`, terminal. That is the safe direction,
 //! but it must not be the final word: on 2026-09-02 (beta,
 //! w0) 224,575 sats sat on the output a phantom root had spent, kept locked
 //! by one inconclusive lookup, and nothing ever retried.
+//!
+//! The other inputs of one a competitor's checked proof ended are free in
+//! the write that ends it (`ended_line::give_back_on`) and do not come here,
+//! but those that one waits for.
 //!
 //! `locked_input_checks` remembers every such input (the retire paths
 //! schedule it; [`StorageSqlx::adopt_locked_inputs`] picks up any locked
