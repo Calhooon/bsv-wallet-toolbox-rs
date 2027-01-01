@@ -4,7 +4,7 @@ use crate::storage::sqlx::stored_rows::{self, counted, get, one_more};
 use super::super::broadcast_seen::{end_words_on, network_rejects_on};
 use super::super::competitor_proof::{TakeApplied, TakeRows};
 use super::super::end_record::{EndCause, Why};
-use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
+use super::super::ended_line::{end_on, give_back_on, mark_lost_on, Ended, With};
 use super::super::held::{Held, Lost};
 use super::super::process_action::AliveCheck;
 
@@ -15,9 +15,11 @@ pub enum RetireOutcome {
     /// `unmined`/`unproven`, nothing released.
     Alive,
     /// Retired: req → the given terminal status, tx → `failed`, its own
-    /// outputs unspendable; `kept` inputs stay locked. `restored` is 0
-    /// since 0.11.1: no explorer's unspent set releases an input on this
-    /// path (bsv-wallet-toolbox-rs #42 point 5).
+    /// outputs unspendable. `restored` of its inputs are free again in that
+    /// write, on a competitor's checked proof and on nothing else: no
+    /// explorer's unspent set releases an input on this path
+    /// (bsv-wallet-toolbox-rs #42 point 5). `kept` inputs stay locked, those
+    /// of what ended with it among them.
     Retired { restored: u32, kept: u32 },
 }
 
@@ -97,15 +99,17 @@ impl StorageSqlx {
     ///    for [`RetireBasis::Undelivered`]: on
     ///    [`RetireBasis::CompetitorProven`] the competitor's checked proof
     ///    is the chain's word and no `known` outranks it, AND
-    /// 2. a node's verdict releases it. No explorer's word does (an unspent
-    ///    set is a hint, and a coin a mined competitor spent reads unspent
-    ///    at a lagging explorer: bsv-wallet-toolbox-rs #42 point 5), so this
-    ///    path releases nothing: every input stays locked (`spent_by`
-    ///    intact, `spendable = 0`). An input the competitor's checked proof
+    /// 2. a checked proof of a competing spend shows that the tx can never
+    ///    be mined ([`RetireBasis::CompetitorProven`]): an input that proof
     ///    spends is lost, marked `spent-proven` (terminal) in the write that
-    ///    ends the transaction; every other
-    ///    input is scheduled for the locked-input re-check. The descendants'
-    ///    outside inputs are kept and scheduled the same way.
+    ///    ends the tx, and the others, and those of what ends with it, are
+    ///    free in that write (`ended_line::give_back_on`, which says which
+    ///    are not). No explorer's word releases one here (an unspent
+    ///    set is a hint, and a coin a mined competitor spent reads unspent
+    ///    at a lagging explorer: bsv-wallet-toolbox-rs #42 point 5): an
+    ///    input still held after the write stays locked (`spent_by` intact,
+    ///    `spendable = 0`) and is scheduled for the locked-input re-check,
+    ///    the descendants' outside inputs the same way.
     ///
     /// The tx's own outputs (change) are marked unspendable and the tx
     /// `failed` so its phantom change never funds — and orphans — a new tx.
@@ -115,7 +119,8 @@ impl StorageSqlx {
     /// status are written in one write transaction (`retire_rows`, with the
     /// held-payment guard when `guard` names the operation), and so is the
     /// end of what is built on it (`ended_line`) and of the words by which
-    /// services had them; the inputs' re-check schedule follows its commit.
+    /// services had them, and the return of its coins on a competitor's proof;
+    /// the re-check schedule of the inputs still held follows its commit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn retire_undeliverable_tx(
         &self,
@@ -180,15 +185,15 @@ impl StorageSqlx {
             ask,
             now,
         };
-        let Some((ended, inputs)) = self.retire_rows(&rows).await? else {
+        let Some((ended, inputs, restored)) = self.retire_rows(&rows).await? else {
             return Ok(RetireOutcome::Retired {
                 restored: 0,
                 kept: 0,
             });
         };
 
-        // Committed. Its inputs: none released (a node's verdict releases a
-        // coin; an explorer's unspent set does not). Each is asked after
+        // Committed. The inputs it still holds: none is released here (an
+        // explorer's unspent set releases no coin). Each is asked after
         // later, but one marked lost in the write, whose mark stands.
         for (output_id, source_txid, vout) in &inputs {
             self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
@@ -206,7 +211,7 @@ impl StorageSqlx {
         let settled = self.settle_ended(None, &ended).await;
 
         Ok(RetireOutcome::Retired {
-            restored: settled.restored,
+            restored: restored.saturating_add(settled.restored),
             kept: kept.saturating_add(settled.kept),
         })
     }
@@ -217,14 +222,14 @@ impl StorageSqlx {
     /// transaction's own outputs unspendable, the transaction `failed` with
     /// all that is built on it. An acceptance committed before this lock is
     /// read under it and refuses; one committed after finds the row
-    /// `failed`. Nothing awaits a service in here. Returns what ended with it
-    /// and the head's inputs (`output_id`, source txid, `vout`), or `None` when
-    /// no `sending` / `unproven` transaction holds `txid` (the req is still
-    /// written then).
+    /// `failed`. Nothing awaits a service in here. Returns what ended with it,
+    /// the inputs the head still holds (`output_id`, source txid, `vout`) and
+    /// how many of them are free again, or `None` when no `sending` /
+    /// `unproven` transaction holds `txid` (the req is still written then).
     async fn retire_rows(
         &self,
         rows: &RetireRows<'_>,
-    ) -> Result<Option<(Ended, Vec<RetireInput>)>> {
+    ) -> Result<Option<(Ended, Vec<RetireInput>, u32)>> {
         let mut db_tx = self.write_tx().await?;
         if let Some(operation) = rows.guard {
             if let Some(held) = self.held_request_on(&mut db_tx, rows.txid).await? {
@@ -241,6 +246,11 @@ impl StorageSqlx {
             .await?;
         let word = (!rows.evidence).then_some(&rows.ask);
         let ended = retired_rows_on(&mut db_tx, rows.txid, word, rows.now).await?;
+        // What the head holds now, ahead of a write that may give it back.
+        let inputs = match ended.first() {
+            Some(head) => retire_inputs(&mut db_tx, *head).await?,
+            None => Vec::new(),
+        };
         // The competitor's checked proof, kept in this write: its proof row
         // and this store's root-check record for it, the records a checked
         // proof is read from, so every mark this retire writes has its
@@ -268,15 +278,27 @@ impl StorageSqlx {
             return Ok(None);
         };
 
-        let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
         if rows.evidence
             && retired_rows_on(&mut db_tx, rows.txid, None, rows.now)
                 .await?
                 .is_empty()
         {
+            let restored = free_again_on(&mut db_tx, &inputs).await?;
+            let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
             super::commit(db_tx).await?;
-            return Ok(Some((Ended::default(), inputs)));
+            return Ok(Some((Ended::default(), inputs, restored)));
         }
+        // The coins the named competitor's proof spends, at whatever depth:
+        // ahead of the end, which gives the others back.
+        let named = |source: &str, vout: u32| {
+            let same = |(t, v): &(String, u32)| *v == vout && t.eq_ignore_ascii_case(source);
+            rows.lost.iter().any(same)
+        };
+        let lost = inputs
+            .iter()
+            .filter(|(_, source, vout)| named(source, *vout));
+        let lost: Vec<(i64, Lost)> = lost.map(|(id, ..)| (*id, Lost::ToAnother)).collect();
+        mark_lost_on(&mut db_tx, &lost).await?;
         // Their own outputs never fund anything again.
         let ended = match rows.competitor {
             Some((competitor, proof)) => {
@@ -293,19 +315,11 @@ impl StorageSqlx {
                     .await?
             }
         };
-        // The coins the named competitor's proof spends, at whatever depth.
-        let named = |source: &str, vout: u32| {
-            let same = |(t, v): &(String, u32)| *v == vout && t.eq_ignore_ascii_case(source);
-            rows.lost.iter().any(same)
-        };
-        let lost = inputs
-            .iter()
-            .filter(|(_, source, vout)| named(source, *vout));
-        let lost: Vec<(i64, Lost)> = lost.map(|(id, ..)| (*id, Lost::ToAnother)).collect();
-        mark_lost_on(&mut db_tx, &lost).await?;
         network_rejects_on(&mut db_tx, &[rows.txid]).await?;
+        let restored = free_again_on(&mut db_tx, &inputs).await?;
+        let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
         super::commit(db_tx).await?;
-        Ok(Some((ended, inputs)))
+        Ok(Some((ended, inputs, restored)))
     }
 
     /// If a status source holds `txid` (known or mined), promote it: the
@@ -502,11 +516,25 @@ async fn retire_inputs(
     Ok(inputs)
 }
 
+/// How many of `inputs`, read before the end, its write has set free.
+async fn free_again_on(conn: &mut sqlx::SqliteConnection, inputs: &[RetireInput]) -> Result<u32> {
+    let ids: Vec<i64> = inputs.iter().map(|(output_id, ..)| *output_id).collect();
+    let free: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM json_each(?) j CROSS JOIN outputs o ON o.output_id = j.value \
+         WHERE o.spendable = 1",
+    )
+    .bind(serde_json::to_string(&ids)?)
+    .fetch_one(conn)
+    .await?;
+    Ok(u32::try_from(free).unwrap_or(u32::MAX))
+}
+
 impl StorageSqlx {
     /// `ids`, payments of which `rival`'s checked proof (its txid and the
     /// proof's height) spends a coin, ended with all that is built on them, on
-    /// the caller's write: the one end by a competing spend, for a retire and
-    /// for the write that completes the rival.
+    /// the caller's write, and their other coins given back in it
+    /// (`ended_line::give_back_on`): the one end by a competing spend, for a
+    /// retire and for the write that completes the rival.
     pub(in crate::storage::sqlx) async fn end_beaten_on(
         &self,
         conn: &mut sqlx::SqliteConnection,
@@ -518,8 +546,10 @@ impl StorageSqlx {
             rival: Some(rival),
             ..Why::of(EndCause::RivalProven)
         };
-        self.fail_rows_on(conn, ids, "AND spent_by IS NULL", With::All, why, now)
-            .await
+        let (free, with) = ("AND spent_by IS NULL", With::All);
+        let ended = self.fail_rows_on(conn, ids, free, with, why, now).await?;
+        give_back_on(conn, ids, &ended, rival.1, now).await?;
+        Ok(ended)
     }
 
     /// `ids` ended with what is built on them (`ended_line::end_on`), each
