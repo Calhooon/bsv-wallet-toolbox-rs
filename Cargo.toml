@@ -115,7 +115,9 @@ anyhow = "1.0"
 tempfile = "3"
 # A clock the monitor's tests move by hand.
 tokio = { version = "1", features = ["full", "test-util"] }
-mockito = "1.4"
+# Held under 1.8: mockito 1.8.0 (2027-01-01) refuses a change to a mock after it was created, and 38 tests here
+# make one. The tests move first, then this line.
+mockito = ">=1.4, <1.8"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 # A UMP token's argon2id at the reference's default (128 MiB, 7 passes) takes
