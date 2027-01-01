@@ -25,7 +25,9 @@ use std::time::Duration;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::{Beef, Transaction};
 use bsv_rs::wallet::*;
-use bsv_wallet_toolbox_rs::storage::entities::TableProvenTx;
+use bsv_wallet_toolbox_rs::storage::entities::{
+    ProvenTxReqStatus, TableProvenTx, TransactionStatus,
+};
 use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncChunk, SyncOffset};
 use bsv_wallet_toolbox_rs::{
     MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageSync,
@@ -613,4 +615,109 @@ async fn bytes_a_service_gave_one_store_reach_the_next_at_the_next_sync() {
         assert_eq!(b.w.services().asked(p), 0);
         assert_eq!(b.pass().await, "its own bytes for P");
     }
+}
+
+/// An action that names no txid and holds bytes is sent and stored as it
+/// stands: there is no txid they could be another's of, and nothing is noted.
+#[tokio::test]
+async fn bytes_of_an_action_that_names_no_txid_are_sent_and_stored_as_they_stand() {
+    let source = Source::new().await;
+    let given = Given::new(&source).await;
+    let raw = anothers();
+    sqlx::query(
+        "UPDATE transactions SET txid = NULL, raw_tx = ?1, status = 'unsigned' WHERE txid = ?2",
+    )
+    .bind(&raw)
+    .bind(&source.p)
+    .execute(source.store.writer())
+    .await
+    .unwrap();
+    let sent = source.chunk().await.transactions.unwrap();
+    let sent: Vec<_> = sent.iter().filter(|row| row.txid.is_none()).collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].raw_tx.as_ref(), Some(&raw));
+    synced(&source, &source.store, &given.store, None).await;
+    let stored: Vec<(Option<Vec<u8>>, String)> =
+        sqlx::query_as("SELECT raw_tx, status FROM transactions WHERE txid IS NULL")
+            .fetch_all(given.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, [(Some(raw), "unsigned".to_string())]);
+    let noted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs WHERE source_txid = ''")
+        .fetch_one(given.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(noted, 0);
+}
+
+/// `row` but for its bytes and what each store has of its own: its ids, and
+/// when it was made there.
+fn beside_its_bytes(row: &impl serde::Serialize) -> serde_json::Value {
+    let mut row = serde_json::to_value(row).unwrap();
+    for own in "transactionId userId provenTxReqId notify rawTx createdAt".split(' ') {
+        row.as_object_mut().unwrap().remove(own);
+    }
+    row
+}
+
+/// A held action and request, given other bytes and another value in every
+/// other column, hold each of those values and no bytes.
+#[tokio::test]
+async fn a_row_stored_without_its_bytes_has_every_other_column_as_the_chunk_gives_it() {
+    let source = Source::new().await;
+    let p = &source.p;
+    let given = Given::new(&source).await;
+    put(&source.store, p, Vec::new()).await;
+    synced(&source, &source.store, &given.store, None).await;
+
+    let mut chunk = source.chunk().await;
+    let newer = chrono::Duration::days(1);
+    let mut actions = chunk.transactions.iter_mut().flatten();
+    let action = actions.find(|row| row.txid.as_ref() == Some(p)).unwrap();
+    let was = beside_its_bytes(action);
+    action.status = TransactionStatus::NoSend;
+    action.description = "another description".into();
+    action.satoshis -= 1;
+    action.version += 1;
+    action.lock_time += 1;
+    action.input_beef = Some(vec![1]);
+    action.is_outgoing = !action.is_outgoing;
+    action.raw_tx = Some(anothers());
+    action.updated_at += newer;
+    let action = beside_its_bytes(action);
+    let mut requests = chunk.proven_tx_reqs.iter_mut().flatten();
+    let request = requests.find(|row| row.txid == *p).unwrap();
+    let request_was = beside_its_bytes(request);
+    request.status = ProvenTxReqStatus::NoSend;
+    request.attempts += 1;
+    request.history = r#"{"notes":[{"what":"another"}]}"#.into();
+    request.notified = !request.notified;
+    request.input_beef = Some(vec![2]);
+    request.batch = Some("another batch".into());
+    request.raw_tx = Some(anothers());
+    request.updated_at += newer;
+    let request = beside_its_bytes(request);
+    // Each column but the two that name the row, and the proof P has none of.
+    let same = |was: &serde_json::Value, is: &serde_json::Value| -> Vec<String> {
+        let was = was.as_object().unwrap().iter();
+        let same = was.filter(|(name, held)| is[name.as_str()] == **held);
+        same.map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(same(&was, &action), ["proofTxid", "reference", "txid"]);
+    assert_eq!(same(&request_was, &request), ["provenTxId", "txid"]);
+
+    let told = given.store.process_sync_chunk(source.args(), chunk);
+    told.await.unwrap();
+    assert_eq!(given.rows(p).await, "empty, empty, no row");
+    let identity = source.root.public_key().to_hex();
+    let held = given
+        .store
+        .get_sync_chunk(asked(&given.store, &"1".repeat(64), &identity));
+    let held = held.await.unwrap();
+    let mut actions = held.transactions.iter().flatten();
+    let stored = actions.find(|row| row.txid.as_ref() == Some(p)).unwrap();
+    assert_eq!(beside_its_bytes(stored), action);
+    let mut requests = held.proven_tx_reqs.iter().flatten();
+    let stored = requests.find(|row| row.txid == *p).unwrap();
+    assert_eq!(beside_its_bytes(stored), request);
 }
