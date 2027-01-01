@@ -132,6 +132,37 @@ pub(crate) async fn hashing_copy_on(
     }))
 }
 
+/// A STORED PROOF HOLDS ITS TRANSACTION'S BYTES OR NONE: the row that spells
+/// `txid` so takes `copy`, [`hashing_copy_on`]'s, where its own is not the
+/// transaction's, so this proof and every later one (a re-anchor included) are
+/// judged by the right bytes; and no bytes where no row has the right ones.
+/// Whether the row was written; no stamp moves (`unread_bytes::right_on`).
+pub(crate) async fn hold_own_bytes_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    copy: Option<&HashingCopy>,
+) -> Result<bool> {
+    if copy.is_some_and(|copy| !copy.heals_proof_row) {
+        return Ok(false);
+    }
+    let own = copy.map_or(&[][..], |copy| &copy.raw_tx);
+    let righted = sqlx::query("UPDATE proven_txs SET raw_tx = ?1 WHERE txid = ?2 AND raw_tx <> ?1")
+        .bind(own)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    let righted = righted.rows_affected() > 0;
+    if righted {
+        tracing::warn!(
+            txid = %txid,
+            own = !own.is_empty(),
+            marker = "proof_row_bytes_healed",
+            "the stored proof row held bytes that are not its transaction's; it takes the copy that hashes, or none where none is held"
+        );
+    }
+    Ok(righted)
+}
+
 /// The root of `p` was checked and its block has not aged: no proof row is
 /// written, and that it was checked is, unless a proof of another block is
 /// stored, whose own check stands. A received payment it has beaten is held
@@ -216,27 +247,7 @@ pub(crate) async fn store_validated_proof_on(
         return Ok(StoreProofOutcome::ProvesNothing);
     }
     let now = chrono::Utc::now();
-    if copy.as_ref().is_none_or(|copy| copy.heals_proof_row) {
-        // The held proof row's own copy, if there is one, is not this
-        // transaction's: it takes the copy that hashes, so this proof and every
-        // later one (a re-anchor included) are judged by the right bytes, and
-        // none where no row has one.
-        let own = copy.as_ref().map_or(&[][..], |copy| &copy.raw_tx);
-        let righted =
-            sqlx::query("UPDATE proven_txs SET raw_tx = ?1 WHERE txid = ?2 AND raw_tx <> ?1")
-                .bind(own)
-                .bind(p.txid)
-                .execute(&mut *conn)
-                .await?;
-        if righted.rows_affected() > 0 {
-            tracing::warn!(
-                txid = %p.txid,
-                own = !own.is_empty(),
-                marker = "proof_row_bytes_healed",
-                "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes, or none where none is held"
-            );
-        }
-    }
+    hold_own_bytes_on(&mut *conn, p.txid, copy.as_ref()).await?;
     // A txid spelled another way is another row.
     let existing = sqlx::query(
         "SELECT proven_tx_id, block_hash, height, merkle_root, merkle_path FROM proven_txs WHERE txid = ?",

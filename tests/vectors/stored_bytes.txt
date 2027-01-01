@@ -817,13 +817,13 @@ HELD Anothers: told 0 new, 14 held, error None
   rows: its own, its own, another's
   X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, another's
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, another's; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Nothing: told 0 new, 14 held, error None
   rows: its own, its own, empty
   X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, empty
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, empty; X completed, its request completed, 10 input on record, noted as unreadable false
 
 ## a chunk with anothers bytes in a coins request

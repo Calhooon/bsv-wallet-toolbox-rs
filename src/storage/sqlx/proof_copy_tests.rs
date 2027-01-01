@@ -368,3 +368,43 @@ async fn a_proof_kept_with_the_right_copy_ends_the_note() {
         assert_eq!(held, raw);
     }
 }
+
+/// A stored proof marked checked keeps the right copy, from whichever row holds
+/// it, or no bytes; what the copy spends is on record, and no stamp moves.
+#[tokio::test]
+async fn a_stored_proof_marked_checked_keeps_no_other_bytes() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    let (path, root) = honest_path(&txid, HEIGHT);
+    let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+    let none: &[u8] = &[];
+    for (in_proof, in_request, kept) in [
+        (&wrong[..], &raw[..], &raw[..]),
+        (none, &raw, &raw),
+        (&wrong, &wrong, none),
+        (&wrong, none, none),
+        (&raw, &wrong, &raw),
+    ] {
+        let s = storage().await;
+        insert_proven(&s, &txid, HEIGHT, &block, in_proof, &path).await;
+        insert_req(&s, &txid, in_request, "unmined", 0, None, Utc::now()).await;
+        let stamp = "SELECT updated_at FROM proven_txs";
+        let stamp = || sqlx::query_scalar::<_, String>(stamp).fetch_one(s.pool());
+        let before = stamp().await.unwrap();
+        let mut write = s.write_tx().await.unwrap();
+        super::proof_root_checks::confirm_held_root_on(&mut write, &txid, HEIGHT, &root)
+            .await
+            .unwrap();
+        super::storage_sqlx::commit(write).await.unwrap();
+        assert_eq!(proof_row_bytes(&s, &txid).await, kept);
+        assert_eq!(stamp().await.unwrap(), before);
+        if kept == raw && in_proof != raw {
+            let inputs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs WHERE txid = ?")
+                .bind(&txid)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(inputs, 1);
+        }
+    }
+}
