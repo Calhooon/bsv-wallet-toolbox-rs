@@ -29,6 +29,7 @@ use serde_json::{json, Map, Value};
 use sqlx::SqliteConnection;
 
 use super::amounts::{IS_INDEX, IS_PROOF};
+use super::broadcast_seen::latest_words_on;
 use super::spends::Line;
 use crate::error::Result;
 
@@ -274,6 +275,15 @@ async fn write_on(conn: &mut SqliteConnection, ends: &[End<'_>], now: DateTime<U
     if ends.is_empty() {
         return Ok(());
     }
+    let txids = ends.iter().filter_map(|end| end.txid);
+    let txids: Vec<&str> = txids.filter(|txid| !txid.is_empty()).collect();
+    let mut words: HashMap<String, Vec<Value>> = HashMap::new();
+    for word in latest_words_on(conn, &txids).await? {
+        // As the store writes a time.
+        let at = word.seen_at.format("%Y-%m-%d %H:%M:%S").to_string();
+        let said = json!({"by": word.provider, "said": word.status, "at": at});
+        words.entry(word.txid).or_default().push(said);
+    }
     let rows: Vec<Value> = ends
         .iter()
         .map(|end| {
@@ -287,7 +297,9 @@ async fn write_on(conn: &mut SqliteConnection, ends: &[End<'_>], now: DateTime<U
                 end.cause.word(),
                 rival,
                 height,
-                end.detail
+                end.detail,
+                txid.and_then(|txid| words.get(txid))
+                    .map_or(&[][..], Vec::as_slice)
             ])
         })
         .collect();
@@ -304,9 +316,7 @@ const WRITE_SQL: &str = "\
         value ->> 3 AS cause, value ->> 5 AS height, value -> 6 AS detail, \
         COALESCE(value ->> 4, (SELECT b.other_txid FROM action_relations b \
            WHERE b.transaction_id = value ->> 0 AND b.kind = 'beatenBy' LIMIT 1)) AS rival, \
-        (SELECT json_group_array(json_object('by', s.provider, 'said', s.status, \
-           'at', s.seen_at)) FROM broadcast_seen s WHERE s.txid = value ->> 1 \
-             AND s.provider NOT GLOB 'kept:*') AS words \
+        value -> 7 AS words \
       FROM json_each(?1)) \
     INSERT INTO action_records (transaction_id, txid, ended, ended_from, end_cause, \
       end_detail, ended_by_txid, ended_height, ended_at) \

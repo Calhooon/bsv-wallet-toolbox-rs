@@ -11,13 +11,14 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 
 use super::StorageSqlx;
-use crate::services::broadcast_memory::{accepted_by, BroadcastSeenRecord};
+use crate::services::broadcast_memory::{
+    accepted_by, BroadcastMemory, BroadcastSeenRecord, InMemoryBroadcastMemory,
+};
 use crate::storage::sqlx::abort_action::stored_accepting_word;
 use crate::storage::sqlx::end_record::{EndCause, Why};
 use crate::storage::sqlx::ended_line::{end_on, With};
 use crate::storage::sqlx::held_receipts::{
     first_node_word, held_on_its_bytes, node_or_proof_condition, record_take_on, was_taken,
-    HELD_WORDS,
 };
 use crate::storage::sqlx::spends::built_on;
 use crate::storage::{AuthId, WalletStorageReader, WalletStorageWriter};
@@ -427,31 +428,31 @@ async fn differs(reader: Reader) -> Vec<&'static str> {
 }
 
 macro_rules! of_each_reader {
-    ($($test:ident: $reader:ident, $differs:expr;)*) => {$(
+    ($($test:ident: $reader:ident;)*) => {$(
         #[tokio::test]
         async fn $test() {
-            let recorded: &[&str] = &$differs;
-            assert_eq!(differs(Reader::$reader).await, recorded);
+            let none: [&str; 0] = [];
+            assert_eq!(differs(Reader::$reader).await, none);
         }
     )*};
 }
 
-// The cases each reader answers otherwise of, as the store stands.
+// Each answers of rows under two names as of the same words under one.
 of_each_reader! {
-    recorded_what_a_send_leaves_out: LeftOut, ["a take, then a node's word", "a node's word, then a refusal", "mined, then a refusal", "a kept word, then a node's word by the other name"];
-    recorded_what_a_send_does_not_ask_again: NotAskedAgain, ["a take, then a node's word", "a take, then a refusal by the other name", "handed, then a take", "a take, a double spend, a take"];
-    recorded_the_latest_word_of_a_service: StatusOf, CASES.map(|case| case.what);
-    recorded_the_words_that_count_for_a_service: RecordsFor, CASES.map(|case| case.what);
-    recorded_the_latest_words_of_all: RecordsOfAll, CASES.map(|case| case.what);
-    recorded_what_any_service_has_seen: SeenByAny, ["a node's word, then a refusal"];
-    recorded_the_evidence_of_another_holder: Evidence, ["a take, then a node's word", "a node's word, then a refusal", "a take, then a refusal by the other name", "a take twice", "handed, then a take", "a node's word twice", "mined, then a refusal", "a kept word, then a node's word by the other name", "a take, a double spend, a take"];
-    recorded_what_the_reask_schedule_runs_from: Reasks, ["a take, then a node's word", "a node's word, then a refusal", "a take, then a refusal by the other name", "a node's word twice", "a kept word, then a node's word by the other name", "a take, a double spend, a take"];
-    recorded_the_last_words_in_an_end_record: EndRecord, CASES.map(|case| case.what);
-    recorded_the_word_that_refuses_an_abort: AbortWord, ["a take, then a node's word", "a node's word, then a refusal", "handed, then a take", "mined, then a refusal", "a kept word under one name, the later under the other"];
-    recorded_where_a_sent_payment_stands: SentStanding, [];
-    recorded_where_a_received_payment_stands: ReceivedStanding, [];
-    recorded_the_conditions_of_a_received_payment: Conditions, [];
-    recorded_when_a_node_first_had_it: FirstNodeWord, [];
+    what_a_send_leaves_out: LeftOut;
+    what_a_send_does_not_ask_again: NotAskedAgain;
+    the_latest_word_of_a_service: StatusOf;
+    the_words_that_count_for_a_service: RecordsFor;
+    the_latest_words_of_all: RecordsOfAll;
+    what_any_service_has_seen: SeenByAny;
+    the_evidence_of_another_holder: Evidence;
+    what_the_reask_schedule_runs_from: Reasks;
+    the_last_words_in_an_end_record: EndRecord;
+    the_word_that_refuses_an_abort: AbortWord;
+    where_a_sent_payment_stands: SentStanding;
+    where_a_received_payment_stands: ReceivedStanding;
+    the_conditions_of_a_received_payment: Conditions;
+    when_a_node_first_had_it: FirstNodeWord;
 }
 
 /// The rows of `txid`, by their names.
@@ -465,44 +466,96 @@ async fn rows(store: &StorageSqlx, txid: &str) -> BTreeMap<String, String> {
     rows.into_iter().collect()
 }
 
-/// One post, whose take the chain services write and then the door does.
+/// A take an earlier build kept beside the same service's refusal, under its
+/// other name: the latest word is the refusal, and the take holds the payment.
 #[tokio::test]
-async fn recorded_one_post_leaves_two_rows_of_a_service() {
+async fn a_take_beside_a_refusal_under_the_other_name_still_holds() {
     let scene = Scene::new().await;
-    for (place, result) in SERVICES {
-        let of = scene.payment(true, false).await;
-        let txids = std::slice::from_ref(&of.txid);
-        let memory = scene.store.sqlx_broadcast_memory();
-        use crate::services::BroadcastMemory;
-        let services = memory.record_broadcast_seen_many(place, "seen", txids);
-        services.await.unwrap();
-        let mut tx = scene.store.write_tx().await.unwrap();
-        record_take_on(&mut tx, &of.txid, result, "seen")
-            .await
-            .unwrap();
-        super::commit(tx).await.unwrap();
-        let kept = rows(&scene.store, &of.txid).await;
-        let both = [place, result].map(|name| (name.to_string(), "seen".to_string()));
-        assert_eq!(kept, both.into());
+    for (refused, took) in [(Place, Given), (Given, Place)] {
+        let of = scene.payment(false, false).await;
+        let both = [(refused, "rejected", 40), (took, "accepted", 30)];
+        scene.leave(&of.txid, SERVICES[0], &both).await;
+        let told = scene.ask(Reader::RecordsOfAll, &of, "").await;
+        assert_eq!(told, "TaalArcBeef rejected 40");
+        let word = scene.ask(Reader::AbortWord, &of, "").await;
+        assert_eq!(word, "Some(\"TaalArcBeef recorded 'accepted'\")");
     }
 }
 
-/// Every word, heard next by either name of a service kept under two.
+/// One post, whose take the chain services write and then the door does: one
+/// row, by either's name and in either order.
 #[tokio::test]
-async fn recorded_the_next_word_beside_two_names() {
+async fn one_post_leaves_one_row_of_a_service() {
+    let scene = Scene::new().await;
+    for (place, result) in SERVICES {
+        for [first, then] in [[place, result], [result, place]] {
+            let of = scene.payment(true, false).await;
+            let txids = std::slice::from_ref(&of.txid);
+            let memory = scene.store.sqlx_broadcast_memory();
+            let services = memory.record_broadcast_seen_many(first, "seen", txids);
+            services.await.unwrap();
+            let mut tx = scene.store.write_tx().await.unwrap();
+            record_take_on(&mut tx, &of.txid, then, "seen")
+                .await
+                .unwrap();
+            super::commit(tx).await.unwrap();
+            let kept = rows(&scene.store, &of.txid).await;
+            assert_eq!(kept, [(place.to_string(), "seen".to_string())].into());
+        }
+    }
+}
+
+/// The memory of a process keeps one word a service too, by any of its names.
+#[tokio::test]
+async fn the_memory_of_a_process_keeps_one_word_a_service() {
+    for (place, result) in SERVICES {
+        let memory = InMemoryBroadcastMemory::new();
+        for (name, word) in [(place, "accepted"), (result, "seen")] {
+            let heard = memory.record_broadcast_status("aa", name, word);
+            heard.await.unwrap();
+        }
+        assert_eq!(memory.len(), 1);
+        for name in [place, result] {
+            assert_eq!(memory.status_of("aa", name).as_deref(), Some("seen"));
+            assert!(memory.seen_at_of("aa", name).is_some());
+            let record = memory.broadcast_status_of("aa", name).await.unwrap();
+            assert_eq!(record.unwrap().provider, place);
+            let txids = ["aa".to_string()];
+            let seen = memory.broadcast_seen_for(name, &txids).await.unwrap();
+            assert_eq!(seen.len(), 1);
+        }
+    }
+}
+
+/// Two names' words of one second: the negative one counts, so a send leaves
+/// out nothing on the other.
+#[tokio::test]
+async fn of_two_words_of_one_second_the_negative_counts() {
+    let scene = Scene::new().await;
+    for word in ["rejected", "unknown", "doubleSpend"] {
+        for (negative, positive) in [(Place, Given), (Given, Place)] {
+            let of = scene.payment(false, false).await;
+            let both = [(positive, "seen", 30), (negative, word, 30)];
+            scene.leave(&of.txid, SERVICES[0], &both).await;
+            let told = scene.ask(Reader::RecordsOfAll, &of, "").await;
+            assert_eq!(told, format!("TaalArcBeef {word} 30"));
+        }
+    }
+}
+
+/// Every word, heard next by either name of a service kept under two, leaves
+/// the latest word that it leaves of one kept under one. No word that it has
+/// the payment is lost, and no row under its other name is written.
+#[tokio::test]
+async fn the_next_word_meets_what_both_names_say() {
     let scene = Scene::new().await;
     let service = SERVICES[0];
-    let (mut asked, mut differ) = (0, 0);
+    let words = ["handed", "accepted", "seen", "mined"];
     for case in &CASES {
-        for word in [
-            "handed",
-            "accepted",
-            "seen",
-            "mined",
-            "unknown",
-            "rejected",
-            "doubleSpend",
-        ] {
+        for word in words
+            .into_iter()
+            .chain(["unknown", "rejected", "doubleSpend"])
+        {
             let one = scene.payment(false, false).await;
             scene.hear(&one.txid, service, case.heard).await;
             scene.hear(&one.txid, service, &[(word, 0)]).await;
@@ -510,23 +563,22 @@ async fn recorded_the_next_word_beside_two_names() {
             for name in [service.0, service.1] {
                 let two = scene.payment(false, false).await;
                 scene.leave(&two.txid, service, case.rows).await;
+                let other = |mut kept: BTreeMap<String, String>| {
+                    kept.retain(|provider, _| provider.ends_with(service.1));
+                    kept
+                };
+                let before = other(rows(&scene.store, &two.txid).await);
                 scene.hear(&two.txid, (name, ""), &[(word, 0)]).await;
                 let got = scene.ask(Reader::RecordsOfAll, &two, service.0).await;
-                asked += 1;
-                if got != right {
-                    println!("{}, then {word} by {name}: {got} | {right}", case.what);
-                    differ += 1;
+                assert_eq!(got, right, "{}, then {word} by {name}", case.what);
+                let kept = rows(&scene.store, &two.txid).await;
+                assert_eq!(other(kept), before, "{}, then {word}", case.what);
+                for holds in [Reader::Conditions, Reader::AbortWord] {
+                    let one = scene.ask(holds, &one, "").await;
+                    let two = scene.ask(holds, &two, "").await;
+                    assert_eq!(two, one, "{}, then {word}", case.what);
                 }
-                // No word that it has the payment is lost.
-                let held = |kept: BTreeMap<String, String>| {
-                    let held = |word: &String| HELD_WORDS.contains(&format!("'{word}'"));
-                    kept.values().any(held)
-                };
-                let one_holds = held(rows(&scene.store, &one.txid).await);
-                let two_holds = held(rows(&scene.store, &two.txid).await);
-                assert!(two_holds || !one_holds, "{}, then {word}", case.what);
             }
         }
     }
-    assert_eq!((asked, differ), (140, 140));
 }

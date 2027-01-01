@@ -204,7 +204,7 @@ pub struct ServiceSaid {
 
 /// Every service this crate posts to or asks: the name a person is shown, its
 /// kind, and each name it goes by. A result carries the first of them; the
-/// broadcast memory and the call history may use another. Two services may be
+/// broadcast memory and the call history use the last. Two services may be
 /// shown by one name: TAAL's test network is not its main one.
 const SERVICES: [(&str, PostInstanceKind, &[&str]); 8] = [
     ("Arcade", PostInstanceKind::Arcade, &["ArcadeV2"]),
@@ -257,12 +257,24 @@ pub(crate) fn shown_name(name: &str) -> Cow<'_, str> {
 /// that is: the one its word is kept under in the record of a post. One this
 /// crate does not know is a service of its own, by that name as it is.
 pub(crate) fn result_name(name: &str) -> &str {
-    let names = SERVICES.iter().map(|(_, _, names)| *names);
-    let mut of_it = names.filter(|names| names.contains(&name));
-    of_it
-        .next()
-        .and_then(|names| names.first())
-        .unwrap_or(&name)
+    names_of(name).first().copied().unwrap_or(name)
+}
+
+/// The names the service `name` goes by, whichever of them that is: at most two
+/// (its results', its place in the list), and none for one this crate does not
+/// know.
+fn names_of(name: &str) -> &'static [&'static str] {
+    let mut names = SERVICES.iter().map(|(_, _, names)| *names);
+    names.find(|names| names.contains(&name)).unwrap_or(&[])
+}
+
+/// The name the service `name` has in the broadcast memory, whichever of its
+/// names that is: its place in the list of the chain services
+/// (`broadcast_memory::PROVIDER_TAAL_ARC` and the others), the last in
+/// [`SERVICES`]. One this crate does not know is a service of its own, by that
+/// name as it is.
+pub(crate) fn memory_name(name: &str) -> &str {
+    names_of(name).last().copied().unwrap_or(name)
 }
 
 /// Is `name` an explorer's? It is sent the transactions a post names, each
