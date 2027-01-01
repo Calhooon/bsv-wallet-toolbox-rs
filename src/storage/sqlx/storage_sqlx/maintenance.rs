@@ -4,7 +4,7 @@ use super::super::contested_change::ask_for_proof_on;
 use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
-use super::super::spends::built_on;
+use super::super::spends::{built_on, Line};
 use super::super::word_scope::BesideUnchecked;
 use super::stale_proofs::may_be_taken;
 use super::WriteOne;
@@ -12,8 +12,9 @@ use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,
 };
+use crate::error::Error;
 use crate::services::WalletServices;
-use crate::storage::sqlx::stored_rows::counted;
+use crate::storage::sqlx::stored_rows::{counted, get, readable, Unreadable};
 
 #[path = "ended_roots.rs"]
 mod ended_roots;
@@ -30,8 +31,9 @@ async fn invalid_word_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
+    left: &mut Unreadable,
 ) -> Result<Vec<i64>> {
-    let candidates = invalid_word_candidates_on(conn).await?;
+    let candidates = invalid_word_candidates_on(conn, left).await?;
     let unchecked = BesideUnchecked::Stands;
     super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
@@ -43,12 +45,14 @@ async fn invalid_word_rows_on(
 /// own word and its inputs, and `abortAction` gives them back; `failed`, its
 /// inputs would wait for a word of the chain about a transaction it was
 /// never given. A proof row is judged by the pass over held proofs
-/// (`review_proofs`), never overruled by the word.
+/// (`review_proofs`), never overruled by the word. One whose txid cannot be
+/// read goes to `left`.
 async fn invalid_word_candidates_on(
     conn: &mut sqlx::SqliteConnection,
+    left: &mut Unreadable,
 ) -> Result<Vec<(i64, String, bool)>> {
-    let candidates: Vec<(i64, String, bool)> = sqlx::query_as(concat!(
-        "SELECT transaction_id, txid, is_outgoing = 1 FROM transactions WHERE ",
+    let candidates = sqlx::query(concat!(
+        "SELECT transaction_id, txid, is_outgoing = 1 AS outgoing FROM transactions WHERE ",
         may_be_taken!(),
         " AND txid IN ( \
                 SELECT ptr.txid FROM proven_tx_reqs ptr \
@@ -58,7 +62,34 @@ async fn invalid_word_candidates_on(
     ))
     .fetch_all(&mut *conn)
     .await?;
-    Ok(candidates)
+    left.each(&candidates, |row| {
+        Ok((
+            get(row, "transaction_id")?,
+            get(row, "txid")?,
+            get(row, "outgoing")?,
+        ))
+    })
+}
+
+/// What is built on `ids`. One of them whose line holds a row that cannot be
+/// read goes to `left` and out of `ids`: what a broadcaster may hold of it is
+/// not known, so nothing of it ends.
+async fn readable_line_on(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &mut Vec<i64>,
+    left: &mut Unreadable,
+) -> Result<Line> {
+    let whole = built_on(conn, ids).await;
+    if !matches!(whole, Err(Error::StorageError(_))) {
+        return whole;
+    }
+    let mut read = Vec::with_capacity(ids.len());
+    for id in ids.drain(..) {
+        let line = left.or_left(built_on(conn, &[id]).await)?;
+        read.extend(line.map(|_| id));
+    }
+    *ids = read;
+    built_on(conn, ids).await
 }
 
 /// Check 1's write: [`invalid_word_rows_on`]'s rows ended with what is built
@@ -66,22 +97,23 @@ async fn invalid_word_candidates_on(
 /// those a transaction built on them shows in the chain, and those a
 /// broadcaster may hold (`held.rs`): a request's word is no evidence against
 /// one, so its request goes back to work, asking for the proof, or, where no
-/// take of it is on record, to be offered again. Returns their ids and what
-/// ended with them.
+/// take of it is on record, to be offered again. Left too are those in `left`
+/// ([`readable_line_on`]). Returns their ids and what ended with them.
 async fn fail_invalid_word_rows_on(
     storage: &StorageSqlx,
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
+    left: &mut Unreadable,
 ) -> Result<(Vec<i64>, Ended)> {
-    let mut failed_ids = invalid_word_rows_on(conn, ask, now).await?;
+    let mut failed_ids = invalid_word_rows_on(conn, ask, now, left).await?;
     if failed_ids.is_empty() {
         return Ok((failed_ids, Ended::default()));
     }
-    let mut line = built_on(conn, &failed_ids).await?;
+    let mut line = readable_line_on(conn, &mut failed_ids, left).await?;
     let shown = line.shown();
     let held = storage.held_on(conn, &line, &failed_ids).await?;
-    let mut left = Vec::new();
+    let mut stand = Vec::new();
     for id in &failed_ids {
         let member = &line.members[id];
         let txid = member.txid.as_deref().unwrap_or_default();
@@ -90,7 +122,7 @@ async fn fail_invalid_word_rows_on(
         if !in_chain && held.is_none() {
             continue;
         }
-        left.push(*id);
+        stand.push(*id);
         let taken =
             held.is_some_and(|h| h.through.is_none() && matches!(h.word, HeldWord::Accepted(_)));
         if in_chain || taken || member.status != "sending" {
@@ -107,7 +139,7 @@ async fn fail_invalid_word_rows_on(
             );
         }
     }
-    failed_ids.retain(|id| !left.contains(id));
+    failed_ids.retain(|id| !stand.contains(id));
     let with = With::WhatNobodyHolds;
     let why = Why::of(EndCause::RequestInvalid);
     let ended = end_on(storage, conn, &mut line, &failed_ids, with, why, now).await?;
@@ -160,22 +192,21 @@ impl StorageSqlx {
         let mut log = String::new();
 
         // 1. Find aged proven_tx_reqs that may need attention
-        let aged_reqs: Vec<(i64, String, String)> = sqlx::query_as(
+        let aged_reqs: i64 = sqlx::query_scalar(
             r#"
-            SELECT proven_tx_req_id, txid, status
+            SELECT COUNT(*)
             FROM proven_tx_reqs
             WHERE updated_at < ?
               AND status IN ('unmined', 'sending', 'unknown', 'unconfirmed', 'callback')
             "#,
         )
         .bind(aged_limit)
-        .fetch_all(self.pool())
+        .fetch_one(self.pool())
         .await?;
 
-        if !aged_reqs.is_empty() {
+        if aged_reqs > 0 {
             log.push_str(&format!(
-                "Found {} aged proven_tx_reqs needing attention.\n",
-                aged_reqs.len()
+                "Found {aged_reqs} aged proven_tx_reqs needing attention.\n"
             ));
         }
 
@@ -199,11 +230,20 @@ impl StorageSqlx {
             "#,
             taken = super::super::held_receipts::taken_condition("t.txid"),
         );
-        let mismatches: Vec<(i64, String, String, String, Option<i64>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(mismatch_sql))
-                .bind(user_id)
-                .fetch_all(self.pool())
-                .await?;
+        let mismatches = sqlx::query(sqlx::AssertSqlSafe(mismatch_sql))
+            .bind(user_id)
+            .fetch_all(self.pool())
+            .await?;
+        type Mismatch = (i64, String, String, String, Option<i64>);
+        let mismatches = readable(&mismatches, |row| -> Result<Mismatch> {
+            Ok((
+                get(row, "transaction_id")?,
+                get(row, "txid")?,
+                get(row, "tx_status")?,
+                get(row, "req_status")?,
+                get(row, "proven_tx_id")?,
+            ))
+        })?;
 
         // 3. Fix mismatches, each in one write transaction: the checked
         // proof is read inside it, on the write that completes
@@ -378,8 +418,21 @@ impl StorageSqlx {
 
     /// The monitor's review. Without `give_back` what it ends is settled as
     /// an ordinary end is, with nobody asked: the coins it held from outside
-    /// stay locked, for the re-check (`locked_inputs`).
+    /// stay locked, for the re-check (`locked_inputs`). A payment whose txid,
+    /// or a row built on it, cannot be read is left as it is, named in one
+    /// warning, and the others have their turn.
     pub(super) async fn review_status_impl(&self, give_back: bool) -> Result<ReviewStatusResult> {
+        let mut left = Unreadable::default();
+        let reviewed = self.review_status_leaving(give_back, &mut left).await;
+        left.warn();
+        reviewed
+    }
+
+    async fn review_status_leaving(
+        &self,
+        give_back: bool,
+        left: &mut Unreadable,
+    ) -> Result<ReviewStatusResult> {
         let mut log = String::new();
         let now = chrono::Utc::now();
 
@@ -396,13 +449,14 @@ impl StorageSqlx {
         let ask = {
             let candidates = {
                 let mut conn = self.pool().acquire().await?;
-                invalid_word_candidates_on(&mut conn).await?
+                // What it leaves the write reads again, and names.
+                invalid_word_candidates_on(&mut conn, &mut Unreadable::default()).await?
             };
             self.word_ask(&super::super::word_scope::received_txids(&candidates))
                 .await?
         };
         let mut tx = self.write_tx().await?;
-        let (failed_ids, ended) = fail_invalid_word_rows_on(self, &mut tx, &ask, now).await?;
+        let (failed_ids, ended) = fail_invalid_word_rows_on(self, &mut tx, &ask, now, left).await?;
 
         // Void only the outputs created by transactions this pass just failed.
         // Keep both writes atomic, without releasing their consumed inputs.
@@ -498,7 +552,7 @@ impl StorageSqlx {
         // asked of it, and only the change it made is withheld, until a
         // proof settles it. Which roots: `ended_roots`. Outside inputs are
         // released only on verification.
-        let retired = self.retire_what_stands_on_the_ended(services.as_deref());
+        let retired = self.retire_what_stands_on_the_ended(services.as_deref(), left);
         let retired = retired.await;
 
         // Check 5: an action no broadcaster was given that stands on a failed
@@ -529,18 +583,21 @@ impl StorageSqlx {
     }
 
     /// Check 4 of the review: how many failed transactions had something ended
-    /// that was built on them.
+    /// that was built on them. One whose txid, or a row built on it, cannot be
+    /// read goes to `left`.
     async fn retire_what_stands_on_the_ended(
         &self,
         services: Option<&dyn WalletServices>,
+        left: &mut Unreadable,
     ) -> Result<usize> {
         let mut retired = 0usize;
-        for (transaction_id, txid) in &self.ended_roots().await? {
-            if !self.root_is_over(txid).await? {
+        for (transaction_id, txid) in self.ended_roots(left).await? {
+            let line = built_on(&mut *self.pool().acquire().await?, &[transaction_id]).await;
+            if left.or_left(line)?.is_none() || !self.root_is_over(&txid).await? {
                 continue;
             }
             let ended = self
-                .retire_poisoned_descendants(services, *transaction_id)
+                .retire_poisoned_descendants(services, transaction_id)
                 .await?;
             retired = retired.saturating_add(usize::from(ended > 0));
         }

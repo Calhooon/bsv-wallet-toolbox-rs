@@ -10,7 +10,9 @@
 //! row of `action_relations` ([`record_named_on`]) until it is signed: an
 //! output of a payment the store holds that was never the wallet's among them.
 //! So "built on" is one thing here, whether or not a coin has a row: what the
-//! bytes, a coin's row or such a name says ([`named_unsigned`]).
+//! bytes, a coin's row or such a name says ([`named_unsigned`]). A PAYMENT WHOSE
+//! ROW HOLDS ITS TXID AS BYTES is found the same way: the index is joined by the
+//! text, so each coin its bytes name is such a row too (`unread_rows`).
 //!
 //! BOTH ARE ANSWERED FROM THE INDEX of inputs alone, `tx_inputs` (migration
 //! 010): what each transaction spends, written with its bytes by every door
@@ -37,6 +39,8 @@ pub(crate) const NO_TRANSACTION: &str =
 /// A transaction of a [`Line`].
 #[derive(Debug, Clone)]
 pub(crate) struct Member {
+    /// `None` of an action not signed yet; and in [`line_from`]'s answer of one
+    /// whose stored txid cannot be read.
     pub txid: Option<String>,
     pub status: String,
     /// `completed` on a proof this store checked; or `failed`, and a proof of
@@ -51,8 +55,8 @@ pub(crate) struct Line {
     /// `(maker, vout, spender)`, in order; the coin of a row whose index is
     /// none is held by its spender all the same.
     pub spends: BTreeSet<(i64, Option<u32>, i64)>,
-    /// Those of them that an action not signed yet says by the coin's name
-    /// alone: what ends does not take such an action with it ([`Self::walk`]).
+    /// Those of them that [`named_unsigned`] says by the coin's name alone: what
+    /// ends does not take such an action with it ([`Self::walk`]).
     by_name: BTreeSet<(i64, Option<u32>, i64)>,
 }
 
@@ -146,7 +150,8 @@ pub(crate) struct Spender {
     pub transaction_id: i64,
     /// In the chain: `completed`, or shown by one built on it.
     pub mined: bool,
-    /// Its bytes name the coin; otherwise it is an action not signed yet.
+    /// The index names it at the coin; otherwise it is an action not signed
+    /// yet, or a payment whose row's txid is no text.
     pub signed: bool,
 }
 
@@ -156,8 +161,9 @@ const NAMES: &str = "names:";
 
 /// The one text of "an action not signed yet names the output `$vout` of
 /// `$txid`" (or any output of it): its row `r` of `action_relations`, and its
-/// own, `t`, to be joined. One that is signed says it by its bytes, and one that
-/// ended names nothing.
+/// own, `t`, to be joined. One that is signed says it by its bytes, but where its
+/// txid is stored as bytes, which the index does not join; and one that ended
+/// names nothing.
 macro_rules! named_unsigned {
     ($txid:literal, $vout:literal) => {
         concat!(
@@ -179,7 +185,8 @@ macro_rules! named_unsigned {
     };
     () => {
         "CROSS JOIN transactions t ON t.transaction_id = r.transaction_id \
-           AND t.status <> 'failed' AND COALESCE(length(t.raw_tx), 0) = 0"
+           AND t.status <> 'failed' \
+           AND (COALESCE(length(t.raw_tx), 0) = 0 OR typeof(t.txid) = 'blob')"
     };
 }
 pub(crate) use named_unsigned;
@@ -226,6 +233,22 @@ pub(crate) async fn record_named_on(
     Ok(())
 }
 
+/// Those of `spends`, a transaction's row and a coin each, that no such record
+/// has.
+pub(crate) async fn not_recorded_on(
+    conn: &mut SqliteConnection,
+    spends: &[(i64, String, u32)],
+) -> Result<Vec<(i64, String, u32)>> {
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?) \
+         WHERE NOT EXISTS (SELECT 1 FROM action_relations r WHERE r.transaction_id = value ->> 0 \
+           AND r.other_txid = value ->> 1 AND r.kind = 'names:' || (value ->> 2) AND r.holds = 1)",
+    )
+    .bind(serde_json::to_string(spends)?)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// The transactions `?1`, every row of the txid `?3` where one is given, and
 /// all that is built on them, by the index, by the coins' own rows and by the
 /// names of the actions not signed yet: `(maker, vout, transaction)`, the first
@@ -256,7 +279,7 @@ fn line_sql() -> String {
                         t.transaction_id, 1 FROM line \
              CROSS {opened} {named} \
              WHERE +t.user_id = m.user_id) \
-         SELECT line.maker, line.vout, line.by_name, t.transaction_id AS id, t.txid, t.status, \
+         SELECT line.maker, line.vout, line.by_name, t.transaction_id, t.txid, t.status, \
                 CASE t.status WHEN 'completed' THEN {proven} WHEN 'failed' THEN {checked} \
                   ELSE 0 END AS proven \
          FROM line CROSS JOIN transactions t ON t.transaction_id = line.id"
@@ -334,7 +357,9 @@ pub(crate) async fn named_at(
 /// Every action of the wallet but `txid` that spends one of `coins`
 /// ([`coins_of`]) and may still be mined (`unsigned`, `unprocessed`, `nosend`,
 /// `sending`, `unproven`), by its row and its txid, which one not signed yet has
-/// not: by its bytes, by the coin's row, or by name where it is not signed.
+/// not: by its bytes, by the coin's row, or by name where it is not signed. One
+/// whose txid is stored as bytes is none of them: no write ends it, and a proof of
+/// another is not refused for it.
 pub(crate) async fn on_their_way_at(
     conn: &mut SqliteConnection,
     coins: &str,
@@ -361,7 +386,7 @@ const ON_THEIR_WAY_SQL: &str = concat!(
        UNION SELECT t.transaction_id FROM json_each(?1) c ",
     named_unsigned!("c.value ->> 0", "(c.value ->> 1)"),
     ") at CROSS JOIN transactions t ON t.transaction_id = at.id \
-     WHERE +t.is_outgoing = 1 AND lower(t.txid) IS NOT +?2 \
+     WHERE +t.is_outgoing = 1 AND lower(t.txid) IS NOT +?2 AND typeof(t.txid) <> 'blob' \
        AND +t.status IN ('unsigned', 'unprocessed', 'nosend', 'sending', 'unproven') ORDER BY 1"
 );
 
@@ -450,13 +475,16 @@ pub(crate) async fn built_on_rows_of(
     line_of(conn, &BTreeSet::from([id]), txid, true).await
 }
 
-/// `ids` and what is built on them, on none that is `completed`.
+/// `ids` and what is built on them, on none that is `completed`: for a caller
+/// that tells them apart by their rows and ends none. A txid that cannot be
+/// read is none there, and the line is whole; a write that ends a line
+/// ([`built_on`]) is refused over it, as what the network holds is asked by it.
 pub(crate) async fn line_from(conn: &mut SqliteConnection, ids: &BTreeSet<i64>) -> Result<Line> {
     line_of(conn, ids, None, false).await
 }
 
 /// `ids`, every row of `txid`, and what is built on them; on a `completed`
-/// one of them too where `past_completed`.
+/// one of them too where `past_completed`, and then each txid is to be read.
 async fn line_of(
     conn: &mut SqliteConnection,
     ids: &BTreeSet<i64>,
@@ -474,7 +502,11 @@ async fn line_of(
         .fetch_all(&mut *conn)
         .await?;
     for row in &rows {
-        let id: i64 = get(row, "id")?;
+        let id: i64 = get(row, "transaction_id")?;
+        let txid = || match get(row, "txid") {
+            Err(_) if !past_completed => Ok(None),
+            read => read,
+        };
         if let Some(maker) = get(row, "maker")? {
             let vout = whole(row, "vout")?.and_then(|vout| u32::try_from(vout).ok());
             let spend = (maker, vout, id);
@@ -487,7 +519,7 @@ async fn line_of(
         }
         if let Entry::Vacant(member) = line.members.entry(id) {
             member.insert(Member {
-                txid: get(row, "txid")?,
+                txid: txid()?,
                 status: get(row, "status")?,
                 proven: get(row, "proven")?,
             });

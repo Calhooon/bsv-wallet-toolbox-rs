@@ -7,7 +7,7 @@
 //! Each damage is met by a later opening, and by the first one by this
 //! version where that one's other readings let it by: the first reads every
 //! transaction's txid and bytes into the index of inputs (`whole_index.rs`),
-//! which refuses a txid, or a proof's bytes, of another kind.
+//! which leaves a txid of another kind and refuses a proof's bytes of one.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -49,17 +49,17 @@ fn damages() -> Vec<(&'static str, bool, Vec<&'static str>)> {
         ),
         (
             "C's txid is bytes",
-            false,
+            true,
             vec!["UPDATE transactions SET txid = X'01' WHERE transaction_id = 3"],
         ),
         (
             "P's txid is bytes",
-            false,
+            true,
             vec!["UPDATE transactions SET txid = X'01' WHERE transaction_id = 2"],
         ),
         (
             "P's txid is bytes, and its request's",
-            false,
+            true,
             vec![
                 "UPDATE proven_tx_reqs SET txid = X'01' \
                  WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = 2)",

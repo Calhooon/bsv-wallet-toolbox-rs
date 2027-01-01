@@ -8,9 +8,12 @@
 //! `noSend` was returned to its caller, who may hold a good copy and send it at
 //! any time, and one the network forgot may be offered to it again. It ends as
 //! any payment does, by the wallet's abort, a competitor's checked proof or the
-//! end of a received payment's offers; until then the coins wait.
+//! end of a received payment's offers; until then the coins wait. One whose row
+//! holds its txid as bytes (`unread_rows`) has no txid to ask by: its user's
+//! coins wait for its row, and a pass after it reads opens them.
 
 use super::super::abort_recovery;
+use super::super::locked_inputs::LOCKED_VERDICT_BESIDE_UNREADABLE;
 use super::super::recovery_records::record_inputs_on;
 use super::super::unread_bytes::{end_holds_on, settle_on, ANY_NOTE};
 use super::{Result, StorageSqlx, WalletServices};
@@ -23,13 +26,18 @@ const ASKED_PER_PASS: usize = 20;
 
 impl StorageSqlx {
     /// The unfail task's pass over the unreadable payments that stand. A store
-    /// with none pays one read and asks nobody.
+    /// with none and no coin held for one pays one read and asks nobody.
     pub(super) async fn see_to_unreadable(&self, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
-        if !sqlx::query_scalar(ANY_NOTE).fetch_one(self.pool()).await? {
+        let any = format!(
+            "{ANY_NOTE} OR EXISTS (SELECT 1 FROM locked_input_checks WHERE last_verdict = ?)"
+        );
+        let any =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(any)).bind(LOCKED_VERDICT_BESIDE_UNREADABLE);
+        if !any.fetch_one(self.pool()).await? {
             return Ok(());
         }
         let mut write = self.write_tx().await?;
-        let mut unread = settle_on(&mut write).await?;
+        let mut unread = settle_on(&mut write).await?.txids;
         end_holds_on(&mut write).await?;
         super::commit(write).await?;
         if unread.is_empty() {

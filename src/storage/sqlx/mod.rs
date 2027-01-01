@@ -154,6 +154,7 @@ mod stored_spenders;
 mod sync;
 mod sync_map;
 mod unread_bytes;
+mod unread_rows;
 #[cfg(test)]
 mod void_lineage_tests;
 #[cfg(test)]

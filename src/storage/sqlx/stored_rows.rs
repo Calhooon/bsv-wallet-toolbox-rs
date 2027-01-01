@@ -6,7 +6,7 @@
 //! basket's figure that is not one reads as a new basket's ([`basket`]).
 
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Column, Decode, Row, Sqlite, Type};
+use sqlx::{Column, Decode, Row, Sqlite, Type, TypeInfo, ValueRef};
 
 use super::amounts;
 use super::sync::entity_names as entity;
@@ -179,6 +179,12 @@ fn entity_of(column: &str) -> &str {
         "basket_id" => entity::OUTPUT_BASKET,
         column => column.trim_end_matches("_id"),
     }
+}
+
+/// Whether a column holds bytes, not text.
+pub(super) fn is_bytes(row: &SqliteRow, column: &str) -> bool {
+    row.try_get_raw(column)
+        .is_ok_and(|held| held.type_info().name() == "BLOB")
 }
 
 /// The whole number a column holds; `None` where it holds anything else.
