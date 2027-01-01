@@ -2,7 +2,7 @@ use super::{Result, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
 use crate::storage::sqlx::stored_rows::{self, counted, get, one_more};
 
 use super::super::broadcast_seen::{end_words_on, network_rejects_on};
-use super::super::competitor_proof::TakeRows;
+use super::super::competitor_proof::{TakeApplied, TakeRows};
 use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
 use super::super::held::{Held, Lost};
@@ -133,9 +133,10 @@ impl StorageSqlx {
                 let answer = self
                     .promote_if_alive(services, txid, TakeRows::Held)
                     .await?;
-                // A question that could not be asked is not an answer, and an
-                // orphan is held: nothing retired, failed or released; the
-                // caller asks again.
+                // A question that could not be asked is not an answer, of a
+                // status source or of the header service about a stored
+                // competitor, and an orphan is held: nothing retired, failed
+                // or released; the caller asks again.
                 answer.refuse_unless_answered(txid)?;
                 if answer.is_alive() {
                     return Ok(RetireOutcome::Alive);
@@ -309,9 +310,11 @@ impl StorageSqlx {
 
     /// If a status source holds `txid` (known or mined), promote it: the
     /// request `unmined`, the transaction `unproven`. Returns the alive
-    /// check's answer, [`AliveCheck::Alive`] only where the take was applied
-    /// (a competitor's checked proof standing raises nothing, nor does one
-    /// that has beaten what it is built on: not alive).
+    /// check's answer; where a source holds it, what the take came to:
+    /// [`AliveCheck::Alive`] applied; [`AliveCheck::NotAlive`] refused, since a
+    /// competitor's checked proof stands, against it or what it is built on;
+    /// [`AliveCheck::CouldNotLook`] neither, since the take waits (a stored
+    /// competitor's root is not answered for, or the store lacks the bytes).
     pub(super) async fn promote_if_alive(
         &self,
         services: &dyn WalletServices,
@@ -334,10 +337,10 @@ impl StorageSqlx {
                 rows,
             )
             .await?;
-        Ok(if applied {
-            AliveCheck::Alive
-        } else {
-            AliveCheck::NotAlive
+        Ok(match applied {
+            TakeApplied::Applied | TakeApplied::Short => AliveCheck::Alive,
+            TakeApplied::Refused { .. } => AliveCheck::NotAlive,
+            TakeApplied::Withheld => AliveCheck::CouldNotLook,
         })
     }
 
@@ -349,7 +352,8 @@ impl StorageSqlx {
     /// recorded with its word. Returns whether it was applied (a competitor's checked
     /// proof standing raises nothing).
     pub(super) async fn promote_taken(&self, txid: &str, takers: &[(&str, &str)]) -> Result<bool> {
-        self.apply_take(txid, takers, TakeRows::HeldAndOpen).await
+        let applied = self.apply_take(txid, takers, TakeRows::HeldAndOpen).await?;
+        Ok(applied.applied())
     }
 
     /// The competitor lookup, then the one write that applies a take.
@@ -358,7 +362,7 @@ impl StorageSqlx {
         txid: &str,
         takers: &[(&str, &str)],
         rows: TakeRows,
-    ) -> Result<bool> {
+    ) -> Result<TakeApplied> {
         let check = self.competitor_check(txid, None).await?;
         let mut tx = self.write_tx().await?;
         // The time of this write, not of the pass that asks for it.
@@ -367,7 +371,7 @@ impl StorageSqlx {
             super::super::competitor_proof::apply_take_on(&mut tx, &check, takers, rows, now)
                 .await?;
         super::commit(tx).await?;
-        Ok(applied.applied())
+        Ok(applied)
     }
 
     /// THE RELEASE RULE, addressed by txid — for a caller that learned AFTER the
@@ -383,6 +387,12 @@ impl StorageSqlx {
     /// at `req_status` (`"invalid"` for a dropped broadcast, `"doubleSpend"`
     /// for a named competitor). The unfail canary keeps re-verifying `invalid`
     /// reqs against the chain, so a false verdict is recoverable.
+    ///
+    /// Where the alive check could not be settled nothing is written of the
+    /// payment's state and the answer is `ServiceError` (`... nothing retired,
+    /// ask again`): a status source did not answer; or one holds the
+    /// transaction beside a stored one that spends its coin, whose proof no
+    /// header service answered for. Call again later.
     ///
     /// Returns `Ok(None)` when no proven_tx_req exists for `txid` (nothing was
     /// ever queued for the network under that id); nothing is touched then.
