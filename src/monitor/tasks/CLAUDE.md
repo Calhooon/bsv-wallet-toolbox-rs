@@ -291,7 +291,7 @@ CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 3. For each transaction, checks for merkle proof via `get_merkle_path(txid, false)`
 4. If a proof is found: hands it to `storage.ingest_push_proof()`, which checks it and completes every row of the transaction whatever its status; counted only where it was taken
 5. If not found: logs debug, will retry on next daily cycle
-6. Keeps its turn (`storage.keep_task_run()`) at the first answer of a provider, or with nothing to ask; a run nobody answered is due again in an hour
+6. Keeps its turn (`storage.keep_task_run()`) at the first answer of a provider, or with nothing to ask; a run nobody answered, or whose every answer failed its check against the headers, is due again in an hour
 
 #### SendWaitingTask (send_waiting.rs)
 
