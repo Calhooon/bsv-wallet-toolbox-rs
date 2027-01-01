@@ -767,26 +767,17 @@ pub(crate) fn transaction_of(txid: &str, raw: &[u8]) -> Option<bsv_rs::transacti
     tx.id().eq_ignore_ascii_case(txid).then_some(tx)
 }
 
-/// The store's own copy of `txid`'s transaction (the request's, a row's or
-/// the proof row's), one that hashes to `txid` ([`transaction_of`]);
-/// `None` when no copy is held or none hashes to it. One read.
+/// The store's own copy of `txid`'s transaction, by the one read
+/// (`unread_bytes::copy_of_on`); `None`, and a warning, when no copy is held or
+/// none hashes to it.
 pub(crate) async fn held_transaction_on(
     conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<Option<bsv_rs::transaction::Transaction>> {
-    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND raw_tx IS NOT NULL AND length(raw_tx) > 0",
-    )
-    .bind(txid)
-    .fetch_all(&mut *conn)
-    .await?;
-    let held = copies.iter().find_map(|raw| transaction_of(txid, raw));
+    let held = super::unread_bytes::copy_of_on(conn, txid).await?;
     if held.is_none() {
         tracing::warn!(
             txid = %txid,
-            copies = copies.len(),
             marker = "held_bytes_do_not_hash",
             "no held copy of the transaction hashes to its txid: its outpoints are not read"
         );

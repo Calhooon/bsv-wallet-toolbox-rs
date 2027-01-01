@@ -145,3 +145,89 @@ async fn a_real_64_byte_transaction_in_both_copies_is_left_out_with_the_note() {
     println!("CELL both real 64: {answer:?}");
     assert_eq!(answer, (0, true));
 }
+
+/// A store whose proof row, request and action of one transaction each spell
+/// its txid their own way, `own` the one that holds its bytes; the two others
+/// hold another transaction's.
+async fn spelled(own: &str) -> (StorageSqlx, String, Vec<u8>) {
+    let s = storage().await;
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    let of = |table: &str| if table == own { &raw } else { &wrong };
+    let upper = txid.to_uppercase();
+    let (path, _) = honest_path(&txid, HEIGHT);
+    let path = path.to_binary().unwrap();
+    let block = "d".repeat(64);
+    insert_proven(&s, &upper, HEIGHT, &block, of("proven_txs"), &path).await;
+    let request = of("proven_tx_reqs");
+    insert_req(&s, &upper, request, "unmined", 0, None, Utc::now()).await;
+    let (user_id, _) = seed_user(&s).await;
+    seed_completed_tx(&s, user_id, &upper, None, Some(of("transactions"))).await;
+    (s, txid, raw)
+}
+
+/// The copy that hashes to a txid is found whichever way the row that holds it
+/// spells the txid, and whichever way it is asked.
+#[tokio::test]
+async fn the_copy_that_hashes_is_found_whichever_way_its_row_spells_the_txid() {
+    for own in ["proven_txs", "proven_tx_reqs", "transactions"] {
+        let (s, txid, raw) = spelled(own).await;
+        let mut conn = s.pool().acquire().await.unwrap();
+        for asked in [txid.clone(), txid.to_uppercase()] {
+            let copy = super::storage_sqlx::hashing_copy_on(&mut conn, &asked, None).await;
+            let copy = copy
+                .unwrap()
+                .unwrap_or_else(|| panic!("{own}, asked {asked}"));
+            assert_eq!(copy.raw_tx, raw, "{own}");
+            assert_eq!(copy.heals_proof_row, own != "proven_txs", "{own}");
+        }
+    }
+}
+
+/// So is the transaction an input is read from.
+#[tokio::test]
+async fn the_held_transaction_is_found_whichever_way_its_row_spells_the_txid() {
+    for own in ["proven_txs", "proven_tx_reqs", "transactions"] {
+        let s = storage().await;
+        let mut raw = tx_of_len(65, 0x42);
+        raw[5..37].copy_from_slice(&[0x11; 32]);
+        let txid = txid_of(&raw);
+        let (user_id, _) = seed_user(&s).await;
+        let upper = txid.to_uppercase();
+        match own {
+            "proven_txs" => {
+                let (path, _) = honest_path(&txid, HEIGHT);
+                let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+                insert_proven(&s, &upper, HEIGHT, &block, &raw, &path).await;
+            }
+            "proven_tx_reqs" => {
+                insert_req(&s, &upper, &raw, "unmined", 0, None, Utc::now()).await;
+            }
+            _ => {
+                seed_completed_tx(&s, user_id, &upper, None, Some(&raw)).await;
+            }
+        }
+        let mut conn = s.pool().acquire().await.unwrap();
+        for asked in [txid.clone(), upper] {
+            let held = super::abort_recovery::held_transaction_on(&mut conn, &asked).await;
+            let held = held.unwrap().map(|tx| tx.id());
+            assert_eq!(held.as_deref(), Some(&txid[..]), "{own}, asked {asked}");
+        }
+    }
+}
+
+/// A proof row that spells its txid in capitals and holds another's bytes takes
+/// the copy that hashes as a proof of the transaction is stored.
+#[tokio::test]
+async fn a_proof_row_in_capitals_takes_the_copy_that_hashes() {
+    let (s, txid, raw) = spelled("transactions").await;
+    open_gate(&s, HEIGHT).await;
+    let (path, root) = honest_path(&txid, HEIGHT);
+    let mut tracker = MockChainTracker::new(HEIGHT + 6);
+    tracker.add_root(HEIGHT, root);
+    s.set_chain_tracker(Arc::new(tracker)).await;
+    let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+    let stored = s.ingest_merkle_proof(&txid, &path, HEIGHT, &block, None);
+    stored.await.unwrap();
+    assert_eq!(proof_row_bytes(&s, &txid.to_uppercase()).await, raw);
+}
