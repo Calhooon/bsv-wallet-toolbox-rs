@@ -389,11 +389,13 @@ pub struct AbortsInFlight {
     /// What lands during the next post, once, for a caller with an act of
     /// its own.
     pub during: tokio::sync::Mutex<Option<Landing>>,
+    /// The same, while a status or a path is read.
+    pub while_read: tokio::sync::Mutex<Option<Landing>>,
     /// The txids posted, in order.
     pub posted: std::sync::Mutex<Vec<String>>,
 }
 
-/// An act that lands while a post is in flight.
+/// An act that lands while a service answers.
 pub type Landing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 impl AbortsInFlight {
@@ -403,6 +405,7 @@ impl AbortsInFlight {
             fixture: tokio::sync::OnceCell::new(),
             armed: AtomicBool::new(false),
             during: tokio::sync::Mutex::new(None),
+            while_read: tokio::sync::Mutex::new(None),
             posted: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -412,6 +415,12 @@ impl AbortsInFlight {
             if let Some((f, cause)) = self.fixture.get() {
                 abort_now(f, *cause).await;
             }
+        }
+    }
+
+    async fn land_while_read(&self) {
+        if let Some(act) = self.while_read.lock().await.take() {
+            act.await;
         }
     }
 }
@@ -434,6 +443,7 @@ impl WalletServices for AbortsInFlight {
         self.inner.get_raw_tx(txid, use_next).await
     }
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult> {
+        self.land_while_read().await;
         self.inner.get_merkle_path(txid, use_next).await
     }
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
@@ -461,6 +471,7 @@ impl WalletServices for AbortsInFlight {
         use_next: bool,
     ) -> Result<GetStatusForTxidsResult> {
         self.land().await;
+        self.land_while_read().await;
         self.inner.get_status_for_txids(txids, use_next).await
     }
     async fn get_bsv_exchange_rate(&self) -> Result<f64> {

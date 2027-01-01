@@ -35,23 +35,66 @@ const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 /// The most locked inputs one pass re-checks, of those due.
 const LOCKED_INPUTS_PER_PASS: usize = 20;
 
-/// The request `req_id` was asked about at `now` and stays as it is: one more
-/// attempt, by which its next turn comes (`recover_false_failures`).
+/// A request as the pass read it ahead of its asks: its word and its stamp.
+struct Asked<'a> {
+    req_id: i64,
+    txid: &'a str,
+    word: &'a str,
+    stamp: String,
+}
+
+/// The condition that the request of an [`Asked`] still reads as it did when
+/// the pass asked: its id, its word, its stamp, and still one the pass asks
+/// about. It is part of the write, so nothing is written between the two.
+macro_rules! still_as_asked {
+    () => {
+        concat!(
+            " WHERE r.proven_tx_req_id = ? AND r.status = ? \
+               AND julianday(r.updated_at) = julianday(?) \
+               AND (r.status = 'unfail' OR ",
+            asked_about_by_unfail!(),
+            ")"
+        )
+    };
+}
+
+/// The request was asked about at `now` and stays as it is: one more attempt,
+/// by which its next turn comes (`recover_false_failures`). `false`, and said:
+/// it was written while the services answered, and has what that write gave it.
 async fn restamp_on(
     conn: &mut sqlx::SqliteConnection,
-    req_id: i64,
+    asked: &Asked<'_>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    sqlx::query(concat!(
-        "UPDATE proven_tx_reqs SET ",
+) -> Result<bool> {
+    let stamped = sqlx::query(concat!(
+        "UPDATE proven_tx_reqs AS r SET ",
         one_more_attempt!(),
-        ", updated_at = ? WHERE proven_tx_req_id = ?"
+        ", updated_at = ?",
+        still_as_asked!()
     ))
     .bind(now)
-    .bind(req_id)
+    .bind(asked.req_id)
+    .bind(asked.word)
+    .bind(&asked.stamp)
     .execute(conn)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        == 1;
+    if !stamped {
+        asked.say_changed();
+    }
+    Ok(stamped)
+}
+
+impl Asked<'_> {
+    fn say_changed(&self) {
+        tracing::warn!(
+            txid = %self.txid,
+            asked = %self.word,
+            marker = "request_changed_while_asked",
+            "un_fail: the request changed while the services were asked about it: it is not stamped"
+        );
+    }
 }
 
 /// Private helpers for the `MonitorStorage::un_fail` recovery path.
@@ -169,8 +212,11 @@ impl StorageSqlx {
     /// (`return_closed_coins`).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
     /// `false`: the take is not applied, and the request is stamped as asked
-    /// about.
-    async fn recover_false_failed_req(&self, req_id: i64, txid: &str) -> Result<bool> {
+    /// about. One written while the services answered is not stamped and keeps
+    /// its attempts; the take is judged of it all the same, by what the store
+    /// then holds: that the network has the transaction is as true of it.
+    async fn recover_false_failed_req(&self, asked: &Asked<'_>) -> Result<bool> {
+        let txid = asked.txid;
         // The chain evidence that recovered it, through the one write that
         // applies a take (`competitor_proof::apply_take_on`, the rows rule
         // that lifts `failed`; 'completed' rows never move backward), the
@@ -180,6 +226,10 @@ impl StorageSqlx {
         let mut tx = self.write_tx().await?;
         // The time of this write, not of the pass.
         let now = chrono::Utc::now();
+        // The stamp goes with the take's note where the take is not applied,
+        // or the pass would ask about it first at every turn and never reach
+        // the ones behind it.
+        let as_asked = restamp_on(&mut tx, asked, now).await?;
         let applied = super::super::competitor_proof::apply_take_on(
             &mut tx,
             &check,
@@ -192,20 +242,18 @@ impl StorageSqlx {
         )
         .await?;
         if !applied.applied() {
-            // Asked about, as one no source holds: the stamp goes with the
-            // note, or the pass would ask about it first at every turn and
-            // never reach the ones behind it.
-            restamp_on(&mut tx, req_id, now).await?;
             super::commit(tx).await?;
             return Ok(false);
         }
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
-        )
-        .bind(now)
-        .bind(req_id)
-        .execute(&mut *tx)
-        .await?;
+        if as_asked {
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
+            )
+            .bind(now)
+            .bind(asked.req_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         // Every output this write leaves closed with no spender on its row
         // is recorded in it, so a pass that ends here (the store busy, no
         // provider answering, the process stopped) leaves the question to
@@ -414,11 +462,11 @@ impl StorageSqlx {
     /// attempts+1 and a fresh updated_at, no status change.
     async fn restamp_false_fail_candidate(
         &self,
-        req_id: i64,
+        asked: &Asked<'_>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
         let mut tx = self.write_tx().await?;
-        restamp_on(&mut tx, req_id, now).await?;
+        restamp_on(&mut tx, asked, now).await?;
         super::commit(tx).await
     }
 }
@@ -500,7 +548,7 @@ impl StorageSqlx {
         //
         // Which requests: `asked_about_by_unfail`, which the purge reads too.
         let candidates = sqlx::query(concat!(
-            "SELECT r.proven_tx_req_id, r.txid \
+            "SELECT r.proven_tx_req_id, r.txid, r.status, CAST(r.updated_at AS TEXT) AS stamp \
              FROM proven_tx_reqs r \
              WHERE ",
             asked_about_by_unfail!(),
@@ -528,20 +576,31 @@ impl StorageSqlx {
         }
         let services = self.get_services()?;
 
-        let candidates: Vec<(i64, String)> = readable(&candidates, |row| {
-            Ok((get(row, "proven_tx_req_id")?, get(row, "txid")?))
+        let candidates: Vec<(i64, String, String, String)> = readable(&candidates, |row| {
+            Ok((
+                get(row, "proven_tx_req_id")?,
+                get(row, "txid")?,
+                get(row, "status")?,
+                get(row, "stamp")?,
+            ))
         })?;
-        for (req_id, txid) in candidates {
+        for (req_id, txid, word, stamp) in candidates {
             if txid.is_empty() {
                 continue;
             }
+            let asked = Asked {
+                req_id,
+                txid: &txid,
+                word: &word,
+                stamp,
+            };
             if self.only_its_proof_tells(&txid).await? {
                 let completed = match services.get_merkle_path(&txid, false).await {
                     Ok(found) => self.completes_on(&txid, &found).await?,
                     Err(_) => false,
                 };
                 if !completed {
-                    self.restamp_false_fail_candidate(req_id, now).await?;
+                    self.restamp_false_fail_candidate(&asked, now).await?;
                 }
                 continue;
             }
@@ -569,7 +628,7 @@ impl StorageSqlx {
             };
             match evidence {
                 Some(evidence) => {
-                    if self.recover_false_failed_req(req_id, &txid).await? {
+                    if self.recover_false_failed_req(&asked).await? {
                         tracing::warn!(
                             "un_fail canary: false-failed tx is on network ({}) — recovered txid={}",
                             evidence,
@@ -581,7 +640,7 @@ impl StorageSqlx {
                     // No source holds it — factually failed (so far).
                     // Re-stamp for the backoff; stays invalid, stays
                     // watched, forever.
-                    self.restamp_false_fail_candidate(req_id, now).await?;
+                    self.restamp_false_fail_candidate(&asked, now).await?;
                 }
             }
         }
@@ -599,6 +658,12 @@ impl StorageSqlx {
         );
 
         for req in &reqs {
+            let asked = Asked {
+                req_id: req.proven_tx_req_id,
+                txid: &req.txid,
+                word: "unfail",
+                stamp: req.updated_at.to_rfc3339(),
+            };
             // Check if transaction has a merkle path on-chain
             match services.get_merkle_path(&req.txid, false).await {
                 Ok(result) if result.merkle_path.is_some() => {
@@ -607,26 +672,31 @@ impl StorageSqlx {
                     {
                         continue;
                     }
-                    self.recover_false_failed_req(req.proven_tx_req_id, &req.txid)
-                        .await?;
+                    self.recover_false_failed_req(&asked).await?;
                 }
                 Ok(_) => {
                     // Positive network answer, no proof — back to 'invalid'.
                     // NOT terminal: the Phase A canary keeps re-checking
                     // 'invalid' reqs whose tx is failed, so a proof that
                     // shows up later still recovers it.
-                    // Only a request still 'unfail' is written: a word
-                    // another write set while the service was asked stands.
-                    let marked = sqlx::query(
-                        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
-                         WHERE proven_tx_req_id = ? AND status = 'unfail'",
-                    )
+                    // Only a request that still reads as asked is written:
+                    // what another write gave it while the service was asked
+                    // stands, one that asks for the unfail again included.
+                    let marked = sqlx::query(concat!(
+                        "UPDATE proven_tx_reqs AS r SET status = 'invalid', updated_at = ?",
+                        still_as_asked!()
+                    ))
                     .bind(now)
-                    .bind(req.proven_tx_req_id)
+                    .bind(asked.req_id)
+                    .bind(asked.word)
+                    .bind(&asked.stamp)
                     .write_on(self)
                     .await?
                     .rows_affected()
                         == 1;
+                    if !marked {
+                        asked.say_changed();
+                    }
 
                     tracing::debug!(
                         "un_fail: {} not found on chain, marked invalid: {}",

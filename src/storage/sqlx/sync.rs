@@ -1037,6 +1037,7 @@ async fn record_moved(
     touched.extend(named.into_iter().flatten().map(|(id, _)| id));
     let brought: Vec<i64> = moved.iter().copied().collect();
     let mut line = super::spends::built_on(conn, &brought).await?;
+    super::end_record::name_by_store_on(conn, user_id, &line, &brought).await?;
     let mined = line.members.iter().filter(|(_, m)| m.status == "completed");
     touched.extend(mined.map(|(id, _)| *id));
 
