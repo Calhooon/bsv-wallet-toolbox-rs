@@ -62,7 +62,7 @@ async fn a_coin_a_synced_transaction_spent_is_opened_by_no_abort_whatever_its_da
     }
 }
 
-/// One store whose host's clock was set back when X was mined.
+/// One store whose host's clock was set back when X was seen on the network.
 #[tokio::test]
 async fn a_clock_set_back_opens_no_spent_coin() {
     for back in ["-5 minutes", "-30 minutes", "-400 days"] {
@@ -70,7 +70,7 @@ async fn a_clock_set_back_opens_no_spent_coin() {
         let x = pay(&w, 1000).await;
         abort(&w, &x).await;
         let y = pay(&w, 1100).await;
-        mined(&store, &x).await;
+        seen(&store, &x).await;
         sqlx::query(
             "UPDATE transactions SET created_at = datetime(created_at, ?1), \
              updated_at = datetime(updated_at, ?1) WHERE txid = ?2",
@@ -266,7 +266,7 @@ async fn an_unsigned_child_ends_with_the_chain_that_frees_its_coin() {
 // ---- any two standing payments that share a coin
 
 /// X2 and Y are given up in turn and X1, kept by its caller, holds the coin;
-/// then X2 is mined, or only seen. Then X2's block is gone.
+/// then X2 is seen, and Y. X1 ends, X2 is mined, and then X2's block is gone.
 #[tokio::test]
 async fn of_three_on_one_coin_one_is_offered() {
     let (store, w, funds) = funded(1).await;
@@ -278,12 +278,6 @@ async fn of_three_on_one_coin_one_is_offered() {
     seen(&store, &x2).await;
     assert_eq!(coin(&store, &funds[0]).await, (false, Some(x1.clone())));
     assert_eq!(listed(&w).await, only(&[&x1]), "X1 holds the coin");
-    mined(&store, &x2).await;
-    assert_eq!(listed(&w).await, only(&[&x2]), "X2 is mined, X1 cannot be");
-    MonitorStorage::demote_stale_proof(&store, &x2)
-        .await
-        .unwrap();
-    assert_eq!(listed(&w).await, only(&[&x1]), "both stand unproven again");
     seen(&store, &y).await;
     assert_eq!(listed(&w).await, only(&[&x1]), "a third stands");
     // X1 ends with its coin still locked: of the two left one is offered.
@@ -293,27 +287,35 @@ async fn of_three_on_one_coin_one_is_offered() {
         .unwrap();
     assert_eq!(word(&store, &x1).await, "failed");
     assert_eq!(listed(&w).await.len(), 1);
+    mined(&store, &x2).await;
+    assert_eq!(listed(&w).await, only(&[&x2]), "X2 is mined");
+    assert_eq!(word(&store, &y).await, "failed", "Y cannot be");
+    MonitorStorage::demote_stale_proof(&store, &x2)
+        .await
+        .unwrap();
+    assert_eq!(listed(&w).await, only(&[&x2]), "X2 alone stands");
 }
 
-/// T is proven, a reorganisation takes its proof back, E, kept by its caller,
-/// holds the coin T spends: E's change is offered while both stand, T's once
-/// it is mined.
+/// E, kept by its caller, holds the coin T spends, and ends when T is mined. A
+/// reorganisation takes T's proof back: T stands unproven, its change is the one
+/// offered, before and after it is mined again, and E stays ended.
 #[tokio::test]
-async fn a_reorganisation_hands_the_offer_back_to_the_holder() {
-    let (store, w, funds) = funded(1).await;
+async fn a_reorganisation_leaves_the_offer_with_the_one_that_was_mined() {
+    let (store, w, _) = funded(1).await;
     let t = pay(&w, 1000).await;
     abort(&w, &t).await;
     let e = pay(&w, 5000).await;
     mined(&store, &t).await;
     assert_eq!(listed(&w).await, only(&[&t]));
+    assert_eq!(word(&store, &e).await, "failed");
     MonitorStorage::demote_stale_proof(&store, &t)
         .await
         .unwrap();
     assert_eq!(word(&store, &t).await, "unproven");
-    assert_eq!(coin(&store, &funds[0]).await, (false, Some(e.clone())));
-    assert_eq!(listed(&w).await, only(&[&e]));
+    assert_eq!(listed(&w).await, only(&[&t]));
     mined(&store, &t).await;
     assert_eq!(listed(&w).await, only(&[&t]));
+    assert_eq!(word(&store, &e).await, "failed");
 }
 
 // ---- a payment built on an ended one

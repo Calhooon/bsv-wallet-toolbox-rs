@@ -1,0 +1,7 @@
+### Changed
+
+- A payment signed with `noSend` ends on a competing transaction's checked proof as any other payment does (#989). Its caller holds its bytes, and they can never be mined. In the write that stores that proof the payment reads `failed` and its request `doubleSpend`, what is built on it ends with it, the coin the proof spends stays closed, and its other coins are listed, in the balance and spendable, with no service asked about them.
+  - `sent_standing` then answers of it what it answers of any payment such a proof has ended: ended by a proven rival, which it names, and a second payment is safe (`PayAgain`). `abortAction` refuses it, since it has ended, and its coins need no abort.
+  - A competitor that a broadcaster names beside it has its bytes and its proof asked for at every pass of the proof task, once a pass, as beside any other payment. While no proof is checked nothing ends.
+  - Meanwhile `abortAction` refuses it: a broadcaster that reports a double spend keeps both transactions, and a payment a broadcaster may hold is not aborted. So it is where the headers refute the proof served of the competitor, which says only that the competitor is not in that block: the broadcaster's word stays, the coins are held, and the proof is asked for again at the next pass. `sent_standing` answers `Wait`.
+  - Unchanged: one that no proven transaction competes with keeps its coins until its caller aborts it, however long that is; one that is `completed`, or that a completed one is built on, stands.

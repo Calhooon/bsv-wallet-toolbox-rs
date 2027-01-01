@@ -237,8 +237,8 @@ impl StorageSqlx {
     }
 
     /// The proof path's first step (bsv-stack-lean #66): every request with
-    /// a queued competitor and no word yet asks for that competitor's bytes
-    /// and proof. A competitor proven to spend one of our inputs writes the
+    /// a queued competitor and no word yet, one its caller keeps (`nosend`)
+    /// among them, asks for that competitor's bytes and proof. A competitor proven to spend one of our inputs writes the
     /// double-spend word through the release rule (`retire_undeliverable_tx`
     /// with `doubleSpend`); anything less writes nothing and the competitor
     /// stays queued for the next pass. One ask and one retire a request,
@@ -248,7 +248,7 @@ impl StorageSqlx {
         let rows = sqlx::query(
             "SELECT r.proven_tx_req_id, r.txid, r.attempts, r.history \
              FROM proven_tx_reqs r \
-             WHERE r.status IN ('unsent', 'sending', 'unmined', 'unknown', 'callback', 'unconfirmed') \
+             WHERE r.status IN ('nosend', 'unsent', 'sending', 'unmined', 'unknown', 'callback', 'unconfirmed') \
                AND r.history LIKE '%\"competitorsQueued\"%'",
         )
         .fetch_all(self.pool())
