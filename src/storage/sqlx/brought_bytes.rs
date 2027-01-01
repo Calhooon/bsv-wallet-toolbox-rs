@@ -11,7 +11,8 @@
 //! A row merges by its stamp, ITS BYTES BY THEMSELVES: a held row no older than
 //! the chunk's, which lacks the bytes the chunk brings of its txid, takes those
 //! alone ([`lacks`], [`Brought::store_alone_on`]) and keeps every other column,
-//! its stamp too.
+//! its stamp too. A row that names no txid, whose bytes no hash can tell, is
+//! merged whole by its stamp.
 //!
 //! A proof row is asked with its path (`sync::row_proves_its_bytes`): it is
 //! held for what it proves of its own bytes, and with others it is no proof.
@@ -25,11 +26,12 @@ use crate::error::Result;
 use crate::proof_leaf::hashes_to;
 
 /// Whether the held row `t` lacks the bytes `?1` brought of the txid `?2`; not
-/// where `?1` is NULL. An action that leaves its bytes to its proof's row, as a
+/// where `?1` is NULL, nor where either names no txid (NULL, or empty): 0 or 1,
+/// never NULL. An action that leaves its bytes to its proof's row, as a
 /// purge does, does not lack them.
 macro_rules! lacks {
     () => {
-        "(?1 IS NOT NULL AND t.txid = ?2 AND t.raw_tx IS NOT ?1)"
+        "COALESCE(?1 IS NOT NULL AND t.txid = ?2 AND t.txid <> '' AND t.raw_tx IS NOT ?1, 0)"
     };
     (action) => {
         concat!(

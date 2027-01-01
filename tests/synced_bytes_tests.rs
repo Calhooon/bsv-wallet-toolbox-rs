@@ -843,6 +843,110 @@ async fn bytes_of_an_action_that_names_no_txid_are_sent_and_stored_as_they_stand
     assert_eq!(noted, 0);
 }
 
+/// The bytes `store` holds in the rows of `table` that name no txid.
+async fn of_no_txid(store: &StorageSqlx, table: &str) -> Vec<Option<Vec<u8>>> {
+    let read = format!("SELECT raw_tx FROM {table} WHERE COALESCE(txid, '') = ''");
+    let read = sqlx::query_scalar(sqlx::AssertSqlSafe(read)).fetch_all(store.pool());
+    read.await.unwrap()
+}
+
+/// An action that names no txid, and an action and a request whose txid is
+/// empty, are merged whole and by their stamps: the same chunk again changes
+/// nothing, a newer held row keeps its bytes, and a newer one of the chunk gives
+/// its own. The chunk's other rows are stored each time.
+#[tokio::test]
+async fn a_row_that_names_no_txid_is_merged_whole_by_its_stamp() {
+    for txid in [None, Some("")] {
+        let source = Source::new().await;
+        let (p, x) = (&source.p, &source.x);
+        let given = Given::new(&source).await;
+        let brought = anothers();
+        let unnamed = "UPDATE transactions SET txid = ?1, raw_tx = ?2, status = 'unsigned' \
+                       WHERE txid = ?3";
+        let unnamed = sqlx::query(unnamed).bind(txid).bind(&brought).bind(p);
+        unnamed.execute(source.store.writer()).await.unwrap();
+        let mut chunk = source.chunk().await;
+        let mut tables = vec!["transactions"];
+        if let Some(txid) = txid {
+            tables.push("proven_tx_reqs");
+            let requests = chunk.proven_tx_reqs.as_mut().unwrap();
+            let mut request = requests.iter().find(|row| row.txid == *x).unwrap().clone();
+            request.txid = txid.into();
+            request.proven_tx_req_id += 1_000;
+            request.proven_tx_id = None;
+            request.status = ProvenTxReqStatus::Unmined;
+            request.raw_tx = Some(brought.clone());
+            requests.push(request);
+        }
+        let take = |chunk: &SyncChunk| {
+            let told = given.store.process_sync_chunk(source.args(), chunk.clone());
+            async move { told.await.map(|told| told.error) }
+        };
+        for time in ["the first time", "again"] {
+            assert_eq!(take(&chunk).await.unwrap(), None, "{txid:?} {time}");
+            for table in &tables {
+                let held = of_no_txid(&given.store, table).await;
+                assert_eq!(held, [Some(brought.clone())], "{txid:?} {table} {time}");
+            }
+        }
+
+        let day = chrono::Duration::days(1);
+        for (at, held) in [Some(vec![1, 2, 3]), Some(Vec::new()), None]
+            .into_iter()
+            .enumerate()
+        {
+            for table in &tables {
+                // A request's bytes are never NULL.
+                let put = format!(
+                    "UPDATE {table} SET updated_at = ?1, raw_tx = ?2 \
+                     WHERE COALESCE(txid, '') = ''"
+                );
+                let bytes = match *table {
+                    "transactions" => held.clone(),
+                    _ => Some(held.clone().unwrap_or_default()),
+                };
+                let put = sqlx::query(sqlx::AssertSqlSafe(put)).bind(Utc::now() + day);
+                let put = put.bind(bytes).execute(given.store.writer());
+                put.await.unwrap();
+            }
+            let said = format!("brought {at}");
+            let mut actions = chunk.transactions.iter_mut().flatten();
+            let of_x = actions.find(|row| row.txid.as_ref() == Some(x)).unwrap();
+            of_x.description = said.clone();
+            of_x.updated_at += chrono::Duration::seconds(1);
+            let told = take(&chunk).await;
+            assert!(
+                matches!(told, Ok(None)),
+                "{txid:?} beside {held:?}: {told:?}"
+            );
+            for table in &tables {
+                let now = of_no_txid(&given.store, table).await;
+                let now: Vec<_> = now.into_iter().map(|raw| raw.unwrap_or_default()).collect();
+                assert_eq!(now, [held.clone().unwrap_or_default()], "{txid:?} {table}");
+            }
+            let stored: String =
+                sqlx::query_scalar("SELECT description FROM transactions WHERE txid = ?")
+                    .bind(x)
+                    .fetch_one(given.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(stored, said, "{txid:?}");
+        }
+
+        for row in chunk.transactions.iter_mut().flatten() {
+            row.updated_at += day * 2;
+        }
+        for row in chunk.proven_tx_reqs.iter_mut().flatten() {
+            row.updated_at += day * 2;
+        }
+        assert_eq!(take(&chunk).await.unwrap(), None, "{txid:?}");
+        for table in &tables {
+            let held = of_no_txid(&given.store, table).await;
+            assert_eq!(held, [Some(brought.clone())], "{txid:?} {table} newer");
+        }
+    }
+}
+
 /// `row` but for its bytes and what each store has of its own: its ids, and
 /// when it was made there.
 fn beside_its_bytes(row: &impl serde::Serialize) -> serde_json::Value {
