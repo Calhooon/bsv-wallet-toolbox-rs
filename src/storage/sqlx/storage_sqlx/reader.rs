@@ -84,14 +84,19 @@ impl WalletStorageReader for StorageSqlx {
         super::super::sent_standing::standing_of(self, user_id, of).await
     }
 
+    // Not a write: the pool's connections are `query_only`.
+    #[allow(clippy::disallowed_methods)]
     async fn received_payments(
         &self,
         auth: &AuthId,
     ) -> Result<Vec<crate::storage::ReceivedPayment>> {
         let user_id = self.user_id_of(auth).await?;
         let withheld = self.withheld_change_of(user_id).await?;
-        let mut conn = self.pool().acquire().await?;
-        super::super::received_standing::payments_on(&mut conn, user_id, &withheld).await
+        let mut read = self.pool().begin().await?;
+        let payments =
+            super::super::received_standing::payments_on(&mut read, user_id, &withheld).await?;
+        read.rollback().await?;
+        Ok(payments)
     }
 
     async fn find_proven_tx_reqs(

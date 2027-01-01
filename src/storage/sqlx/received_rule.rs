@@ -45,6 +45,7 @@
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::beaten::{beaten_condition, BEATEN_BY};
+use super::create_action::is_free_change;
 use super::held_receipts::{
     no_confiscation_condition, reachable_condition, received_take, spendable_condition,
     spendable_on_a_nodes_word,
@@ -114,17 +115,28 @@ pub(super) const RECEIVED_BELOW_PROOF: &str = "(t.status <> 'completed' AND t.is
 /// The txids of what is built on a coin of a received payment `r` of which
 /// `which` holds, to any depth and no further than a `completed` one.
 fn built_on(which: &str) -> String {
+    format!("{} SELECT txid FROM stands", stands(false, which))
+}
+
+/// The walk of [`built_on`], the table `stands`: each txid once, or, with its
+/// `sources`, each beside every transaction whose coin it spends.
+fn stands(sources: bool, which: &str) -> String {
+    let (source, of_it) = if sources {
+        ("source, ", "i.source_txid, ")
+    } else {
+        ("", "")
+    };
     format!(
-        "WITH RECURSIVE stands(txid) AS ( \
-            SELECT i.txid FROM transactions r \
+        "WITH RECURSIVE stands({source}txid) AS ( \
+            SELECT {of_it}i.txid FROM transactions r \
             JOIN outputs c ON c.transaction_id = r.transaction_id \
             JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
             WHERE r.is_outgoing = 0 AND r.status IN ('unproven', 'sending') AND {which} \
             UNION \
-            SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
+            SELECT {of_it}i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
             WHERE NOT EXISTS (SELECT 1 FROM transactions d \
                               WHERE d.txid = s.txid AND d.status = 'completed') \
-        ) SELECT txid FROM stands"
+        )"
     )
 }
 
@@ -144,6 +156,51 @@ fn built_on_no_ground() -> String {
     format!(
         "(t.status NOT IN ('completed', 'failed') AND lower(t.txid) IN ({}))",
         built_on(&lost_or_held())
+    )
+}
+
+/// The SQL value of what is asked of the received payment `t` for the change
+/// built on it ([`waits_on`]): `NULL` where its proof keeps none waiting, else
+/// whether it is [`lost_or_held`].
+pub(super) fn keeps_change_waiting() -> String {
+    format!(
+        "CASE WHEN t.status IN ('unproven', 'sending') THEN EXISTS ( \
+           SELECT 1 FROM transactions r WHERE r.transaction_id = t.transaction_id AND {}) END",
+        lost_or_held()
+    )
+}
+
+/// Why change built on a received payment, of which [`keeps_change_waiting`]
+/// says `lost`, waits for it, for an action that names no rule where the store
+/// asks `least`: what [`ReceivedRule::offers`] asks of such change.
+pub(super) fn waits_on(lost: Option<bool>, least: ReceivedTake) -> Option<ReceivedWait> {
+    let rule = ReceivedRule {
+        least,
+        ..ReceivedRule::default()
+    };
+    match lost? {
+        true => Some(ReceivedWait::BuiltOnLost),
+        false => (!rule.spends_on_a_nodes_word()).then_some(ReceivedWait::Setting),
+    }
+}
+
+/// Every transaction built on a received payment below its proof, beside each
+/// one whose coin it spends (`source`), and the amount of the wallet's own
+/// change of it that the pick would take but for the received rule, 0 where
+/// there is none. Bound: the user.
+/// `not_withheld` is `contested_change::leaving_out`'s clause.
+pub(super) fn own_change_built_on_received(not_withheld: &str) -> String {
+    format!(
+        "{} SELECT s.source, s.txid, \
+           (SELECT COALESCE(SUM(o.satoshis), 0) FROM transactions t \
+            CROSS JOIN outputs o ON o.transaction_id = t.transaction_id \
+            WHERE t.txid IN (s.txid, upper(s.txid)) AND o.user_id = +?1 AND o.basket_id IN \
+                (SELECT basket_id FROM output_baskets WHERE user_id = +?1 AND name = 'default') \
+              AND t.is_outgoing <> 0 AND t.status <> 'completed' \
+              AND {} {not_withheld}) AS satoshis \
+         FROM stands s ORDER BY s.txid",
+        stands(true, "1"),
+        is_free_change()
     )
 }
 

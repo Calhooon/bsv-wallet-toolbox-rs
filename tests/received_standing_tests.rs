@@ -238,10 +238,10 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
                 } else {
                     standing.plain
                 };
-                let says = if road.picks() {
-                    standing.pick_waits(named)
-                } else {
-                    spend.waits
+                let says = match road {
+                    Road::Allocator => standing.allocator_waits(false),
+                    _ if road.picks() => standing.pick_waits(named),
+                    _ => spend.waits,
                 };
                 let did = w.does_naming(road, names).await;
                 let is_true = match (&did, says) {
@@ -374,7 +374,9 @@ async fn a_payment_whose_change_is_held_back_beside_an_own_action_says_why() {
                     let all = w.store().received_payments(&auth).await.unwrap();
                     let this = all.iter().find(|p| p.txid == w.paid.txid).unwrap();
                     assert_eq!(this.standing, standing, "{name}");
-                    let why = if road.picks() {
+                    let why = if road == Road::Allocator {
+                        standing.allocator_waits(false)
+                    } else if road.picks() {
                         standing.pick_waits(named)
                     } else if named {
                         standing.named.waits
@@ -464,6 +466,7 @@ async fn every_received_payment_that_stands_is_answered_in_one_call() {
     assert_eq!(ended.state, ReceivedState::Ended);
     for named in [false, true] {
         assert_eq!(ended.pick_waits(named), Some(ReceivedWait::Ended));
+        assert_eq!(ended.allocator_waits(named), Some(ReceivedWait::Ended));
     }
 }
 

@@ -56,7 +56,7 @@ Read-only operations for querying wallet state:
 | `find_outputs()` | Query UTXOs with filters |
 | `find_proven_tx_reqs()` | Query proof requests |
 | `received_standing()` | Where a received payment stands (held, taken, ended), on which word, on which it is taken, and whether an action may spend its coin, from which word, and why not (`received.rs`); a remote store refuses |
-| `received_payments()` | The same of every received payment that has not ended, with its txid and the amount of its coins the wallet holds; a remote store refuses |
+| `received_payments()` | The same of every received payment that has not ended, with its txid, the amount `list_outputs` counts of it once it is taken, and the wallet's own change that waits for it; a remote store refuses |
 | `sent_standing()` | Where a payment the wallet made stands (by its reference or its txid; `None` for one it did not make), what its person may do, why no more, and what each service said of it (`sent.rs`); a remote store refuses |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |

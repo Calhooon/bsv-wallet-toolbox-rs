@@ -86,6 +86,11 @@ pub struct ReceivedStanding {
     /// `underReceivedRule`, or `underReceivedRule:<txid>` with this one's txid.
     /// The two are given the payment's own coin alike.
     pub named: ReceivedSpend,
+    /// Whether its row reads `sending`, which the store's public allocator
+    /// takes and the wallet's own pick passes over
+    /// ([`Self::allocator_waits`]).
+    #[serde(default)]
+    pub(crate) sending: bool,
 }
 
 /// May an action spend the coin of a received payment, and from which word:
@@ -114,7 +119,8 @@ pub enum ReceivedWait {
     Setting,
     /// It is held and not counted yet, which the wallet's own pick passes
     /// over; an action that names the coin may spend it
-    /// ([`ReceivedStanding::pick_waits`]).
+    /// ([`ReceivedStanding::pick_waits`],
+    /// [`ReceivedStanding::allocator_waits`]).
     NotCounted,
     /// It arrived over a transaction with no proof: for an action that does not
     /// name the rule for it, it waits for its own checked proof, whatever the
@@ -151,16 +157,43 @@ pub enum ReceivedWait {
 pub struct ReceivedPayment {
     /// Its transaction.
     pub txid: String,
-    /// The amount of its coins the wallet holds, in every basket: those not
-    /// spent, as a listing counts them once the payment is taken. 0 where all
-    /// are spent, or held back ([`ReceivedWait::Withheld`]).
+    /// The amount of its coins that `listOutputs` counts, over every basket of
+    /// the wallet, once the payment is taken: those not spent and in a basket.
+    /// One that was relinquished is in none. 0 where none is left, or where
+    /// the store holds them back ([`ReceivedWait::Withheld`]).
     pub satoshis: u64,
     /// Where it stands.
     pub standing: ReceivedStanding,
+    /// The wallet's own change that waits for it: made by an action that is
+    /// built on this payment, at any depth, listed and in the balance, and
+    /// passed over by the wallet's own pick for an action that names no rule.
+    /// None of a payment whose own proof is checked. Change built on several
+    /// payments is beside each one it waits for, so the amounts of two
+    /// payments are not to be added up.
+    #[serde(default)]
+    pub change: Vec<WaitingChange>,
+}
+
+/// Change of the wallet's own that waits for a received payment
+/// ([`ReceivedPayment::change`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WaitingChange {
+    /// The transaction that made it.
+    pub txid: String,
+    /// The amount of it that waits.
+    pub satoshis: u64,
+    /// Why: [`ReceivedWait::Setting`], until the payment's proof is checked,
+    /// which an action that names the rule for every payment the change waits
+    /// for does not wait for; or [`ReceivedWait::BuiltOnLost`], for every
+    /// action, where the payment is beaten or no node holds it.
+    pub waits: ReceivedWait,
 }
 
 impl ReceivedStanding {
-    /// Why the wallet's own pick does not offer the coin to an action, one
+    /// Why the wallet's own pick does not offer the coin to an action (the
+    /// store's public allocator is [`Self::allocator_waits`]' to answer), one
     /// that names the rule for this payment ([`Self::named`]) or one that does
     /// not ([`Self::plain`]); `None`: it is offered. The
     /// pick takes only what is counted, so beside [`ReceivedSpend::waits`],
@@ -174,6 +207,18 @@ impl ReceivedStanding {
         };
         let held = self.state == ReceivedState::Held;
         spend.waits.or(held.then_some(ReceivedWait::NotCounted))
+    }
+
+    /// The same of the store's public allocator
+    /// (`StorageSqlx::allocate_change_input`, and its count), called with
+    /// `exclude_sending`; `None`: it gives the coin. Its signature names no
+    /// rule, so it is [`Self::plain`]'s answer. It takes a payment that is not
+    /// counted yet where its row reads `sending`, unless that is excluded: one
+    /// a node holds, until the write that counts it.
+    pub fn allocator_waits(&self, exclude_sending: bool) -> Option<ReceivedWait> {
+        let passed_over = self.state == ReceivedState::Held && (exclude_sending || !self.sending);
+        let not_counted = passed_over.then_some(ReceivedWait::NotCounted);
+        self.plain.waits.or(not_counted)
     }
 }
 

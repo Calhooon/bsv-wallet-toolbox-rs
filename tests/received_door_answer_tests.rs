@@ -64,6 +64,7 @@ enum Road {
     OverAProvenOne,
     // A received row that reads `nosend`.
     OverAReceivedNoSend,
+    OverAReceivedNoSendBesideARival,
     // The wallet's own action.
     OverOwnNoSend,
     OverOwnSending,
@@ -81,7 +82,7 @@ enum Road {
 
 use Road::*;
 
-const ROADS: [Road; 29] = [
+const ROADS: [Road; 30] = [
     ANodeTakesIt,
     ABroadcasterHasItsBytes,
     NobodyAnswers,
@@ -101,6 +102,7 @@ const ROADS: [Road; 29] = [
     OverATakenOne,
     OverAProvenOne,
     OverAReceivedNoSend,
+    OverAReceivedNoSendBesideARival,
     OverOwnNoSend,
     OverOwnSending,
     OverOwnUnproven,
@@ -180,7 +182,9 @@ fn cell(road: Road, least: ReceivedTake) -> (Fields, Stands) {
             (waits, Some((Held, NoBroadcaster)))
         }
         ANodesWordCameFirstBesideARival => (SendingBeside, Some((Held, Node))),
-        OverATakenOneBesideARival => (SendingBeside, Some((Held, NoBroadcaster))),
+        OverATakenOneBesideARival | OverAReceivedNoSendBesideARival => {
+            (SendingBeside, Some((Held, NoBroadcaster)))
+        }
         // A block holds it, so a node does; the rival's proof stands, and the
         // payment's own is not stored yet.
         WithADeferredProofBesideARival | AgainWithADeferredProofBesideARival => {
@@ -296,6 +300,16 @@ async fn own_action(w: &World, status: &str) {
     .unwrap();
 }
 
+/// The payment as a received row that reads `nosend`.
+async fn received_no_send(w: &World) {
+    own_action(w, "nosend").await;
+    sqlx::query("UPDATE transactions SET is_outgoing = 0 WHERE txid = ?")
+        .bind(&w.paid.txid)
+        .execute(w.store().writer())
+        .await
+        .unwrap();
+}
+
 /// Headers that carry the blocks `paid` is proven by, and no other.
 fn headers_of(paid: &Payment) -> Arc<MockChainTracker> {
     Arc::new(blocks_of(paid))
@@ -398,13 +412,10 @@ async fn ahead_of(road: Road, least: ReceivedTake) -> (World, InternalizeActionA
         OverOwnSending => own_action(&w, "sending").await,
         OverOwnUnproven => own_action(&w, "unproven").await,
         OverOwnCompleted => own_action(&w, "completed").await,
-        OverAReceivedNoSend => {
-            own_action(&w, "nosend").await;
-            sqlx::query("UPDATE transactions SET is_outgoing = 0 WHERE txid = ?")
-                .bind(&w.paid.txid)
-                .execute(w.store().writer())
-                .await
-                .unwrap();
+        OverAReceivedNoSend => received_no_send(&w).await,
+        OverAReceivedNoSendBesideARival => {
+            received_no_send(&w).await;
+            named = w.beside_a_proven_rival().await.txid;
         }
         ATakeThatWasNotWritten => {
             takes_are_cut(&w).await;

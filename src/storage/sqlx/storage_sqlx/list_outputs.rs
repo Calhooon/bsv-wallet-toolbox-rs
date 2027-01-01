@@ -18,6 +18,21 @@ use sqlx::sqlite::SqliteRow;
 pub(super) const READ: &str = "t.status IN ('completed', 'unproven', 'nosend', \
                                             IIF(t.is_outgoing = 0, NULL, 'sending'))";
 
+/// The baskets a listing answers of.
+const LISTED_BASKET: &str = "is_deleted <> 1";
+
+/// The coins `o` a listing counts, over every basket of the wallet, once their
+/// transaction is [`READ`]: unspent, a coin, and in a basket it answers of,
+/// which one that was relinquished is not. What is withheld
+/// (`contested_change`) is left out beside it. It is asked of the outputs of
+/// one transaction, so the index of the unspent ones is not to be read.
+pub(in crate::storage::sqlx) fn listed_coin() -> String {
+    format!(
+        "+o.spendable = 1 AND {IS_COIN} \
+         AND o.basket_id IN (SELECT basket_id FROM output_baskets WHERE {LISTED_BASKET})"
+    )
+}
+
 /// How many are read, and how many of them hold no amount and are not counted:
 /// both in the one pass a listing's total takes.
 fn totals() -> String {
@@ -116,7 +131,7 @@ impl StorageSqlx {
         let basket_id: Option<i64> = if !args.basket.is_empty() {
             let basket_row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT basket_id, {ANY_RECORD} AS may_withhold FROM output_baskets \
-                 WHERE user_id = ? AND name = ? AND is_deleted <> 1"
+                 WHERE user_id = ? AND name = ? AND {LISTED_BASKET}"
             )))
             .bind(user_id)
             .bind(&args.basket)
