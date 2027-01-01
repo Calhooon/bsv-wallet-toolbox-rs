@@ -31,8 +31,9 @@
 //!
 //! A ROW WHOSE `txid` IS STORED AS BYTES is left as it is by either and the others
 //! go on: no seek by a txid finds it, so the index has nothing of it. Every
-//! opening looks at each such row by itself, whatever the marks say, and names
-//! it (`unread_rows`): the coins its bytes spend are closed as spent by it. Another table's row of the
+//! opening looks at it again, whatever the marks say, and names it
+//! (`unread_rows`): the coins its bytes spend are closed as spent by it, and
+//! once its txid is text it is read as any other. Another table's row of the
 //! same transaction is read for itself.
 //!
 //! WHAT NEITHER SHOWS: bytes an older version's sync puts in a row of
@@ -46,15 +47,14 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use sqlx::sqlite::SqliteRow;
 use sqlx::SqliteConnection;
 
 use super::recovery_records::{input_rows, write_inputs_on, InputRow};
 use super::spends::{who_spends, Outpoint};
 use super::storage_sqlx::StorageSqlx;
-use super::stored_rows::{get, is_bytes, Unreadable};
-use super::unread_bytes::{read_written_on, WRITTEN};
-use super::unread_rows::{self, ANY};
+use super::stored_rows::get;
+use super::unread_bytes::{held_of_on, notes_on, read_written_on};
+use super::unread_rows::{look_on, Found, Left, ANY};
 use crate::error::Result;
 
 /// The tables that hold a transaction's bytes, each with its row number.
@@ -162,8 +162,10 @@ struct Since {
     marks: Vec<(String, i64)>,
     rows: usize,
     missing: BTreeSet<String>,
+    /// Whether an opening that was stopped left bytes to be looked at.
+    written: bool,
     /// The rows whose txid is stored as bytes.
-    unread: unread_rows::Found,
+    unread: Found,
 }
 
 /// When the opening that set the marks began, as SQLite spells it
@@ -193,20 +195,18 @@ impl StorageSqlx {
     /// Reads into the index the bytes of every row the store holds that are
     /// not in it (see the module). Its error is the opening's.
     pub(crate) async fn make_index_whole(&self) -> Result<()> {
-        let mut left = Unreadable::default();
+        let mut left = Left::default();
         let made = self.read_what_is_missing(&mut left).await;
-        left.warn();
+        left.named.warn();
         made
     }
 
     /// [`Self::make_index_whole`], the rows it leaves in `left`.
-    async fn read_what_is_missing(&self, left: &mut Unreadable) -> Result<()> {
-        let (whole, noted, any): (bool, bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ? AND value = 1), \
-               EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?), {ANY}"
+    async fn read_what_is_missing(&self, left: &mut Left) -> Result<()> {
+        let (whole, any): (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ? AND value = 1), {ANY}"
         )))
         .bind(WHOLE)
-        .bind(WRITTEN)
         .fetch_one(self.pool())
         .await?;
         if !whole {
@@ -216,7 +216,7 @@ impl StorageSqlx {
             read?;
         }
         let since = self.read_since(whole, any, left).await?;
-        if whole && !noted && since.missing.is_empty() && since.unread.is_recorded() {
+        if whole && !since.written && since.missing.is_empty() && since.unread.is_recorded() {
             if since.rows > RE_READ {
                 if let Err(e) = self.move_marks(&since).await {
                     tracing::debug!(error = %e, "the rows read are indexed, and are read again by the next opening");
@@ -261,13 +261,14 @@ impl StorageSqlx {
     }
 
     /// Reads the rows an older version may have written since the marks were
-    /// set, on a reader; and where the store holds `any`, the rows whose txid is
-    /// bytes. What the first reading left it has in `left` already.
-    async fn read_since(&self, whole: bool, any: bool, left: &mut Unreadable) -> Result<Since> {
+    /// set, on a reader; and the rows whose txid is bytes, where `transactions`
+    /// holds `any`. What the first reading left it has in `left` already.
+    async fn read_since(&self, whole: bool, any: bool, left: &mut Left) -> Result<Since> {
         let mut conn = self.pool().acquire().await?;
-        let mut again = Unreadable::default();
+        let mut again = Left::default();
         let mut since = Since {
-            unread: unread_rows::Found::default(),
+            written: false,
+            unread: Found::default(),
             began: Utc::now(),
             marks: Vec::new(),
             rows: 0,
@@ -285,9 +286,12 @@ impl StorageSqlx {
             }
         }
         // Whole bytes put where damaged ones were (a sync's proof).
-        let mended = super::unread_bytes::noted_and_held_on(&mut conn).await?;
+        let notes = notes_on(&mut conn).await?;
+        since.written = notes.written;
+        let mended = held_of_on(&mut conn, &notes.unread).await?;
         since.missing.extend(mended);
-        since.unread = unread_rows::look_on(&mut conn, any, left).await?;
+        since.unread = look_on(&mut conn, any, notes.left, left).await?;
+        since.missing.append(&mut since.unread.read_since);
         Ok(since)
     }
 
@@ -389,7 +393,7 @@ impl StorageSqlx {
         Ok(was)
     }
 
-    async fn read_all_in(&self, left: &mut Unreadable) -> Result<()> {
+    async fn read_all_in(&self, left: &mut Left) -> Result<()> {
         let began = Instant::now();
         let mut told = Instant::now();
         let mut read: u64 = 0;
@@ -438,7 +442,7 @@ impl StorageSqlx {
         &self,
         table: &str,
         id: &str,
-        left: &mut Unreadable,
+        left: &mut Left,
     ) -> Result<Option<(u64, i64)>> {
         let mut write = self.write_tx().await?;
         let read = index_on(&mut write, table, id, left).await?;
@@ -530,13 +534,13 @@ async fn rows_since_on(
 /// Of the `rows` of `table`, the txids of those whose bytes the index neither
 /// holds every input of nor notes as not to be read. `read` is of the txids
 /// whose own bytes were read, from whichever table: their other copies are not.
-/// A row whose txid cannot be read goes to `left`, but one stored as bytes.
+/// A row whose txid cannot be read goes to `left`.
 async fn not_indexed_on(
     conn: &mut SqliteConnection,
     (table, id): (&str, &str),
     rows: &[i64],
     read: &mut HashSet<String>,
-    left: &mut Unreadable,
+    left: &mut Left,
 ) -> Result<Vec<String>> {
     let sql = format!(
         "SELECT h.{id}, txid, raw_tx FROM json_each(?) asked \
@@ -548,7 +552,7 @@ async fn not_indexed_on(
         .fetch(&mut *conn);
     let (mut inputs, mut unread): (Vec<InputRow>, Vec<String>) = Default::default();
     while let Some(row) = held.try_next().await? {
-        let Some(txid) = text_of(&row, left)? else {
+        let Some(txid) = left.text_of(&row, (table, id))? else {
             continue;
         };
         if read.contains(&txid) {
@@ -587,25 +591,14 @@ async fn not_indexed_on(
     Ok(missing)
 }
 
-/// The txid of a row, in lower case; `None` where it cannot be read: one stored as
-/// bytes, which `unread_rows` names, or another, which goes to `left`.
-fn text_of(row: &SqliteRow, left: &mut Unreadable) -> Result<Option<String>> {
-    let read = get::<&str>(row, "txid");
-    if read.is_err() && is_bytes(row, "txid") {
-        return Ok(None);
-    }
-    Ok(left.or_left(read)?.map(str::to_ascii_lowercase))
-}
-
 /// Reads the next batch of `table` into the index and moves its mark: how
 /// many rows it read and the last one's number, `None` with none left. A row
-/// whose txid cannot be read goes to `left`, but one stored as bytes, and the
-/// mark moves past it: `unread_rows` looks at each such row by itself.
+/// whose txid cannot be read goes to `left`, and the mark moves past it.
 async fn index_on(
     conn: &mut SqliteConnection,
     table: &str,
     id: &str,
-    left: &mut Unreadable,
+    left: &mut Left,
 ) -> Result<Option<(u64, i64)>> {
     let sql = next_sql(table, id);
     let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -620,7 +613,7 @@ async fn index_on(
             break;
         };
         (read, to) = (read.saturating_add(1), get(&row, id)?);
-        let Some(txid) = text_of(&row, left)? else {
+        let Some(txid) = left.text_of(&row, (table, id))? else {
             continue;
         };
         let raw: Option<&[u8]> = get(&row, "raw_tx")?;

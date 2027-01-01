@@ -106,7 +106,7 @@ async fn an_opening_that_is_stopped_is_gone_on_with() {
         exec(&s, "DELETE FROM tx_inputs").await;
         forget(&s).await;
         for batches in 1..=2 {
-            let mut left = Unreadable::default();
+            let mut left = Left::default();
             let read = s.index_a_batch(table, id, &mut left).await.unwrap();
             let to = ids[(batches * BATCH - 1) as usize];
             assert_eq!(read, Some((BATCH as u64, to)));

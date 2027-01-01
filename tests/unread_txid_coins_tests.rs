@@ -327,3 +327,41 @@ async fn bytes_that_are_no_transaction_hold_what_is_released_beside_them() {
         close(store).await;
     }
 }
+
+/// The coin of a payment aborted beside the row is held while the row stands so,
+/// and is free once its txid is text: in the next opening's write, or in the
+/// unfail task's where the store stays open.
+#[tokio::test]
+async fn a_coin_held_beside_the_row_is_free_once_the_row_reads() {
+    for bytes in BYTES {
+        for again in ["an opening", "the unfail task"] {
+            let scene = format!("{bytes}, {again}");
+            let file = File::left_as(PROVEN).await;
+            let store = file.opened().await;
+            let c = names(&store).await[2].clone();
+            let damage = format!("UPDATE transactions SET txid = {bytes} WHERE transaction_id = 3");
+            change(&file, &damage).await;
+            let w = wallet(&store).await;
+            let of_g = [8];
+            let paid = w.create_action_offering(payment_of(500, true, true), APP, &of_g, &[]);
+            abort(&w, &paid.await.unwrap().txid.unwrap().to_string()).await;
+            assert_eq!(held(&store, 8).await, (false, None), "{scene}");
+            MonitorStorage::un_fail(&store).await.unwrap();
+            assert_eq!(held(&store, 8).await, (false, None), "{scene}");
+            drop(w);
+            let right = format!("UPDATE transactions SET txid = '{c}' WHERE transaction_id = 3");
+            let store = if again == "an opening" {
+                close(store).await;
+                close(file.opened().await).await;
+                change(&file, &right).await;
+                file.opened().await
+            } else {
+                change(&file, &right).await;
+                MonitorStorage::un_fail(&store).await.unwrap();
+                store
+            };
+            assert_eq!(held(&store, 8).await, (true, None), "{scene}");
+            close(store).await;
+        }
+    }
+}

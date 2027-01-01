@@ -144,7 +144,8 @@ async fn damaged(table: &str, id: &str, row: i64, bytes: &str, met: Met) -> File
 
 /// The store opens at both doors, and again: the row is left as it is, named
 /// once by every opening, wherever the marks stand, and what every other row
-/// spends is in the index.
+/// spends is in the index. A proof or a request below the marks was indexed while
+/// it was text: no opening reads it.
 #[tokio::test]
 async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
     let (heard, _guard) = warnings::Warnings::heard();
@@ -160,7 +161,8 @@ async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
                         let store = opened(&file, by).await;
                         let store = store.unwrap_or_else(|e| panic!("{scene}, {again}: {e}"));
                         let named = heard.with(LEFT);
-                        assert_eq!(named.len(), 1, "{scene}: {named:?}");
+                        let reads = met != Met::BelowTheMarks || table == "transactions";
+                        assert_eq!(named.len(), usize::from(reads), "{scene}: {named:?}");
                         let entity = match table {
                             "transactions" => "transaction",
                             "proven_tx_reqs" => "provenTxReq",
@@ -180,6 +182,65 @@ async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
                         close(store).await;
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The row, left by one opening, holds its txid as text again, under the stamp it
+/// had: the next opening reads it as any other, names nothing, and what its bytes
+/// spend is in the index; the one after writes nothing.
+#[tokio::test]
+async fn a_row_put_right_is_read_by_the_next_opening() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    for (table, id, row) in ROWS {
+        for bytes in BYTES {
+            for met in [Met::AtFirst, Met::Later, Met::BelowTheMarks] {
+                if met == Met::BelowTheMarks && table != "transactions" {
+                    continue;
+                }
+                let scene = format!("{table}, {bytes}, met {met:?}");
+                let file = File::left_as(PROVEN).await;
+                let txid = format!("SELECT txid FROM {table} WHERE {id} = {row}");
+                let mut raw = file.raw().await;
+                let txid: String = sqlx::query_scalar(sqlx::AssertSqlSafe(txid))
+                    .fetch_one(&mut raw)
+                    .await
+                    .unwrap();
+                raw.close().await.unwrap();
+                let file = damaged(table, id, row, bytes, met).await;
+                let store = file.opened().await;
+                // Of the transaction the index has nothing but by this row.
+                let delete = "DELETE FROM tx_inputs WHERE txid = ?";
+                let delete = sqlx::query(delete).bind(&txid).execute(store.writer());
+                delete.await.unwrap();
+                close(store).await;
+                for (other, ..) in ROWS {
+                    if other != table {
+                        let damage =
+                            format!("UPDATE {other} SET raw_tx = X'' WHERE txid = '{txid}'");
+                        let mut raw = file.raw().await;
+                        let damage = sqlx::query(sqlx::AssertSqlSafe(damage));
+                        damage.execute(&mut raw).await.unwrap();
+                        raw.close().await.unwrap();
+                    }
+                }
+                let right = format!("UPDATE {table} SET txid = '{txid}' WHERE {id} = {row}");
+                change(&file, &right).await;
+                heard.with("");
+                let store = file.opened().await;
+                assert_eq!(heard.with(LEFT), [""; 0], "{scene}");
+                assert_eq!(missing(&store).await, [], "{scene}");
+                let notes = "SELECT COUNT(*) FROM tx_inputs WHERE source_txid = ''";
+                let notes: i64 = sqlx::query_scalar(notes)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+                assert_eq!(notes, 0, "{scene}");
+                close(store).await;
+                let store = file.opened_beside_a_writer().await;
+                assert_eq!(heard.with(NOT_WRITTEN), [""; 0], "{scene}");
+                close(store).await;
             }
         }
     }
