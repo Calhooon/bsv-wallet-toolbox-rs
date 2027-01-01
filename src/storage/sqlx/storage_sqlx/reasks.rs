@@ -417,7 +417,7 @@ impl StorageSqlx {
     /// block that left the chain, and a word kept from before a service's
     /// latest one, are nobody's word of now. Grouped in the order
     /// of the status index, so SQLite sorts nothing.
-    async fn taken_and_unproven(
+    pub(super) async fn taken_and_unproven(
         &self,
     ) -> Result<HashMap<i64, (Option<DateTime<Utc>>, Option<String>)>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
