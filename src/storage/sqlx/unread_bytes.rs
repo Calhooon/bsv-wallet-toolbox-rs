@@ -123,6 +123,19 @@ pub(crate) async fn bytes_of_on(
     })
 }
 
+/// The same of a row as it was read, `read` its bytes. One that names no txid
+/// (an action not signed) has the bytes it holds: no other row has any for it.
+pub(crate) async fn bytes_of_row_on(
+    conn: &mut SqliteConnection,
+    txid: Option<&str>,
+    read: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    match txid.filter(|txid| !txid.is_empty()) {
+        Some(txid) => bytes_of_on(conn, txid, read).await,
+        None => Ok(read),
+    }
+}
+
 /// What the rows of a txid hold where its bytes belong.
 pub(crate) enum Stored {
     /// Its own bytes, in one row at least.
@@ -135,6 +148,21 @@ pub(crate) enum Stored {
     Nothing,
 }
 
+/// The copies the rows of the txid `?1` hold, those that spell it so.
+const COPIES: &str = "\
+    SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND length(raw_tx) > 0";
+
+/// The same, in capitals and in small letters too.
+const COPIES_HOWEVER_SPELLED: &str = "\
+    SELECT raw_tx FROM proven_tx_reqs \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM transactions \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM proven_txs \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0";
+
 /// The same read ([`bytes_of_on`]), for a caller that must say why it has none.
 pub(crate) async fn stored_on(
     conn: &mut SqliteConnection,
@@ -144,26 +172,23 @@ pub(crate) async fn stored_on(
     if let Some(read) = read.filter(|raw| hashes_to(raw, txid)) {
         return Ok(Stored::Own(read));
     }
-    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0",
-    )
-    .bind(txid)
-    .fetch_all(&mut *conn)
-    .await?;
+    // By the spelling given, which is nearly every row's; by each one where no
+    // such row holds the right copy.
     let mut others = Stored::Nothing;
-    for raw in copies {
-        if hashes_to(&raw, txid) {
-            return Ok(Stored::Own(raw));
-        }
-        if Transaction::from_binary(&raw).is_ok() {
-            others = Stored::Anothers;
-        } else if matches!(others, Stored::Nothing) {
-            others = Stored::NotOne;
+    for ask in [COPIES, COPIES_HOWEVER_SPELLED] {
+        let copies: Vec<Vec<u8>> = sqlx::query_scalar(ask)
+            .bind(txid)
+            .fetch_all(&mut *conn)
+            .await?;
+        for raw in copies {
+            if hashes_to(&raw, txid) {
+                return Ok(Stored::Own(raw));
+            }
+            if Transaction::from_binary(&raw).is_ok() {
+                others = Stored::Anothers;
+            } else if matches!(others, Stored::Nothing) {
+                others = Stored::NotOne;
+            }
         }
     }
     Ok(others)
@@ -187,9 +212,16 @@ pub(crate) async fn bytes_righted_on(
 }
 
 /// The transaction those bytes are ([`bytes_of_on`]).
-async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Transaction>> {
+pub(crate) async fn copy_of_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<Option<Transaction>> {
     let bytes = bytes_of_on(conn, txid, None).await?;
-    Ok(bytes.and_then(|raw| transaction_of(txid, &raw)))
+    // They hash to the txid: read as they stand, or not at all.
+    Ok(bytes.and_then(|raw| {
+        let tx = Transaction::from_binary(&raw).ok()?;
+        (tx.to_binary() == raw).then_some(tx)
+    }))
 }
 
 /// The transactions noted as unreadable that a row holds whole now.

@@ -44,6 +44,7 @@ use super::end_record::{EndCause, Why};
 use super::ended_line::{end_rows_on, ending_of, Ending, With};
 use super::spends::Line;
 use super::stored_rows::Unreadable;
+use super::unread_bytes::bytes_of_row_on;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::services::WalletServices;
@@ -273,7 +274,7 @@ pub(super) async fn refuse_over_failed_on(
 }
 
 /// An action that waits to be signed or sent, as the review reads it.
-type Waiting = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
+type Waiting = (i64, Option<String>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// The actions of this wallet that wait to be signed or sent. One signed with
 /// `noSend` is not among them: its host sends it or aborts it.
@@ -283,14 +284,16 @@ const WAITING_SQL: &str = "\
       AND EXISTS (SELECT 1 FROM transactions WHERE status = 'failed') \
     ORDER BY transaction_id";
 
-/// One of them, with its bytes and its bundle, while it still waits.
+/// One of them, with its txid, its row's bytes and its bundle, while it still
+/// waits.
 const WAITS_SQL: &str = "\
-    SELECT t.transaction_id, t.raw_tx, COALESCE(t.input_beef, r.input_beef) \
+    SELECT t.transaction_id, t.txid, t.raw_tx, COALESCE(t.input_beef, r.input_beef) \
     FROM transactions t LEFT JOIN proven_tx_reqs r ON r.txid = t.txid \
     WHERE t.transaction_id = ? AND t.status IN ('unsigned', 'unprocessed', 'sending')";
 
-/// The transactions an action not signed yet spends from: the coins it holds,
-/// and those it names from outside the store.
+/// The transactions an action spends from where the store holds no bytes of it
+/// (not signed yet, or none that hash to its txid): the coins it holds, and
+/// those it names from outside the store.
 const SOURCES_SQL: &str = "\
     SELECT lower(COALESCE(NULLIF(o.txid, ''), m.txid)) FROM outputs o \
       JOIN transactions m ON m.transaction_id = o.transaction_id \
@@ -434,9 +437,10 @@ impl StorageSqlx {
             .bind(id)
             .fetch_optional(&mut *conn)
             .await?;
-        let Some((id, raw_tx, Some(stored))) = waits else {
+        let Some((id, txid, held, Some(stored))) = waits else {
             return Ok(None);
         };
+        let raw_tx = bytes_of_row_on(conn, txid.as_deref(), held).await?;
         let roots = match raw_tx.filter(|raw| !raw.is_empty()) {
             Some(raw) => parse_input_txids(&raw).unwrap_or_default(),
             None => {
