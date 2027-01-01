@@ -507,19 +507,27 @@ pub(super) const COIN_COLUMNS: &str = "o.output_id, o.satoshis, o.txid, o.vout, 
 /// The coins of the user and the basket bound first that the action's rule
 /// offers and nothing spends.
 pub(super) fn free_change(rule: ReceivedRule) -> String {
-    let received = rule.offered_clause();
+    let (free, received) = (is_free_change(), rule.offered_clause());
     format!(
         r"FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
             WHERE o.user_id = ?
               AND o.basket_id = ?
-              AND o.change = 1
+              AND {free}
+              {received}"
+    )
+}
+
+/// What the pick asks of a coin `o` of `t` ahead of the received rule: managed
+/// change that nothing spends, its transaction sent.
+pub(in crate::storage::sqlx) fn is_free_change() -> String {
+    format!(
+        r"o.change = 1
               AND o.spendable = 1
               AND o.spent_by IS NULL
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
-              AND {IS_COIN}
-              {received}"
+              AND {IS_COIN}"
     )
 }
 

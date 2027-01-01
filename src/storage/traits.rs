@@ -774,9 +774,10 @@ pub trait WalletStorageReader: Send + Sync {
 
     /// Every received payment of the wallet that stands (#1102), the oldest
     /// first: held or taken, not ended, the mined ones among them. Of each,
-    /// its txid, the amount of its coins the wallet holds, and what
-    /// [`Self::received_standing`] answers of it: which are counted, which an
-    /// action may spend, and why the others wait. It reads only and asks no
+    /// its txid, the amount of its coins that `listOutputs` counts once it is
+    /// taken, what [`Self::received_standing`] answers of it (which are
+    /// counted, which an action may spend, and why the others wait), and the
+    /// wallet's own change that waits for it. It reads only and asks no
     /// service. A storage that keeps no such record answers
     /// `InvalidOperation`, and so does a remote store (`StorageClient`).
     async fn received_payments(
