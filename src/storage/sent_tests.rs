@@ -829,7 +829,10 @@ fn a_service_is_shown_by_one_name() {
     ] {
         assert_eq!(result_name(name), carried);
         assert_eq!(result_name(carried), carried);
+        assert_eq!([memory_name(name), memory_name(carried)], [name; 2]);
     }
+    // The broadcast memory looks for a service's rows under these two alone.
+    assert!(SERVICES.iter().all(|(_, _, names)| names.len() <= 2));
 }
 
 /// Every recorded answer: the sweep's and those above.

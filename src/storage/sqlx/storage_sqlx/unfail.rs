@@ -72,7 +72,9 @@ impl StorageSqlx {
         accepted_counts: bool,
     ) -> Option<String> {
         use crate::services::broadcast_memory::{is_global_provider, BroadcastStatus};
+        use crate::storage::sent::memory_name;
         use crate::storage::sqlx::held_receipts::REPLACED_BLOCK;
+        let refusing = refusing.map(memory_name);
         let records = match self
             .broadcast_records(None, std::slice::from_ref(&txid.to_string()))
             .await

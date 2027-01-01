@@ -30,6 +30,8 @@ mod monitor_events;
 mod offers;
 #[cfg(test)]
 pub(in crate::storage::sqlx) use offers::Met;
+#[cfg(test)]
+mod one_name_tests;
 mod output_selection;
 mod outputs;
 mod pass_roots;

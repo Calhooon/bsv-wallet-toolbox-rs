@@ -4,7 +4,7 @@
 //! See [`crate::services::broadcast_memory`] for what the memory is for, the
 //! status ladder and how `Services::post_beef` uses it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
@@ -15,11 +15,12 @@ use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{
     ladder_step, refuse_kept_name, BroadcastMemory, BroadcastSeenRecord, BroadcastStatus,
     LadderStep, BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_HANDED,
-    BROADCAST_STATUS_REJECTED,
+    BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_SEEN,
 };
 
 use super::one_wallet::OneWallet;
 use super::storage_sqlx::StorageSqlx;
+use crate::storage::sent::{memory_name, result_name};
 use crate::storage::sqlx::stored_rows::get;
 
 /// Migration `002_broadcast_seen` (additive, idempotent).
@@ -36,9 +37,10 @@ pub(crate) fn latest_word_condition(provider_expr: &str) -> String {
     format!("{provider_expr} NOT GLOB '{KEPT_WORD}*'")
 }
 
-/// The service whose word the row under `provider` is.
+/// The service whose word the row under `provider` is, by its one name in the
+/// memory ([`memory_name`]).
 pub(crate) fn service_of(provider: &str) -> &str {
-    provider.strip_prefix(KEPT_WORD).unwrap_or(provider)
+    memory_name(provider.strip_prefix(KEPT_WORD).unwrap_or(provider))
 }
 
 /// SQLite's default host-parameter cap is 32766 (999 before 3.32); `IN`
@@ -213,8 +215,14 @@ async fn keep_word_on(conn: &mut SqliteConnection, txid: &str, provider: &str) -
 }
 
 /// Apply one ladder record on an open connection (inside the caller's
-/// transaction). The internalize path records a mined proof through it. A
-/// `provider` that reads as a kept word ([`KEPT_WORD`]) is refused: its row
+/// transaction). The internalize path records a mined proof through it.
+///
+/// A SERVICE IS WRITTEN UNDER ITS ONE NAME ([`memory_name`]), whichever of its
+/// names `provider` is. The word it is met with is what all its rows say
+/// ([`one_word_a_service`]); a row an earlier build wrote under another name
+/// stays as it is.
+///
+/// A `provider` that reads as a kept word ([`KEPT_WORD`]) is refused: its row
 /// would be hidden from every reader of the latest word.
 pub(crate) async fn record_broadcast_status_on(
     conn: &mut SqliteConnection,
@@ -223,65 +231,172 @@ pub(crate) async fn record_broadcast_status_on(
     status: &str,
 ) -> Result<()> {
     refuse_kept_name(provider)?;
-    if status == BROADCAST_STATUS_HANDED {
-        // Off the ladder: a row of its own where there is none, a refresh
-        // of a `handed` row, every other row left as it is.
-        sqlx::query(
-            "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
-             VALUES (?, ?, 'handed', CURRENT_TIMESTAMP) \
-             ON CONFLICT(txid, provider) DO UPDATE SET \
-             seen_at = CURRENT_TIMESTAMP WHERE broadcast_seen.status = 'handed'",
-        )
-        .bind(txid)
-        .bind(provider)
-        .execute(&mut *conn)
-        .await?;
-        return Ok(());
-    }
-    let incoming = BroadcastStatus::parse(status)
-        .ok_or_else(|| Error::InvalidArgument(format!("unknown broadcast status '{}'", status)))?;
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT status FROM broadcast_seen WHERE txid = ? AND provider = ?")
-            .bind(txid)
-            .bind(provider)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let existing = existing.and_then(|(s,)| BroadcastStatus::parse(&s));
-    let step = ladder_step(existing, incoming);
-    let heard_before = matches!(existing, Some(BroadcastStatus::Seen));
-    if heard_before && step != LadderStep::Keep {
-        super::held_receipts::keep_first_node_word_on(conn, txid).await?;
-    }
-    match step {
-        LadderStep::Keep => {}
-        LadderStep::Refresh => {
-            sqlx::query(
-                "UPDATE broadcast_seen SET seen_at = CURRENT_TIMESTAMP \
-                 WHERE txid = ? AND provider = ?",
-            )
-            .bind(txid)
-            .bind(provider)
-            .execute(&mut *conn)
-            .await?;
+    let service = memory_name(provider);
+    let rows = rows_of_service_on(conn, txid, service).await?;
+    let own = rows.iter().find(|row| row.provider == service);
+    let own = own.and_then(BroadcastSeenRecord::ladder_status);
+    let heard_before = rows.iter().any(|row| row.status == BROADCAST_STATUS_SEEN);
+    let existing = one_word_a_service(rows).pop();
+    let word = if status == BROADCAST_STATUS_HANDED {
+        // Off the ladder: a row of its own where the service has none, a
+        // refresh of a `handed` one, every other left as it is.
+        if existing.is_some_and(|word| word.status != BROADCAST_STATUS_HANDED) {
+            return Ok(());
         }
-        LadderStep::Set(status) => {
-            if status.is_negative() && existing.is_some_and(BroadcastStatus::says_it_is_held) {
-                keep_word_on(conn, txid, provider).await?;
-            }
-            sqlx::query(
-                "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP) \
-                 ON CONFLICT(txid, provider) DO UPDATE SET \
-                 status = excluded.status, seen_at = CURRENT_TIMESTAMP",
-            )
-            .bind(txid)
-            .bind(provider)
-            .bind(status.as_str())
-            .execute(&mut *conn)
-            .await?;
+        BROADCAST_STATUS_HANDED
+    } else {
+        let incoming = BroadcastStatus::parse(status).ok_or_else(|| {
+            Error::InvalidArgument(format!("unknown broadcast status '{}'", status))
+        })?;
+        let existing = existing.and_then(|word| word.ladder_status());
+        if ladder_step(existing, incoming) == LadderStep::Keep {
+            return Ok(());
         }
-    }
+        if heard_before {
+            super::held_receipts::keep_first_node_word_on(conn, txid).await?;
+        }
+        if incoming.is_negative() && own.is_some_and(BroadcastStatus::says_it_is_held) {
+            keep_word_on(conn, txid, service).await?;
+        }
+        incoming.as_str()
+    };
+    sqlx::query(
+        "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+         VALUES (?, ?, ?, CURRENT_TIMESTAMP) \
+         ON CONFLICT(txid, provider) DO UPDATE SET \
+         status = excluded.status, seen_at = CURRENT_TIMESTAMP",
+    )
+    .bind(txid)
+    .bind(service)
+    .bind(word)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
+}
+
+/// The rows of `txid` that `service`, by its one name, was heard in, under
+/// either of its names. Every take asks it: its text is fixed, and it finds the
+/// few rows of the transaction by the index.
+async fn rows_of_service_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    service: &str,
+) -> Result<Vec<BroadcastSeenRecord>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT provider, status, CAST(seen_at AS TEXT) FROM broadcast_seen \
+         WHERE txid = ?1 AND +provider IN (?2, ?3)",
+    )
+    .bind(txid)
+    .bind(service)
+    .bind(result_name(service))
+    .fetch_all(&mut *conn)
+    .await?;
+    let rows = rows.into_iter().map(|(provider, status, seen_at)| {
+        let seen_at = parse_db_timestamp(&seen_at);
+        BroadcastSeenRecord {
+            txid: txid.to_string(),
+            provider,
+            status,
+            seen_at,
+        }
+    });
+    Ok(rows.collect())
+}
+
+/// The rows of `txids` under each of `providers`, or under every one where it is
+/// `None`: the latest word of each name, never a kept one ([`KEPT_WORD`]).
+async fn rows_on(
+    conn: &mut SqliteConnection,
+    providers: Option<&[&str]>,
+    txids: &[&str],
+) -> Result<Vec<BroadcastSeenRecord>> {
+    let places = |n: usize| vec!["?"; n].join(", ");
+    let of = match providers {
+        Some(providers) => format!("provider IN ({})", places(providers.len())),
+        None => latest_word_condition("provider"),
+    };
+    let mut out = Vec::new();
+    for chunk in txids.chunks(IN_CHUNK) {
+        let sql = format!(
+            "SELECT txid, provider, status, CAST(seen_at AS TEXT) AS seen_at \
+             FROM broadcast_seen WHERE {of} AND txid IN ({})",
+            places(chunk.len())
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for bind in providers.into_iter().flatten().chain(chunk) {
+            query = query.bind(*bind);
+        }
+        for row in query.fetch_all(&mut *conn).await? {
+            let seen_at: String = get(&row, "seen_at")?;
+            out.push(BroadcastSeenRecord {
+                txid: get(&row, "txid")?,
+                provider: get(&row, "provider")?,
+                status: get(&row, "status")?,
+                seen_at: parse_db_timestamp(&seen_at),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// ONE WORD A SERVICE: `records`, each under the one name its service has in
+/// the memory ([`memory_name`]). An earlier build kept the words of one service
+/// under two names. Such rows are read as one: in the order they were heard,
+/// through the ladder, as if each had been written over the one before. Of two
+/// heard in one second a negative one is the later, so a send leaves out
+/// nothing on the other.
+///
+/// A row does not say that its word was heard again and left as it was
+/// ([`LadderStep::Keep`]), so a repeated `unknown` or `rejected` counts from
+/// the first.
+pub(crate) fn one_word_a_service(records: Vec<BroadcastSeenRecord>) -> Vec<BroadcastSeenRecord> {
+    if records
+        .iter()
+        .all(|r| memory_name(&r.provider) == r.provider)
+    {
+        return records;
+    }
+    let mut services: BTreeMap<(String, String), Vec<BroadcastSeenRecord>> = BTreeMap::new();
+    for record in records {
+        let service = memory_name(&record.provider).to_string();
+        let rows = services.entry((record.txid.clone(), service));
+        rows.or_default().push(record);
+    }
+    let words = services.into_iter().filter_map(|((_, service), rows)| {
+        let word = latest_word(rows)?;
+        Some(BroadcastSeenRecord {
+            provider: service,
+            ..word
+        })
+    });
+    words.collect()
+}
+
+/// What `rows`, one service's words of one transaction, come to
+/// ([`one_word_a_service`]). A word off the ladder gives way to every one on it.
+fn latest_word(mut rows: Vec<BroadcastSeenRecord>) -> Option<BroadcastSeenRecord> {
+    rows.sort_by_key(|row| {
+        let said = row.ladder_status();
+        let negative = said.is_some_and(BroadcastStatus::is_negative);
+        (said.is_some(), row.seen_at, negative, said)
+    });
+    rows.into_iter().reduce(|word, row| {
+        let said = row.ladder_status();
+        let step = said.map(|said| ladder_step(word.ladder_status(), said));
+        if matches!(step, Some(LadderStep::Keep)) {
+            word
+        } else {
+            row
+        }
+    })
+}
+
+/// The latest word of each service about each of `txids`, one a service.
+pub(crate) async fn latest_words_on(
+    conn: &mut SqliteConnection,
+    txids: &[&str],
+) -> Result<Vec<BroadcastSeenRecord>> {
+    Ok(one_word_a_service(rows_on(conn, None, txids).await?))
 }
 
 /// THE PAYMENTS `txids` HAVE ENDED, on the write that ends them: no row says any
@@ -463,60 +578,31 @@ impl SqlxBroadcastMemory {
         Ok(tables == 2)
     }
 
-    /// Every row of `txids` recorded under `provider` (plus the network
-    /// rows), or under anyone when `provider` is `None`: the latest word of
-    /// each, never a kept one ([`KEPT_WORD`]).
+    /// The latest word of each service about `txids`, one a service: of
+    /// `provider`, by any of its names, and of the network, or of everyone when
+    /// it is `None`.
     pub(super) async fn records_on(
         &self,
         conn: &mut SqliteConnection,
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
-        let mut out = Vec::new();
-        if txids.is_empty() {
-            return Ok(out);
+        if txids.is_empty() || !self.has_schema_on(conn).await? {
+            return Ok(Vec::new());
         }
-        if !self.has_schema_on(conn).await? {
-            return Ok(out);
-        }
-
-        let latest = latest_word_condition("provider");
-        for chunk in txids.chunks(IN_CHUNK) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = match provider {
-                Some(_) => format!(
-                    "SELECT txid, provider, status, CAST(seen_at AS TEXT) AS seen_at \
-                     FROM broadcast_seen WHERE provider IN (?, ?, ?) AND txid IN ({})",
-                    placeholders
-                ),
-                None => format!(
-                    "SELECT txid, provider, status, CAST(seen_at AS TEXT) AS seen_at \
-                     FROM broadcast_seen WHERE {latest} AND txid IN ({})",
-                    placeholders
-                ),
-            };
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-            if let Some(provider) = provider {
-                query = query
-                    .bind(provider)
-                    .bind(BROADCAST_PROVIDER_NETWORK)
-                    .bind(BROADCAST_PROVIDER_CHAIN);
-            }
-            for txid in chunk {
-                query = query.bind(txid);
-            }
-            for row in query.fetch_all(&mut *conn).await? {
-                let seen_at: String = get(&row, "seen_at")?;
-                out.push(BroadcastSeenRecord {
-                    txid: get(&row, "txid")?,
-                    provider: get(&row, "provider")?,
-                    status: get(&row, "status")?,
-                    seen_at: parse_db_timestamp(&seen_at),
-                });
-            }
-        }
-
-        Ok(out)
+        let txids: Vec<&str> = txids.iter().map(String::as_str).collect();
+        let Some(provider) = provider else {
+            return latest_words_on(conn, &txids).await;
+        };
+        let names = [
+            memory_name(provider),
+            result_name(provider),
+            BROADCAST_PROVIDER_NETWORK,
+            BROADCAST_PROVIDER_CHAIN,
+        ];
+        Ok(one_word_a_service(
+            rows_on(conn, Some(&names), &txids).await?,
+        ))
     }
 
     /// The words by which services had `txid` end, as in the write that ends a
@@ -1335,7 +1421,7 @@ mod tests {
         assert_eq!(said.join(", "), HELD_WORDS);
         // The record of an end keeps each service's latest word.
         let end = include_str!("end_record.rs");
-        assert!(end.contains(&latest_word_condition("s.provider")));
+        assert!(end.contains("latest_words_on(conn, "));
 
         let storage = migrated_in_memory().await;
         let txid = "ae".repeat(32);

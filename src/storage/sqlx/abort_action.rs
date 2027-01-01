@@ -561,16 +561,27 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
 /// or that records it handed to a broadcaster in a post the broadcaster
 /// took: the bytes left the wallet, so the abort is refused as it is for
 /// an acceptance. The row is read here as "may have left", never as a take.
-/// A word kept from before the broadcaster's latest one is read as it was.
+/// A word kept from before the broadcaster's latest one is read as it was. Of
+/// one broadcaster's rows, the word that says the most.
 async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
-    let memory: Option<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let memory: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT provider, status FROM broadcast_seen \
-         WHERE txid = ? AND status IN ({HELD_WORDS}, 'handed') LIMIT 1"
+         WHERE txid = ? AND status IN ({HELD_WORDS}, 'handed')"
     )))
     .bind(txid)
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(memory.map(|(provider, status)| format!("{} recorded '{status}'", service_of(&provider))))
+    let Some(service) = memory.first().map(|(provider, _)| service_of(provider)) else {
+        return Ok(None);
+    };
+    let said = |word: &&str| {
+        let mut rows = memory.iter();
+        rows.any(|(provider, status)| status == word && service_of(provider) == service)
+    };
+    let most = ["mined", "seen", "accepted", "handed"]
+        .into_iter()
+        .find(said);
+    Ok(most.map(|word| format!("{service} recorded '{word}'")))
 }
 
 /// A stored merkle proof for the transaction.
