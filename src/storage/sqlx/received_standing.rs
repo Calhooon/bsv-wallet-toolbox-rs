@@ -2,22 +2,28 @@
 //! and every one that stands. Which action may spend its coin, and why not, is
 //! `received_rule.rs`' answer, asked in the same statement. The change the
 //! store withholds (`contested_change.rs`) is read ahead of it, as a listing
-//! has it. They read only.
+//! has it. Beside each payment is the wallet's own change that waits for it, by
+//! the walk the rule itself makes. They read only.
 //!
 //! The bound values are written `+?`: SQLite plans `= ?` by the value bound
 //! and compiles the statement again at every call, which here costs more than
 //! the read.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::beaten::beaten_condition;
 use super::contested_change::{leaving_out, withheld_of, Makers, ANY_RECORD};
 use super::held_receipts::{checked_proof_condition, node_condition, take_of, RECEIVED_TAKE_KEY};
-use super::received_rule::{spend_columns, spends_of};
+use super::received_rule::{
+    keeps_change_waiting, own_change_built_on_received, spend_columns, spends_of, waits_on,
+};
 use super::storage_sqlx::{listed_coin, Withheld};
 use super::stored_rows::{fits, get, Unreadable};
 use crate::storage::{
-    ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord,
+    ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait, ReceivedWord,
+    WaitingChange,
 };
 use crate::Result;
 
@@ -122,7 +128,8 @@ pub(super) async fn standing_on(
 
 /// The user's received payments that have not ended, the oldest first. The
 /// amount is of the coins a listing counts ([`listed_coin`]) that are not
-/// withheld (`contested_change.rs`).
+/// withheld (`contested_change.rs`). Two statements, so the caller reads in one
+/// transaction; the second only where change built on one of them can wait.
 pub(super) async fn payments_on(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -132,12 +139,13 @@ pub(super) async fn payments_on(
     let sql = format!(
         "SELECT t.txid, \
            (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
-            WHERE o.transaction_id = t.transaction_id AND {} {not_withheld}) AS satoshis, {} \
+            WHERE o.transaction_id = t.transaction_id AND {} {not_withheld}) AS satoshis, {} AS lost, {} \
          FROM transactions t \
          WHERE t.user_id = +? AND t.is_outgoing = 0 AND t.status <> 'failed' \
            AND t.txid IS NOT NULL \
          ORDER BY t.transaction_id",
         listed_coin(),
+        keeps_change_waiting(),
         columns(&withheld.makers)
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -145,14 +153,80 @@ pub(super) async fn payments_on(
         .fetch_all(&mut *conn)
         .await?;
     let mut left = Unreadable::default();
-    let payments = left.each(&rows, |row| {
+    let read = left.each(&rows, |row| {
         let txid: String = get(row, "txid")?;
-        Ok(ReceivedPayment {
+        let why = waits_on(get(row, "lost")?, take_of(get(row, "least")?));
+        let payment = ReceivedPayment {
             satoshis: fits(&txid, "satoshis", get(row, "satoshis")?)?,
             standing: standing_of(row)?,
             txid,
-        })
+            change: Vec::new(),
+        };
+        Ok((payment, why))
     })?;
     left.warn();
+    // Why change built on each of them waits, by its txid in small letters.
+    let waiting = read
+        .iter()
+        .filter_map(|(payment, why)| Some((payment.txid.to_lowercase(), (*why)?)));
+    let waits: HashMap<String, ReceivedWait> = waiting.collect();
+    let mut payments: Vec<ReceivedPayment> = read.into_iter().map(|(payment, _)| payment).collect();
+    if !waits.is_empty() {
+        let change = change_waiting_on(conn, user_id, &not_withheld, &waits).await?;
+        for payment in &mut payments {
+            let of_it = change.get(&payment.txid.to_lowercase());
+            payment.change = of_it.cloned().unwrap_or_default();
+        }
+    }
     Ok(payments)
+}
+
+/// The wallet's own change that is built on each of the payments `waits` names,
+/// by the payment's txid: from each transaction that made some, back over what
+/// it spends, each looked at once.
+async fn change_waiting_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    not_withheld: &str,
+    waits: &HashMap<String, ReceivedWait>,
+) -> Result<HashMap<String, Vec<WaitingChange>>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(own_change_built_on_received(
+        not_withheld,
+    )))
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut sources: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut made: BTreeMap<&str, u64> = BTreeMap::new();
+    for row in &rows {
+        let txid: &str = get(row, "txid")?;
+        sources.entry(txid).or_default().push(get(row, "source")?);
+        let satoshis = fits(txid, "satoshis", get::<i64>(row, "satoshis")?)?;
+        if satoshis > 0 {
+            made.insert(txid, satoshis);
+        }
+    }
+    let mut change: HashMap<String, Vec<WaitingChange>> = HashMap::new();
+    for (txid, satoshis) in made {
+        let mut under = BTreeSet::new();
+        let mut next = vec![txid];
+        while let Some(at) = next.pop() {
+            for source in sources.get(at).into_iter().flatten() {
+                if under.insert(*source) {
+                    next.push(source);
+                }
+            }
+        }
+        for payment in under {
+            if let Some(why) = waits.get(payment) {
+                let of_it = change.entry(payment.to_string()).or_default();
+                of_it.push(WaitingChange {
+                    txid: txid.to_string(),
+                    satoshis,
+                    waits: *why,
+                });
+            }
+        }
+    }
+    Ok(change)
 }

@@ -88,7 +88,7 @@ pub(crate) use in_flight::{Own, PostsInFlight};
 pub(crate) use received::Sends;
 pub use received::{
     ReceivedAnswer, ReceivedPayment, ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake,
-    ReceivedWait, ReceivedWord,
+    ReceivedWait, ReceivedWord, WaitingChange,
 };
 pub use sent::{
     HeardKind, HeardWord, SentBecause, SentEnd, SentEndCause, SentMay, SentStanding, SentState,

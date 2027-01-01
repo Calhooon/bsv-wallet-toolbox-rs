@@ -164,6 +164,31 @@ pub struct ReceivedPayment {
     pub satoshis: u64,
     /// Where it stands.
     pub standing: ReceivedStanding,
+    /// The wallet's own change that waits for it: made by an action that is
+    /// built on this payment, at any depth, listed and in the balance, and
+    /// passed over by the wallet's own pick for an action that names no rule.
+    /// None of a payment whose own proof is checked. Change built on several
+    /// payments is beside each one it waits for, so the amounts of two
+    /// payments are not to be added up.
+    #[serde(default)]
+    pub change: Vec<WaitingChange>,
+}
+
+/// Change of the wallet's own that waits for a received payment
+/// ([`ReceivedPayment::change`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WaitingChange {
+    /// The transaction that made it.
+    pub txid: String,
+    /// The amount of it that waits.
+    pub satoshis: u64,
+    /// Why: [`ReceivedWait::Setting`], until the payment's proof is checked,
+    /// which an action that names the rule for every payment the change waits
+    /// for does not wait for; or [`ReceivedWait::BuiltOnLost`], for every
+    /// action, where the payment is beaten or no node holds it.
+    pub waits: ReceivedWait,
 }
 
 impl ReceivedStanding {

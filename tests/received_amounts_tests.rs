@@ -25,8 +25,14 @@ use common::{
     args, derived_key, other_lock, p2pkh_bytes, paying_out, payment, proven_beef_paying, World,
     ORIGIN, RULE,
 };
-use roads::{insertion, Did, Road, KEPT};
+use roads::{insertion, over_an_unproven_parent, Did, Road, KEPT, OUT};
 use scenes::{BYTES, NODE};
+
+const SETTINGS: [ReceivedTake; 3] = [
+    ReceivedTake::Node,
+    ReceivedTake::NodeCounted,
+    ReceivedTake::CheckedProof,
+];
 
 /// The coin of [`two_coins`] that is managed change, and the one kept in
 /// [`KEPT`].
@@ -92,9 +98,14 @@ impl World {
 
     /// What `received_payments` says of the payment.
     async fn read(&self) -> ReceivedPayment {
+        self.read_of(&self.paid.txid).await
+    }
+
+    /// The same of the payment `txid`.
+    async fn read_of(&self, txid: &str) -> ReceivedPayment {
         let auth = self.auth().await;
         let all = self.store().received_payments(&auth).await.unwrap();
-        let mut of_it = all.into_iter().filter(|p| p.txid == self.paid.txid);
+        let mut of_it = all.into_iter().filter(|p| p.txid == txid);
         of_it.next().expect("the payment")
     }
 
@@ -108,15 +119,18 @@ impl World {
         assert!(done.unwrap().relinquished);
     }
 
-    /// An action, sent and taken, that spends the managed coin of `txid` under
-    /// the label; its txid, and the amount of its change.
-    async fn builds_on(&self, txid: &str) -> (String, u64) {
-        let coin = [self.coin_of(txid, Road::MustSpend).await.0];
+    /// An action, sent and taken, that spends the managed coin of each of `of`
+    /// under the label; its txid, and the amount of its change.
+    async fn builds_on(&self, of: &[&str]) -> (String, u64) {
+        let mut coins = Vec::new();
+        for txid in of {
+            coins.push(self.coin_of(txid, Road::MustSpend).await.0);
+        }
         let mut args = paying_out(500, &[RULE]);
         args.options.as_mut().unwrap().no_send = Some(false);
         let made = self
             .wallet
-            .create_action_offering(args, Some(ORIGIN), &coin, &coin);
+            .create_action_offering(args, Some(ORIGIN), &coins, &coins);
         let made = made.await.unwrap().txid.unwrap().to_string();
         let taken = BroadcastOutcome::Success;
         let write = self
@@ -127,6 +141,30 @@ impl World {
         assert!(change > 0);
         (made, change)
     }
+
+    /// An action under `labels` that the wallet's own pick pays for, the one
+    /// coin of the wallet being its own change.
+    async fn picks_change(&self, labels: &[&str]) -> Did {
+        let args = paying_out(OUT, labels);
+        let made = self.wallet.create_action(args, Some(ORIGIN)).await;
+        match made.map_err(|e| e.to_string()) {
+            Ok(_) => {
+                let (spends, labelled) = self.last_action().await;
+                assert_eq!(spends.len(), 1);
+                Did::Spent { labelled }
+            }
+            Err(e) if e.starts_with("Insufficient funds") => Did::NotOffered,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// The change beside `payment`: who made it, its amount and why it waits.
+fn waiting(payment: &ReceivedPayment) -> Vec<(String, u64, ReceivedWait)> {
+    let change = payment.change.iter();
+    change
+        .map(|c| (c.txid.clone(), c.satoshis, c.waits))
+        .collect()
 }
 
 /// A relinquished coin is in no basket, so in no listing, in no pick and not
@@ -186,11 +224,7 @@ async fn no_coin_of_a_payment_held_back_is_in_the_amount() {
 /// gives.
 #[tokio::test]
 async fn the_read_answers_as_each_allocator_does_before_the_payment_is_counted() {
-    for least in [
-        ReceivedTake::Node,
-        ReceivedTake::NodeCounted,
-        ReceivedTake::CheckedProof,
-    ] {
+    for least in SETTINGS {
         for status in ["sending", "nosend"] {
             let name = format!("{least:?} {status}");
             let w = World::asking(&[BYTES], &["unknown"], least).await;
@@ -232,20 +266,92 @@ async fn the_read_answers_as_each_allocator_does_before_the_payment_is_counted()
     }
 }
 
-/// Change built on a payment below its proof is listed and offered to no plain
-/// action at the two stricter settings; the read says nothing of it.
+/// Change built on a payment below its proof is listed, and beside that
+/// payment in the read with why it waits: at the two stricter settings, where
+/// no plain action is given it, until the payment's proof is checked. At the
+/// default it is any coin, and the read has none.
 #[tokio::test]
-async fn no_read_says_why_the_wallets_own_change_waits_as_recorded() {
-    for least in [ReceivedTake::NodeCounted, ReceivedTake::CheckedProof] {
+async fn the_wallets_own_change_is_beside_the_payment_it_waits_for() {
+    for least in SETTINGS {
         let w = World::asking(&[NODE], &["unknown"], least).await;
         w.presented().await;
-        let (change, worth) = w.builds_on(&w.paid.txid).await;
-        assert!(worth > 1_500, "{least:?}: it would cover an action");
-        assert_eq!(w.does(Road::Pick, &[]).await, Did::NotOffered, "{least:?}");
+        let (change, worth) = w.builds_on(&[&w.paid.txid]).await;
+        let deeper = w.builds_on(&[&change]).await;
+        assert!(deeper.1 < worth && deeper.1 > OUT, "{least:?}");
 
         let read = w.read().await;
         assert_eq!(read.satoshis, 0, "{least:?}");
-        let said = format!("{read:?}");
-        assert!(!said.contains(&change), "{least:?}: {said}");
+        let plain = if least == ReceivedTake::Node {
+            assert_eq!(waiting(&read), [], "{least:?}");
+            Did::Spent { labelled: false }
+        } else {
+            let (txid, satoshis) = deeper;
+            let why = ReceivedWait::Setting;
+            assert_eq!(waiting(&read), [(txid, satoshis, why)], "{least:?}");
+            Did::NotOffered
+        };
+        assert_eq!(w.picks_change(&[]).await, plain, "{least:?}");
+
+        assert_eq!(w.presented_mined().await, "accepted");
+        assert_eq!(waiting(&w.read().await), [], "{least:?}: proven");
+        if least != ReceivedTake::Node {
+            let did = w.picks_change(&[]).await;
+            assert_eq!(did, Did::Spent { labelled: false }, "{least:?}");
+        }
+    }
+}
+
+/// Change built on two payments is beside each, and waits for the one that is
+/// left once the other's proof is checked. An action that names the rule is
+/// given it, and what is spent is beside none.
+#[tokio::test]
+async fn change_built_on_two_payments_is_beside_each_it_waits_for() {
+    for least in [ReceivedTake::NodeCounted, ReceivedTake::CheckedProof] {
+        let w = World::asking(&[NODE], &["unknown"], least).await;
+        w.presented().await;
+        let (args, other) = over_an_unproven_parent(&w.root);
+        let _ = w.wallet.internalize_action(args, Some(ORIGIN)).await;
+        let word = w.store().mark_transaction_seen_on_network_by(&other, "arc");
+        word.await.unwrap();
+        let (change, worth) = w.builds_on(&[&w.paid.txid, &other]).await;
+        let waits = [(change, worth, ReceivedWait::Setting)];
+        assert_eq!(waiting(&w.read().await), waits, "{least:?}");
+        assert_eq!(waiting(&w.read_of(&other).await), waits, "{least:?}");
+
+        assert_eq!(w.presented_mined().await, "accepted");
+        assert_eq!(waiting(&w.read().await), [], "{least:?}");
+        assert_eq!(waiting(&w.read_of(&other).await), waits, "{least:?}");
+        assert_eq!(w.picks_change(&[]).await, Did::NotOffered, "{least:?}");
+
+        let did = w.picks_change(&[RULE]).await;
+        assert_eq!(did, Did::Spent { labelled: true }, "{least:?}");
+        assert_eq!(waiting(&w.read_of(&other).await), [], "{least:?}: spent");
+    }
+}
+
+/// Change built on a payment that is held again, no node's word of it known,
+/// waits at every setting, for an action that names the rule too.
+#[tokio::test]
+async fn change_built_on_a_payment_no_node_holds_says_so_at_every_setting() {
+    for least in SETTINGS {
+        let w = World::asking(&[NODE], &["unknown"], least).await;
+        assert_eq!(w.presented_mined().await, "accepted");
+        for sql in [
+            "DELETE FROM proof_root_checks",
+            "DELETE FROM broadcast_seen",
+        ] {
+            w.run(sql).await;
+        }
+        let (change, worth) = w.builds_on(&[&w.paid.txid]).await;
+        assert_eq!(waiting(&w.read().await), [], "{least:?}: mined");
+        let taken = w.store().demote_stale_proof(&w.paid.txid).await;
+        assert!(taken.unwrap());
+
+        let waits = [(change, worth, ReceivedWait::BuiltOnLost)];
+        assert_eq!(waiting(&w.read().await), waits, "{least:?}");
+        for labels in [&[][..], &[RULE]] {
+            let did = w.picks_change(labels).await;
+            assert_eq!(did, Did::NotOffered, "{least:?} {labels:?}");
+        }
     }
 }
