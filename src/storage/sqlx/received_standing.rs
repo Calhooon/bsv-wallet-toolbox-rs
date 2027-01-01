@@ -94,6 +94,7 @@ fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
         },
         plain,
         named,
+        sending: get::<&str>(row, "status")? == "sending",
     })
 }
 

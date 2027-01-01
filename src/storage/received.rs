@@ -86,6 +86,11 @@ pub struct ReceivedStanding {
     /// `underReceivedRule`, or `underReceivedRule:<txid>` with this one's txid.
     /// The two are given the payment's own coin alike.
     pub named: ReceivedSpend,
+    /// Whether its row reads `sending`, which the store's public allocator
+    /// takes and the wallet's own pick passes over
+    /// ([`Self::allocator_waits`]).
+    #[serde(default)]
+    pub(crate) sending: bool,
 }
 
 /// May an action spend the coin of a received payment, and from which word:
@@ -114,7 +119,8 @@ pub enum ReceivedWait {
     Setting,
     /// It is held and not counted yet, which the wallet's own pick passes
     /// over; an action that names the coin may spend it
-    /// ([`ReceivedStanding::pick_waits`]).
+    /// ([`ReceivedStanding::pick_waits`],
+    /// [`ReceivedStanding::allocator_waits`]).
     NotCounted,
     /// It arrived over a transaction with no proof: for an action that does not
     /// name the rule for it, it waits for its own checked proof, whatever the
@@ -161,7 +167,8 @@ pub struct ReceivedPayment {
 }
 
 impl ReceivedStanding {
-    /// Why the wallet's own pick does not offer the coin to an action, one
+    /// Why the wallet's own pick does not offer the coin to an action (the
+    /// store's public allocator is [`Self::allocator_waits`]' to answer), one
     /// that names the rule for this payment ([`Self::named`]) or one that does
     /// not ([`Self::plain`]); `None`: it is offered. The
     /// pick takes only what is counted, so beside [`ReceivedSpend::waits`],
@@ -175,6 +182,18 @@ impl ReceivedStanding {
         };
         let held = self.state == ReceivedState::Held;
         spend.waits.or(held.then_some(ReceivedWait::NotCounted))
+    }
+
+    /// The same of the store's public allocator
+    /// (`StorageSqlx::allocate_change_input`, and its count), called with
+    /// `exclude_sending`; `None`: it gives the coin. Its signature names no
+    /// rule, so it is [`Self::plain`]'s answer. It takes a payment that is not
+    /// counted yet where its row reads `sending`, unless that is excluded: one
+    /// a node holds, until the write that counts it.
+    pub fn allocator_waits(&self, exclude_sending: bool) -> Option<ReceivedWait> {
+        let passed_over = self.state == ReceivedState::Held && (exclude_sending || !self.sending);
+        let not_counted = passed_over.then_some(ReceivedWait::NotCounted);
+        self.plain.waits.or(not_counted)
     }
 }
 

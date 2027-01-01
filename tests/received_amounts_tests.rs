@@ -23,7 +23,7 @@ use bsv_wallet_toolbox_rs::{
 };
 use common::{
     args, derived_key, other_lock, p2pkh_bytes, paying_out, payment, proven_beef_paying, World,
-    ORIGIN, RULE, WORTH,
+    ORIGIN, RULE,
 };
 use roads::{insertion, Did, Road, KEPT};
 use scenes::{BYTES, NODE};
@@ -179,30 +179,56 @@ async fn no_coin_of_a_payment_held_back_is_in_the_amount() {
     }
 }
 
-/// Between a node's word and the row's move the payment is `sending`: the
-/// wallet's own pick passes it over, and the store's public allocator gives it.
+/// Between a node's word and the write that counts the payment its row reads
+/// `sending`: the wallet's own pick passes it over, and the store's public
+/// allocator gives it, unless it is asked to leave those out. The read answers
+/// for each, at every setting, and of a row that reads `nosend`, which neither
+/// gives.
 #[tokio::test]
-async fn the_read_says_not_counted_of_a_coin_the_public_allocator_gives_as_recorded() {
-    for road in [Road::Pick, Road::Allocator] {
-        let w = World::new(&[BYTES], &["unknown"]).await;
-        assert_eq!(w.presented().await, "held");
-        let word = w.store().record_broadcast_seen(&w.paid.txid, "arc", "seen");
-        word.await.unwrap();
-        assert_eq!(w.words().await.0, "sending");
+async fn the_read_answers_as_each_allocator_does_before_the_payment_is_counted() {
+    for least in [
+        ReceivedTake::Node,
+        ReceivedTake::NodeCounted,
+        ReceivedTake::CheckedProof,
+    ] {
+        for status in ["sending", "nosend"] {
+            let name = format!("{least:?} {status}");
+            let w = World::asking(&[BYTES], &["unknown"], least).await;
+            assert_eq!(w.presented().await, "held");
+            let word = w.store().record_broadcast_seen(&w.paid.txid, "arc", "seen");
+            word.await.unwrap();
+            if status == "nosend" {
+                w.run("UPDATE transactions SET status = 'nosend'").await;
+            }
+            assert_eq!(w.words().await.0, status);
 
-        let read = w.read().await;
-        let stands = (read.standing.state, read.standing.word);
-        assert_eq!(stands, (ReceivedState::Held, ReceivedWord::Node));
-        assert_eq!(read.standing.plain.waits, None);
-        let why = read.standing.pick_waits(false);
-        assert_eq!(why, Some(ReceivedWait::NotCounted));
-        // In no listing yet: the amount is what one counts once it is taken.
-        assert_eq!((read.satoshis, w.listed(&w.paid.txid).await), (WORTH, 0));
-        let did = match road {
-            Road::Allocator => Did::Spent { labelled: true },
-            _ => Did::NotOffered,
-        };
-        assert_eq!(w.does(road, &[]).await, did);
+            let standing = w.read().await.standing;
+            let stands = (standing.state, standing.word);
+            assert_eq!(stands, (ReceivedState::Held, ReceivedWord::Node), "{name}");
+            let user = w.auth().await.user_id.unwrap();
+            let basket = w.store().find_or_create_default_basket(user).await.unwrap();
+            for exclude_sending in [false, true] {
+                let why = match (least, status) {
+                    (ReceivedTake::Node, "sending") if !exclude_sending => None,
+                    (ReceivedTake::Node, _) => Some(ReceivedWait::NotCounted),
+                    _ => Some(ReceivedWait::Setting),
+                };
+                let said = standing.allocator_waits(exclude_sending);
+                assert_eq!(said, why, "{name} {exclude_sending}");
+                let count = w
+                    .store()
+                    .count_change_inputs(user, basket.basket_id, exclude_sending);
+                let given = count.await.unwrap();
+                assert_eq!(given == 1, said.is_none(), "{name} {exclude_sending}");
+            }
+            assert!(standing.pick_waits(false).is_some(), "{name}");
+            assert_eq!(w.does(Road::Pick, &[]).await, Did::NotOffered, "{name}");
+            let did = match standing.allocator_waits(false) {
+                None => Did::Spent { labelled: true },
+                Some(_) => Did::NotOffered,
+            };
+            assert_eq!(w.does(Road::Allocator, &[]).await, did, "{name}");
+        }
     }
 }
 
