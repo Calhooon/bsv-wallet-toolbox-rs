@@ -200,7 +200,10 @@ pub(crate) async fn bytes_righted_on(
 }
 
 /// The transaction those bytes are ([`bytes_of_on`]).
-async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Transaction>> {
+pub(crate) async fn copy_of_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<Option<Transaction>> {
     let bytes = bytes_of_on(conn, txid, None).await?;
     Ok(bytes.and_then(|raw| transaction_of(txid, &raw)))
 }
