@@ -1,0 +1,221 @@
+//! WHAT `received_payments` SAYS OF THE COINS, beside what `listOutputs`
+//! counts of the payment over every basket and what each allocator gives: a
+//! coin that was relinquished, a payment whose coins are held back, one
+//! between a node's word and its row's move, and the wallet's own change built
+//! on one. Real SQLite, a mock broadcaster; nothing is sent.
+
+#![cfg(feature = "sqlite")]
+
+#[path = "common/received_word.rs"]
+mod common;
+#[path = "common/received_roads.rs"]
+mod roads;
+#[path = "common/received_scenes.rs"]
+mod scenes;
+
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::script::{LockingScript, UnlockingScript};
+use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::wallet::{ListOutputsArgs, Outpoint, RelinquishOutputArgs, WalletInterface};
+use bsv_wallet_toolbox_rs::{
+    BroadcastOutcome, MonitorStorage, ReceivedPayment, ReceivedState, ReceivedTake, ReceivedWait,
+    ReceivedWord, WalletStorageReader, WalletStorageWriter,
+};
+use common::{
+    args, derived_key, other_lock, p2pkh_bytes, paying_out, payment, proven_beef_paying, World,
+    ORIGIN, RULE, WORTH,
+};
+use roads::{insertion, Did, Road, KEPT};
+use scenes::{BYTES, NODE};
+
+/// The coin of [`two_coins`] that is managed change, and the one kept in
+/// [`KEPT`].
+const MANAGED: u64 = 4_000;
+const IN_A_BASKET: u64 = 300;
+
+/// A payment of two coins, managed change and one kept in a basket, over a
+/// proven parent whose coin anyone may spend.
+fn two_coins(w: &mut World) {
+    let anyone = LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap();
+    let (mined, coin) = proven_beef_paying(anyone);
+    let sender = PrivateKey::random().public_key();
+    let key = derived_key(&w.root, &sender, "cHJlZml4", "c3VmZml4");
+    let mut tx = Transaction::new();
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&coin).unwrap(), 0);
+    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+    tx.inputs_mut().push(input);
+    let managed = LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap();
+    for (satoshis, locking_script) in [(MANAGED, managed), (IN_A_BASKET, other_lock())] {
+        tx.outputs_mut().push(TransactionOutput {
+            satoshis: Some(satoshis),
+            locking_script,
+            change: false,
+        });
+    }
+    w.paid.txid = tx.id();
+    let mut beef = Beef::from_binary(&mined).unwrap();
+    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+    let id = bsv_rs::Txid::from_hex(&tx.id()).unwrap();
+    let mut kept = insertion();
+    kept.output_index = 1;
+    w.paid.unmined = args(
+        beef.to_binary_atomic(id).unwrap(),
+        payment(&sender, "cHJlZml4", "c3VmZml4"),
+    );
+    w.paid.unmined.outputs.push(kept);
+}
+
+impl World {
+    /// What `listOutputs` counts of `txid`, over every basket the wallet has.
+    async fn listed(&self, txid: &str) -> u64 {
+        let mut total = 0;
+        for basket in ["default", KEPT] {
+            let list = ListOutputsArgs {
+                basket: basket.to_string(),
+                tags: None,
+                tag_query_mode: None,
+                include: None,
+                include_custom_instructions: None,
+                include_tags: None,
+                include_labels: None,
+                limit: Some(100),
+                offset: None,
+                seek_permission: None,
+            };
+            let listed = self.wallet.list_outputs(list, Some(ORIGIN)).await.unwrap();
+            let of_it = listed.outputs.iter();
+            let of_it = of_it.filter(|o| o.outpoint.txid == txid);
+            total += of_it.map(|o| o.satoshis).sum::<u64>();
+        }
+        total
+    }
+
+    /// What `received_payments` says of the payment.
+    async fn read(&self) -> ReceivedPayment {
+        let auth = self.auth().await;
+        let all = self.store().received_payments(&auth).await.unwrap();
+        let mut of_it = all.into_iter().filter(|p| p.txid == self.paid.txid);
+        of_it.next().expect("the payment")
+    }
+
+    /// The coin `vout` of the payment is relinquished.
+    async fn relinquishes(&self, vout: u32, basket: &str) {
+        let args = RelinquishOutputArgs {
+            basket: basket.to_string(),
+            output: Outpoint::from_string(&format!("{}.{vout}", self.paid.txid)).unwrap(),
+        };
+        let done = self.wallet.relinquish_output(args, Some(ORIGIN)).await;
+        assert!(done.unwrap().relinquished);
+    }
+
+    /// An action, sent and taken, that spends the managed coin of `txid` under
+    /// the label; its txid, and the amount of its change.
+    async fn builds_on(&self, txid: &str) -> (String, u64) {
+        let coin = [self.coin_of(txid, Road::MustSpend).await.0];
+        let mut args = paying_out(500, &[RULE]);
+        args.options.as_mut().unwrap().no_send = Some(false);
+        let made = self
+            .wallet
+            .create_action_offering(args, Some(ORIGIN), &coin, &coin);
+        let made = made.await.unwrap().txid.unwrap().to_string();
+        let taken = BroadcastOutcome::Success;
+        let write = self
+            .store()
+            .update_transaction_status_after_broadcast(&made, &taken);
+        write.await.unwrap();
+        let change = self.listed(&made).await;
+        assert!(change > 0);
+        (made, change)
+    }
+}
+
+/// The amount has a relinquished coin; no listing and no pick does.
+#[tokio::test]
+async fn a_relinquished_coin_is_in_the_amount_as_recorded() {
+    let mut w = World::new(&[NODE], &["unknown"]).await;
+    two_coins(&mut w);
+    w.presented().await;
+    w.push().await;
+    let both = MANAGED + IN_A_BASKET;
+    let txid = w.paid.txid.clone();
+    assert_eq!(
+        (w.read().await.satoshis, w.listed(&txid).await),
+        (both, both)
+    );
+
+    w.relinquishes(1, KEPT).await;
+    let now = (w.read().await.satoshis, w.listed(&txid).await);
+    assert_eq!(now, (both, MANAGED));
+    w.relinquishes(0, "default").await;
+    let now = (w.read().await.satoshis, w.listed(&txid).await);
+    assert_eq!(now, (both, 0));
+    assert_eq!(w.does(Road::Pick, &[]).await, Did::NotOffered);
+    assert_eq!(w.does(Road::Allocator, &[]).await, Did::NotOffered);
+}
+
+/// A payment the store holds back is worth nothing in the read, as in the
+/// listing: its managed change and its coin in a basket both.
+#[tokio::test]
+async fn no_coin_of_a_payment_held_back_is_in_the_amount() {
+    let mut w = World::new(&[NODE], &["unknown"]).await;
+    two_coins(&mut w);
+    let rival = w.with_a_rival().await;
+    let first = w
+        .store()
+        .mark_transaction_seen_on_network_by(&rival.txid, "arc");
+    first.await.unwrap();
+    assert_eq!(w.presented().await, "held");
+    w.push().await;
+
+    let read = w.read().await;
+    assert_eq!(read.standing.plain.waits, Some(ReceivedWait::Withheld));
+    assert_eq!((read.satoshis, w.listed(&w.paid.txid).await), (0, 0));
+    for road in [Road::Pick, Road::Allocator] {
+        assert_eq!(w.does(road, &[]).await, Did::NotOffered, "{road:?}");
+    }
+}
+
+/// Between a node's word and the row's move the payment is `sending`: the
+/// wallet's own pick passes it over, and the store's public allocator gives it.
+#[tokio::test]
+async fn the_read_says_not_counted_of_a_coin_the_public_allocator_gives_as_recorded() {
+    for road in [Road::Pick, Road::Allocator] {
+        let w = World::new(&[BYTES], &["unknown"]).await;
+        assert_eq!(w.presented().await, "held");
+        let word = w.store().record_broadcast_seen(&w.paid.txid, "arc", "seen");
+        word.await.unwrap();
+        assert_eq!(w.words().await.0, "sending");
+
+        let read = w.read().await;
+        let stands = (read.standing.state, read.standing.word);
+        assert_eq!(stands, (ReceivedState::Held, ReceivedWord::Node));
+        assert_eq!(read.standing.plain.waits, None);
+        let why = read.standing.pick_waits(false);
+        assert_eq!(why, Some(ReceivedWait::NotCounted));
+        // In no listing yet: the amount is what one counts once it is taken.
+        assert_eq!((read.satoshis, w.listed(&w.paid.txid).await), (WORTH, 0));
+        let did = match road {
+            Road::Allocator => Did::Spent { labelled: true },
+            _ => Did::NotOffered,
+        };
+        assert_eq!(w.does(road, &[]).await, did);
+    }
+}
+
+/// Change built on a payment below its proof is listed and offered to no plain
+/// action at the two stricter settings; the read says nothing of it.
+#[tokio::test]
+async fn no_read_says_why_the_wallets_own_change_waits_as_recorded() {
+    for least in [ReceivedTake::NodeCounted, ReceivedTake::CheckedProof] {
+        let w = World::asking(&[NODE], &["unknown"], least).await;
+        w.presented().await;
+        let (change, worth) = w.builds_on(&w.paid.txid).await;
+        assert!(worth > 1_500, "{least:?}: it would cover an action");
+        assert_eq!(w.does(Road::Pick, &[]).await, Did::NotOffered, "{least:?}");
+
+        let read = w.read().await;
+        assert_eq!(read.satoshis, 0, "{least:?}");
+        let said = format!("{read:?}");
+        assert!(!said.contains(&change), "{least:?}: {said}");
+    }
+}
