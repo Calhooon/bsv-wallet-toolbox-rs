@@ -1853,14 +1853,17 @@ async fn held_proof_link(
     txid: Option<&str>,
     raw_tx: Option<&[u8]>,
 ) -> Result<ProofLink> {
-    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
+    // The row's own bytes are every copy that hashes: the store is asked for one
+    // only where the row brought none.
+    let proves = match (raw_tx, txid) {
+        (Some(raw), _) => crate::proof_leaf::path_can_prove(raw),
+        (None, Some(txid)) => super::storage_sqlx::hashing_copy_on(&mut *conn, txid, None)
+            .await?
+            .is_none_or(|copy| crate::proof_leaf::path_can_prove(&copy.raw_tx)),
+        (None, None) => true,
+    };
+    if !proves {
         return Ok(ProofLink::NotHeld);
-    }
-    if let Some(txid) = txid {
-        let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, raw_tx).await?;
-        if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
-            return Ok(ProofLink::NotHeld);
-        }
     }
     if !named {
         return Ok(ProofLink::Held(None));

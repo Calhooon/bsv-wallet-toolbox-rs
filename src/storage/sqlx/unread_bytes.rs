@@ -205,7 +205,11 @@ pub(crate) async fn copy_of_on(
     txid: &str,
 ) -> Result<Option<Transaction>> {
     let bytes = bytes_of_on(conn, txid, None).await?;
-    Ok(bytes.and_then(|raw| transaction_of(txid, &raw)))
+    // They hash to the txid: read as they stand, or not at all.
+    Ok(bytes.and_then(|raw| {
+        let tx = Transaction::from_binary(&raw).ok()?;
+        (tx.to_binary() == raw).then_some(tx)
+    }))
 }
 
 /// The transactions noted as unreadable that a row holds whole now.
