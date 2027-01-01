@@ -192,13 +192,13 @@ async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
 }
 
 /// A coin of the ended P, spent by C, whose `vout` is no whole number: the
-/// opening writes the records of C and none of this coin, but the first where
-/// both of P's are such. So every opening asks for the write lock again, and
-/// none names the coin.
+/// opening writes the records of C, of which one names such a coin where both
+/// of P's are such. The coin that no record names is named once by each
+/// opening, and none asks for the write lock for it.
 #[tokio::test]
-async fn an_opening_that_meets_a_coin_with_no_whole_number() {
+async fn an_opening_leaves_a_coin_with_no_whole_number_and_names_it() {
     let (heard, _guard) = warnings::Warnings::heard();
-    for (coins, recorded) in [("3", "4"), ("4", "3"), ("3, 4", "3")] {
+    for (coins, recorded, left) in [("3", "4", "3"), ("4", "3", "4"), ("3, 4", "3", "4")] {
         for vout in ["'x' || output_id", "0.5 + output_id"] {
             for by in [By::MakeAvailable, By::Migrate] {
                 let scene = format!("the coins {coins} at {vout}, by {by:?}");
@@ -206,23 +206,55 @@ async fn an_opening_that_meets_a_coin_with_no_whole_number() {
                 let damage =
                     format!("UPDATE outputs SET vout = {vout} WHERE output_id IN ({coins})");
                 change(&file, &damage).await;
-                heard.with("");
-                for again in [false, true] {
-                    let store = opened(&file, by).await.unwrap();
-                    assert_eq!(heard.with(NOT_RECORDED), [""; 0], "{scene}, {again}");
+                for opening in ["the first", "the next", "beside a writer"] {
+                    heard.with("");
+                    let store = match opening {
+                        "beside a writer" => file.opened_beside_a_writer().await,
+                        _ => opened(&file, by).await.unwrap(),
+                    };
+                    let warned = heard.with("");
+                    let its_name = format!("the row of output {left} cannot be read");
+                    assert_eq!(warned.len(), 1, "{scene}, {opening}: {warned:?}");
+                    assert!(warned[0].contains(NOT_RECORDED), "{scene}: {warned:?}");
+                    assert!(warned[0].contains(&its_name), "{scene}: {warned:?}");
+                    assert!(warned[0].contains("left=1 "), "{scene}: {warned:?}");
                     let held = records(&store).await;
                     let held: Vec<&String> =
                         held.iter().filter(|r| r.contains("outputId")).collect();
                     let of = format!(r#"{{"outputId":{recorded},"transactionId":3}}"#);
-                    assert_eq!(held, [&of], "{scene}");
+                    assert_eq!(held, [&of], "{scene}, {opening}");
                     close(store).await;
                 }
-                let store = file.opened_beside_a_writer().await;
-                assert_eq!(heard.with(NOT_WRITTEN).len(), 1, "{scene}");
-                close(store).await;
             }
         }
     }
+}
+
+/// An action that runs the pass an opening left names the coin once, and pays.
+#[tokio::test]
+async fn an_action_that_runs_the_pass_names_the_coin_once() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let file = File::left_as(PROVEN).await;
+    let store = file.opened().await;
+    let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+    sqlx::query(delete).execute(store.writer()).await.unwrap();
+    close(store).await;
+    change(&file, "UPDATE outputs SET vout = 'x' WHERE output_id = 3").await;
+    heard.with("");
+    let store = file.opened_beside_a_writer().await;
+    assert_eq!(heard.with(NOT_WRITTEN).len(), 1);
+    let w = wallet(&store).await;
+    for _ in 0..2 {
+        let made = w.create_action(payment_of(500, true, true), APP).await;
+        try_abort(&w, &made.unwrap().txid.unwrap().to_string())
+            .await
+            .unwrap();
+    }
+    let named = heard.with(NOT_RECORDED);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains("the row of output 3 "), "{named:?}");
+    drop(w);
+    close(store).await;
 }
 
 /// The rows whose txid is stored as bytes in a scene of the doors, each

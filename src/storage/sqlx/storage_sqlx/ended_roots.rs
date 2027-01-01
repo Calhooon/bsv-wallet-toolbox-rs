@@ -12,7 +12,8 @@
 //! coins ([`StorageSqlx::write_tx_to_pick`]). The public allocator
 //! (`output_selection.rs`), called directly, does not.
 
-use std::collections::HashSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
 use super::super::super::one_wallet::{refusal_on, Asks};
-use super::super::super::stored_rows::{get, Unreadable};
+use super::super::super::stored_rows::{get, vout, Unreadable};
 use super::super::super::{abort_action, contested_change, held, poisoned_chain, spends};
 use super::super::write_tx_error;
 use super::{commit, Result, StorageSqlx};
@@ -119,7 +120,7 @@ const ROOTS: &str = concat!(
 /// index is keyed by the coin, so to ask it is to read every failed payment at
 /// every opening.
 const NOT_RECORDED: &str = concat!(
-    "SELECT p.transaction_id, p.txid \
+    "SELECT p.transaction_id, p.txid, o.output_id, o.vout, c.transaction_id AS child \
      FROM transactions c \
      CROSS JOIN outputs o ON o.spent_by = c.transaction_id \
      CROSS JOIN transactions p ON p.transaction_id = o.transaction_id \
@@ -133,6 +134,16 @@ const NOT_RECORDED: &str = concat!(
           AND json_extract(details, '$.transactionId') IS NOT NULL \
           AND json_extract(details, '$.outputId') IS NOT NULL)"
 );
+
+/// Whether a record says by a coin of the payment `?2` that `?1` spends it.
+/// Asked of a coin whose row gives no index for its `vout` alone: the writer of
+/// the records finds such a coin by its spender, and gives one of the two's
+/// coins a record that way, so the others stay without.
+const RECORDED_BESIDE: &str = "\
+    SELECT EXISTS (SELECT 1 FROM monitor_events e \
+      CROSS JOIN outputs o ON o.output_id = json_extract(e.details, '$.outputId') \
+      WHERE e.event = 'inputHeldByAnother' AND json_valid(e.details) \
+        AND json_extract(e.details, '$.transactionId') = ?1 AND o.transaction_id = ?2)";
 
 impl StorageSqlx {
     /// The ended payments something stands on, each with its txid.
@@ -294,10 +305,8 @@ impl StorageSqlx {
         }
     }
 
-    /// The lock is asked for only where a record is owed. A coin whose row
-    /// gives no whole number for its `vout` stays owed: its record is not
-    /// written, so each opening asks again, and it is not named (#1116).
-    /// Whether there was anything to write.
+    /// The lock is asked for only where a record is owed: not for a coin that
+    /// goes to `left`. Whether there was anything to write.
     async fn record_what_is_owed(&self, left: &mut Unreadable) -> Result<bool> {
         if self.owed(left).await?.is_empty() {
             return Ok(false);
@@ -307,7 +316,9 @@ impl StorageSqlx {
     }
 
     /// The ended payments with a record missing that are over, each with what
-    /// is built on it. One that cannot be judged goes to `left`.
+    /// is built on it. One that cannot be judged goes to `left`, and so does a
+    /// coin whose `vout` is no whole number where what spends it is on record
+    /// beside it: its change is withheld by that record.
     async fn owed(&self, left: &mut Unreadable) -> Result<Vec<(i64, spends::Line)>> {
         self.owed_on(&mut *self.pool().acquire().await?, left).await
     }
@@ -319,18 +330,35 @@ impl StorageSqlx {
         left: &mut Unreadable,
     ) -> Result<Vec<(i64, spends::Line)>> {
         let roots = sqlx::query(NOT_RECORDED).fetch_all(&mut *conn).await?;
-        let (mut owed, mut judged) = (Vec::new(), HashSet::new());
+        // One row a coin: a payment is judged once.
+        let mut judged: BTreeMap<i64, Option<spends::Line>> = BTreeMap::new();
+        let mut owing = BTreeSet::new();
         for row in &roots {
             let id: i64 = get(row, "transaction_id")?;
-            // One row a coin: a payment is judged once.
-            if !judged.insert(id) {
+            if let Entry::Vacant(new) = judged.entry(id) {
+                let line = self.line_over(conn, id, get(row, "txid")).await;
+                new.insert(line.unwrap_or_else(|why| {
+                    left.leave(format!("the ended payment {id} is left: {why}"));
+                    None
+                }));
+            }
+            if judged[&id].is_none() {
                 continue;
             }
-            match self.line_over(conn, id, get(row, "txid")).await {
-                Ok(line) => owed.extend(line.map(|line| (id, line))),
-                Err(why) => left.leave(format!("the ended payment {id} is left: {why}")),
+            if let Err(why) = vout(row) {
+                let beside = sqlx::query_scalar(RECORDED_BESIDE)
+                    .bind(get::<i64>(row, "child")?)
+                    .bind(id);
+                if beside.fetch_one(&mut *conn).await? {
+                    left.leave(format!("a coin of the ended payment {id} is left: {why}"));
+                    continue;
+                }
             }
+            owing.insert(id);
         }
+        judged.retain(|id, _| owing.contains(id));
+        let owed = judged.into_iter();
+        let owed = owed.filter_map(|(id, line)| Some((id, line?))).collect();
         Ok(owed)
     }
 
@@ -343,8 +371,15 @@ impl StorageSqlx {
         self.refuse_several_on(&mut write).await?;
         *left = Unreadable::default();
         let now = chrono::Utc::now();
+        let mut no_index = false;
         for (root, line) in self.owed_on(&mut write, left).await? {
+            no_index |= line.children(root).any(|(vout, _)| vout.is_none());
             contested_change::record_standing_over(&mut write, &line, &[root], now).await?;
+        }
+        if no_index {
+            // Which of such coins were given no record is known now.
+            *left = Unreadable::default();
+            self.owed_on(&mut write, left).await?;
         }
         commit(write).await?;
         #[cfg(test)]
@@ -413,13 +448,14 @@ impl StorageSqlx {
     }
 }
 
-/// The payments a whole pass looked at and could not judge, in one warning. No
-/// pick runs it again for them, whose rows read the same at every call; one
-/// that was cut short names none, and the next names them.
+/// The payments a whole pass looked at and could not judge, and the coins it
+/// gave no record, in one warning. No pick runs it again for them, whose rows
+/// read the same at every call; one that was cut short names none, and the next
+/// names them.
 fn say_what_is_left(left: Unreadable) {
-    if let Some((payments, why)) = left.told() {
+    if let Some((left, why)) = left.told() {
         tracing::warn!(
-            payments,
+            left,
             why = %why,
             marker = "ended_parent_left_unread",
             "what stands on an ended payment is not recorded where a row does not read"
