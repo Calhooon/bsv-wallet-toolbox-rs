@@ -257,7 +257,8 @@ const SHORT: &str = "
 ";
 
 /// What was made over C's change before P failed: the review ends what
-/// waits and frees its coins; what is signed with `noSend` is not sent, and
+/// waits and frees its coins, those of the one never signed in the write that
+/// ends it, with nobody asked; what is signed with `noSend` is not sent, and
 /// here, where check 4 does not come to it, is its host's to abort.
 const LEFT_OVER_C: &str = "
     delayed: left | T1 sending/unsent holds C.1 C.2 G.0 | no call
@@ -267,7 +268,7 @@ const LEFT_OVER_C: &str = "
     - sign: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
     - sign noSend: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
     - sign delayed: {ended} | T1 unsigned/none holds C.1 C.2 G.0 | no call
-    - review: {review} | T1 failed/none holds nothing | is_utxo 3
+    - review: {review} | T1 failed/none holds nothing | no call
     - next: SIGNED BYTES of T2, a BEEF of G+T2 | T1 failed/none holds nothing; T2 nosend/nosend holds G.0 | no call
     noSend: left | T1 nosend/nosend holds C.1 C.2 G.0 | no call
     - sendWith later: {ended} | T1 nosend/nosend holds C.1 C.2 G.0 | no call
