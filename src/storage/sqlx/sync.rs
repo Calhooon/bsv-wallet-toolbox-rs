@@ -968,7 +968,9 @@ async fn apply_chunk(
         moved.extend(standing_by_requests(&mut *conn, user_id, reqs).await?);
     }
 
-    // After the requests: one may carry bytes no other row does.
+    // After the requests: one may carry bytes no other row does. What cannot be
+    // read is noted ahead of what opens a coin.
+    super::unread_bytes::note_brought_on(&mut *conn, &moved).await?;
     if !moved.is_empty() || !coins.is_empty() {
         after = record_moved(storage, &mut *conn, user_id, &moved, &coins).await?;
     }

@@ -776,10 +776,10 @@ P holds none, none: sends none, empty, no row
 
 ## a chunk with anothers bytes in a coins action
 HELD NoRow: told 14 new, 1 held, error None
-  rows: empty, its own, its own
-  X completed, its request completed, 10 input on record, noted as unreadable true
+  rows: its own, its own, its own
+  X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: empty, its own, its own
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Own: told 0 new, 15 held, error None
   rows: its own, its own, its own
@@ -788,16 +788,16 @@ HELD Own: told 0 new, 15 held, error None
   a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Anothers: told 0 new, 15 held, error None
-  rows: empty, its own, its own
-  X completed, its request completed, 10 input on record, noted as unreadable true
+  rows: its own, its own, its own
+  X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: empty, its own, its own
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Nothing: told 0 new, 15 held, error None
-  rows: empty, its own, its own
-  X completed, its request completed, 10 input on record, noted as unreadable true
+  rows: its own, its own, its own
+  X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: empty, its own, its own
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 
 ## a chunk with anothers bytes in a coins proof
@@ -828,10 +828,10 @@ HELD Nothing: told 0 new, 14 held, error None
 
 ## a chunk with anothers bytes in a coins request
 HELD NoRow: told 14 new, 1 held, error None
-  rows: its own, empty, its own
-  X completed, its request completed, 10 input on record, noted as unreadable true
+  rows: its own, its own, its own
+  X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: its own, empty, its own
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Own: told 0 new, 15 held, error None
   rows: its own, its own, its own
@@ -840,28 +840,28 @@ HELD Own: told 0 new, 15 held, error None
   a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Anothers: told 0 new, 15 held, error None
-  rows: its own, empty, its own
-  X completed, its request completed, 10 input on record, noted as unreadable true
+  rows: its own, its own, its own
+  X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: its own, empty, its own
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 HELD Nothing: told 0 new, 15 held, error None
-  rows: its own, empty, its own
-  X completed, its request completed, 10 input on record, noted as unreadable true
+  rows: its own, its own, its own
+  X completed, its request completed, 10 input on record, noted as unreadable false
   an action: built of X; its abort done, X's coin free
-  a listing carries its own for X, the services asked 0 times; rows then: its own, empty, its own
+  a listing carries its own for X, the services asked 0 times; rows then: its own, its own, its own
   the unfail pass: rows then: its own, its own, its own; X completed, its request completed, 10 input on record, noted as unreadable false
 
 ## a chunk with anothers bytes in a payments action
 HELD NoRow: told 14 new, 1 held, error None
-  rows: empty, its own, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable true
+  rows: its own, its own, no row
+  P sending, its request unsent, 1 input on record, noted as unreadable false
   listed with inputs [its own script]
   an action beside it: built of X; its abort done, X's coin free
   the unfail pass: rows then: its own, its own, no row; X's coin free
   the send pass after it: its own bytes for P
   the send pass alone: its own bytes for P
-  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable true
+  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Own: told 0 new, 15 held, error None
   rows: its own, its own, no row
   P sending, its request unsent, 1 input on record, noted as unreadable false
@@ -872,34 +872,34 @@ HELD Own: told 0 new, 15 held, error None
   the send pass alone: its own bytes for P
   rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Anothers: told 0 new, 15 held, error None
-  rows: empty, its own, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable true
+  rows: its own, its own, no row
+  P sending, its request unsent, 1 input on record, noted as unreadable false
   listed with inputs [its own script]
   an action beside it: built of X; its abort done, X's coin free
   the unfail pass: rows then: its own, its own, no row; X's coin free
   the send pass after it: its own bytes for P
   the send pass alone: its own bytes for P
-  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable true
+  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Nothing: told 0 new, 15 held, error None
-  rows: empty, its own, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable true
+  rows: its own, its own, no row
+  P sending, its request unsent, 1 input on record, noted as unreadable false
   listed with inputs [its own script]
   an action beside it: built of X; its abort done, X's coin free
   the unfail pass: rows then: its own, its own, no row; X's coin free
   the send pass after it: its own bytes for P
   the send pass alone: its own bytes for P
-  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable true
+  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 
 ## a chunk with anothers bytes in a payments request
 HELD NoRow: told 14 new, 1 held, error None
-  rows: its own, empty, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable true
+  rows: its own, its own, no row
+  P sending, its request unsent, 1 input on record, noted as unreadable false
   listed with inputs [its own script]
   an action beside it: built of X; its abort done, X's coin free
   the unfail pass: rows then: its own, its own, no row; X's coin free
   the send pass after it: its own bytes for P
   the send pass alone: its own bytes for P
-  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable true
+  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Own: told 0 new, 15 held, error None
   rows: its own, its own, no row
   P sending, its request unsent, 1 input on record, noted as unreadable false
@@ -910,23 +910,23 @@ HELD Own: told 0 new, 15 held, error None
   the send pass alone: its own bytes for P
   rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Anothers: told 0 new, 15 held, error None
-  rows: its own, empty, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable true
+  rows: its own, its own, no row
+  P sending, its request unsent, 1 input on record, noted as unreadable false
   listed with inputs [its own script]
   an action beside it: built of X; its abort done, X's coin free
   the unfail pass: rows then: its own, its own, no row; X's coin free
   the send pass after it: its own bytes for P
   the send pass alone: its own bytes for P
-  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable true
+  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Nothing: told 0 new, 15 held, error None
-  rows: its own, empty, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable true
+  rows: its own, its own, no row
+  P sending, its request unsent, 1 input on record, noted as unreadable false
   listed with inputs [its own script]
   an action beside it: built of X; its abort done, X's coin free
   the unfail pass: rows then: its own, its own, no row; X's coin free
   the send pass after it: its own bytes for P
   the send pass alone: its own bytes for P
-  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable true
+  rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 
 ## a chunk with anothers bytes in every row of a coin
 HELD NoRow: told 13 new, 1 held, error None
@@ -995,10 +995,10 @@ HELD Nothing: told 0 new, 15 held, error None
 ## a chunk with no bytes in any row of a coin
 HELD NoRow: told 13 new, 1 held, error None
   rows: none, empty, no row
-  X unproven, its request unmined, 0 input on record, noted as unreadable false
+  X unproven, its request unmined, 0 input on record, noted as unreadable true
   an action: Insufficient funds: need 5005, have 0
   a listing carries its own for X, the services asked 1 times; rows then: none, its own, no row
-  the unfail pass: rows then: none, empty, no row; X unproven, its request unmined, 0 input on record, noted as unreadable false
+  the unfail pass: rows then: its own, its own, no row; X unproven, its request unmined, 10 input on record, noted as unreadable false
 HELD Own: told 0 new, 14 held, error None
   rows: its own, its own, its own
   X completed, its request completed, 10 input on record, noted as unreadable false
@@ -1021,13 +1021,13 @@ HELD Nothing: told 0 new, 14 held, error None
 ## a chunk with no bytes in any row of a payment
 HELD NoRow: told 14 new, 1 held, error None
   rows: none, empty, no row
-  P sending, its request unsent, 0 input on record, noted as unreadable false
+  P sending, its request unsent, 0 input on record, noted as unreadable true
   listed with inputs [no script]
-  an action beside it: built of X; its abort done, X's coin free
-  the unfail pass: rows then: none, empty, no row; X's coin free
-  the send pass after it: nothing left
+  an action beside it: built of X; its abort done, X's coin held
+  the unfail pass: rows then: its own, its own, no row; X's coin free
+  the send pass after it: its own bytes for P
   the send pass alone: nothing left
-  rows then: none, empty, no row; P sending, its request unsent, 0 input on record, noted as unreadable false
+  rows then: none, empty, no row; P sending, its request unsent, 0 input on record, noted as unreadable true
 HELD Own: told 0 new, 15 held, error None
   rows: its own, its own, no row
   P sending, its request unsent, 1 input on record, noted as unreadable false
@@ -1039,19 +1039,19 @@ HELD Own: told 0 new, 15 held, error None
   rows then: its own, its own, no row; P unproven, its request unmined, 1 input on record, noted as unreadable false
 HELD Anothers: told 0 new, 15 held, error None
   rows: none, empty, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable false
+  P sending, its request unsent, 1 input on record, noted as unreadable true
   listed with inputs [no script]
-  an action beside it: built of X; its abort done, X's coin free
-  the unfail pass: rows then: none, empty, no row; X's coin free
-  the send pass after it: nothing left
+  an action beside it: built of X; its abort done, X's coin held
+  the unfail pass: rows then: its own, its own, no row; X's coin free
+  the send pass after it: its own bytes for P
   the send pass alone: nothing left
-  rows then: none, empty, no row; P sending, its request unsent, 1 input on record, noted as unreadable false
+  rows then: none, empty, no row; P sending, its request unsent, 1 input on record, noted as unreadable true
 HELD Nothing: told 0 new, 15 held, error None
   rows: none, empty, no row
-  P sending, its request unsent, 1 input on record, noted as unreadable false
+  P sending, its request unsent, 1 input on record, noted as unreadable true
   listed with inputs [no script]
-  an action beside it: built of X; its abort done, X's coin free
-  the unfail pass: rows then: none, empty, no row; X's coin free
-  the send pass after it: nothing left
+  an action beside it: built of X; its abort done, X's coin held
+  the unfail pass: rows then: its own, its own, no row; X's coin free
+  the send pass after it: its own bytes for P
   the send pass alone: nothing left
-  rows then: none, empty, no row; P sending, its request unsent, 1 input on record, noted as unreadable false
+  rows then: none, empty, no row; P sending, its request unsent, 1 input on record, noted as unreadable true

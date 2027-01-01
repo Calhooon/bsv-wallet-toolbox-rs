@@ -5,7 +5,9 @@
 //! take that for "nobody spends it". So:
 //!
 //! 1. The index NOTES such a txid where it would have put its inputs
-//!    ([`note_on`]): a row of `tx_inputs` with no source ([`NO_SOURCE`]).
+//!    ([`note_on`]): a row of `tx_inputs` with no source ([`NO_SOURCE`]). So is
+//!    one a sync brought with no bytes, or with others, and no proof
+//!    ([`note_brought_on`]).
 //! 2. A write that asks who spends a coin LOOKS FOR ANOTHER COPY that hashes
 //!    to the txid ([`settle_on`]): the transaction's other rows, and once, as
 //!    it passes over every bundle, the bundles. One found is the payment's
@@ -21,10 +23,10 @@
 //! BYTES AN OPENING HAS YET TO LOOK AT ([`WRITTEN`]), those of a version that
 //! writes no index, are noted in the same place while it runs (`whole_index`).
 //!
-//! A row with no bytes at all is none of these: an action not signed, or one
+//! An action that names no txid, not signed, is none of these, and nor is one
 //! whose bytes a purge left to its proof.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bsv_rs::transaction::{Beef, Transaction};
 use futures::TryStreamExt;
@@ -87,6 +89,45 @@ pub(crate) async fn note_written_on(conn: &mut SqliteConnection, txid: &str) -> 
     .bind(txid)
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// The actions of `?1` that stand, name a txid, and are noted or have no proof:
+/// whether they are noted, and the bytes their own row holds.
+const MAY_BE_NOTED: &str = "\
+    SELECT t.txid, EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = '' \
+        AND i.source_vout IN (0, 1) AND i.txid = lower(t.txid)) AS noted, \
+      CASE WHEN typeof(t.raw_tx) = 'blob' THEN t.raw_tx END \
+    FROM json_each(?1) brought CROSS JOIN transactions t ON t.transaction_id = brought.value \
+    WHERE t.status <> 'failed' AND t.txid <> '' AND (noted OR t.proven_tx_id IS NULL)";
+
+/// The rows of a chunk are written, `actions` those it brought: each that
+/// stands with a right copy in no row, and with no proof, is noted, whether the
+/// chunk brought others' bytes of it or none; one noted whose right copy a row
+/// holds now is read from it.
+pub(super) async fn note_brought_on(
+    conn: &mut SqliteConnection,
+    actions: &BTreeSet<i64>,
+) -> Result<()> {
+    let asked: Vec<(String, bool)> = {
+        let mut rows = sqlx::query_as::<_, (String, bool, Option<Vec<u8>>)>(MAY_BE_NOTED)
+            .bind(serde_json::to_string(actions)?)
+            .fetch(&mut *conn);
+        let mut asked = Vec::new();
+        while let Some((txid, noted, raw)) = rows.try_next().await? {
+            if noted || !raw.is_some_and(|raw| hashes_to(&raw, &txid)) {
+                asked.push((txid.to_ascii_lowercase(), noted));
+            }
+        }
+        asked
+    };
+    for (txid, noted) in asked {
+        match copy_of_on(conn, &txid).await? {
+            Some(tx) if noted => read_on(conn, &txid, tx).await?,
+            None if !noted => note_on(conn, &txid).await?,
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -335,8 +376,9 @@ pub(crate) async fn right_on(conn: &mut SqliteConnection, txid: &str, raw: &[u8]
 }
 
 /// THE BYTES OF A NOTED TRANSACTION ARE HELD: `tx`, which hashes to `txid`. Every
-/// row that held others holds them, what they spend is indexed and is spent
-/// from here on, and what was held for the payment opens.
+/// row that held others holds them, and its actions that stand with no proof
+/// where they held none; what they spend is indexed and is spent from here on,
+/// and what was held for the payment opens.
 pub(crate) async fn read_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -344,6 +386,14 @@ pub(crate) async fn read_on(
 ) -> Result<()> {
     let raw = tx.to_binary();
     right_on(conn, txid, &raw).await?;
+    sqlx::query(
+        "UPDATE transactions SET raw_tx = ?1 WHERE txid IN (?2, upper(?2)) \
+           AND raw_tx IS NULL AND proven_tx_id IS NULL AND status <> 'failed'",
+    )
+    .bind(&raw)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
     record_inputs_on(conn, txid, &raw).await?;
     sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND txid = ?")
         .bind(NO_SOURCE)

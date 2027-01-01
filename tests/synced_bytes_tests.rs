@@ -160,8 +160,12 @@ fn whose(raw: Option<&[u8]>, txid: &str) -> &'static str {
 
 impl<'a> Given<'a> {
     async fn new(source: &'a Source) -> Self {
+        Self::named(source, "2").await
+    }
+
+    async fn named(source: &'a Source, key: &str) -> Self {
         let store = StorageSqlx::in_memory().await.unwrap();
-        store.migrate("given", &"2".repeat(64)).await.unwrap();
+        store.migrate("given", &key.repeat(64)).await.unwrap();
         store.make_available().await.unwrap();
         // The services have the bytes of both.
         let mut bytes = Vec::new();
@@ -517,4 +521,53 @@ async fn a_chunk_sent_from_rows_with_anothers_bytes() {
         }
     }
     recorded("a chunk sent from rows with anothers bytes", &said);
+}
+
+/// Every row `from` holds of the source's wallet, given to `to`.
+async fn synced(source: &Source, from: &StorageSqlx, to: &StorageSqlx) {
+    let identity = source.root.public_key().to_hex();
+    let args = asked(from, &to.storage_identity_key(), &identity);
+    let chunk = from.get_sync_chunk(args.clone()).await.unwrap();
+    to.process_sync_chunk(args, chunk).await.unwrap();
+}
+
+/// P's rows in `store` with `raw` where its bytes belong.
+async fn put(store: &StorageSqlx, p: &str, raw: Vec<u8>) {
+    for table in &TABLES[..2] {
+        let put = format!("UPDATE {table} SET raw_tx = ?1 WHERE txid = ?2");
+        let put = sqlx::query(sqlx::AssertSqlSafe(put)).bind(&raw).bind(p);
+        put.execute(store.writer()).await.unwrap();
+    }
+}
+
+/// P, whose own bytes the first of three stores does not hold, goes to the
+/// second and from there to the third. In both it is one whose bytes cannot be
+/// read: a coin it may spend is not given back beside it, the unfail pass asks
+/// for its bytes and keeps those that hash to its txid, and it is then sent.
+#[tokio::test]
+async fn a_payment_no_store_holds_the_bytes_of_is_noted_in_each_it_reaches() {
+    let source = Source::new().await;
+    let p = &source.p;
+    let b = Given::named(&source, "2").await;
+    let c = Given::named(&source, "3").await;
+    put(&source.store, p, anothers()).await;
+    synced(&source, &source.store, &b.store).await;
+    synced(&source, &b.store, &c.store).await;
+    for (name, given) in [("the second", &b), ("the third", &c)] {
+        let said = given.said(p).await;
+        assert!(said.ends_with("noted as unreadable true"), "{name}: {said}");
+        let beside = given.built_and_aborted().await;
+        assert!(beside.ends_with("X's coin held"), "{name}: {beside}");
+        given.store.un_fail().await.unwrap();
+        assert_eq!(given.w.services().asked(p), 1, "{name}");
+        assert_eq!(given.rows(p).await, "its own, its own, no row", "{name}");
+        let said = given.said(p).await;
+        assert!(
+            said.ends_with("noted as unreadable false"),
+            "{name}: {said}"
+        );
+        let (free, _) = standing::coin(&given.store, &source.x).await;
+        assert!(free, "{name}");
+        assert_eq!(given.pass().await, "its own bytes for P", "{name}");
+    }
 }
