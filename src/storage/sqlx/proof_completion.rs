@@ -67,15 +67,14 @@ impl CheckedProof {
         txid: &str,
         proven_tx_id: i64,
     ) -> Result<Option<Self>> {
-        let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
-            "SELECT txid, merkle_path, COALESCE(raw_tx, x'') FROM proven_txs \
-             WHERE proven_tx_id = ? AND lower(txid) = lower(?)",
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT merkle_path, COALESCE(raw_tx, x'') FROM proven_txs WHERE proven_tx_id = ? AND txid = ?",
         )
         .bind(proven_tx_id)
         .bind(txid)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some((spelled, path, raw_tx)) = row else {
+        let Some((path, raw_tx)) = row else {
             return Ok(None);
         };
         let Ok(path) = bsv_rs::transaction::MerklePath::from_binary(&path) else {
@@ -83,7 +82,7 @@ impl CheckedProof {
         };
         let checked = super::proof_root_checks::stored_proof_checked_on(
             &mut *conn,
-            &spelled,
+            txid,
             &path,
             Some(&raw_tx),
         )

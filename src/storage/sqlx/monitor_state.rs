@@ -142,8 +142,7 @@ pub(crate) async fn write_review_cursor_on(
 pub(crate) async fn owe_proof_check_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO monitor_state (key, value, updated_at) \
-         SELECT ?1 || txid, proven_tx_id, CURRENT_TIMESTAMP FROM proven_txs \
-           WHERE txid IN (?2, lower(?2)) \
+         SELECT ? || txid, proven_tx_id, CURRENT_TIMESTAMP FROM proven_txs WHERE txid = ? \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM)

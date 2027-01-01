@@ -179,7 +179,9 @@ async fn the_copy_that_hashes_is_found_whichever_way_its_row_spells_the_txid() {
                 .unwrap()
                 .unwrap_or_else(|| panic!("{own}, asked {asked}"));
             assert_eq!(copy.raw_tx, raw, "{own}");
-            assert_eq!(copy.heals_proof_row, own != "proven_txs", "{own}");
+            // The row asked by its own spelling is the one to heal.
+            let heals = own != "proven_txs" && asked != txid;
+            assert_eq!(copy.heals_proof_row, heals, "{own}, asked {asked}");
         }
     }
 }
@@ -237,38 +239,43 @@ async fn proof_rows(s: &StorageSqlx) -> Vec<(i64, String, Vec<u8>)> {
         .unwrap()
 }
 
-/// The held proof row is the txid's one row, whichever way it and the one who
-/// asks spell it: it takes the copy that hashes, the proof and small letters,
-/// and the transaction is completed on it. So where it already holds that
-/// proof, and where it holds another.
+/// To the store, a txid spelled in two ways is two rows: a proof is kept in the
+/// row that spells its txid as it is given, with the copy that hashes from a row
+/// of either spelling, and completes the action that spells it so. The row, the
+/// action and the request of the other spelling are left as they are.
 #[tokio::test]
-async fn a_held_proof_row_is_the_one_row_of_its_txid_whatever_its_spelling() {
+async fn to_the_store_a_txid_spelled_in_two_ways_is_two_rows() {
     let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
     let txid = txid_of(&raw);
     let upper = txid.to_uppercase();
-    for (height, row, asked) in [HEIGHT, HEIGHT - 1].into_iter().flat_map(|height| {
-        let ways = [(&upper, &txid), (&txid, &upper), (&upper, &upper)];
-        ways.map(|(row, asked)| (height, row, asked))
-    }) {
+    for (other, asked) in [(&upper, &txid), (&txid, &upper)] {
         let s = storage().await;
-        let (path, _) = honest_path(&txid, height);
+        let (path, _) = honest_path(&txid, HEIGHT - 1);
         let (path, block) = (path.to_binary().unwrap(), "e".repeat(64));
-        let held = insert_proven(&s, row, height, &block, &wrong, &path).await;
+        let held = insert_proven(&s, other, HEIGHT - 1, &block, &wrong, &path).await;
         let (user_id, _) = seed_user(&s).await;
-        let action = seed_completed_tx(&s, user_id, asked, None, Some(&raw)).await;
+        let beside = seed_completed_tx(&s, user_id, other, Some(held), Some(&raw)).await;
+        insert_req(&s, other, &wrong, "unmined", 0, None, Utc::now()).await;
+        let action = seed_completed_tx(&s, user_id, asked, None, None).await;
         let kept = keep_proof(&s, asked).await;
         assert!(matches!(kept, ProofIngestOutcome::Ingested(_)), "{kept:?}");
-        let one = (held, txid.clone(), raw.clone());
-        assert_eq!(proof_rows(&s).await, [one], "{height}, {row}, {asked}");
-        let linked: (String, i64, i64) = sqlx::query_as(
-            "SELECT t.status, t.proven_tx_id, p.height FROM transactions t \
-             JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id WHERE t.transaction_id = ?",
+        let rows = proof_rows(&s).await;
+        let new = (rows[1].0, asked.clone(), raw.clone());
+        assert_eq!(rows, [(held, other.clone(), wrong.clone()), new], "{asked}");
+        let links: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT transaction_id, proven_tx_id FROM transactions ORDER BY transaction_id",
         )
-        .bind(action)
-        .fetch_one(s.pool())
+        .fetch_all(s.pool())
         .await
         .unwrap();
-        assert_eq!(linked, ("completed".into(), held, i64::from(HEIGHT)));
+        let linked = [(beside, Some(held)), (action, Some(rows[1].0))];
+        assert_eq!(links, linked, "{asked}");
+        let request: (String, String, Vec<u8>) =
+            sqlx::query_as("SELECT txid, status, raw_tx FROM proven_tx_reqs")
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(request, (other.clone(), "unmined".into(), wrong.clone()));
     }
 }
 
