@@ -30,6 +30,7 @@ Most integration tests require the `sqlite` feature (default). The `valid_create
 | `services_tests.rs` | 949 | ~58 | none | Service creation, provider config, result types, nLockTime |
 | `test_vectors.rs` | 2059 | ~40 | none/`sqlite`/`remote` | Cross-SDK test vector validation (7 vector files) |
 | `storage_wire.rs` | 617 | 42 | `remote` | Recorded JSON-RPC request witnesses for every remote storage method |
+| `list_actions_no_txid_tests.rs` | 279 | 4 | `sqlite`, `remote` | An action with no txid over the storage client (#1004): its txid as this crate's store writes it, empty, null or absent, by a label and with none, beside the store's own list; the same of the rows of `find_outputs` and of a sync chunk; a text that is no txid is refused |
 | `beef_edge_cases.rs` | 309 | 5 | none | BEEF format edge cases and serialization roundtrips |
 | `double_spend_tests.rs` | 309 | 5 | none | Double-spend detection data structures and status enums |
 | `error_path_tests.rs` | 250 | 5 | none | Error variant construction, Display, conversions |

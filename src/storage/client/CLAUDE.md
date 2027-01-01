@@ -32,17 +32,20 @@ decisions that need the owner.
 `read_list_outputs_args`, which take the reference's shape alone and refuse an
 earlier client's, or a flag that contradicts the arguments, by the field's name.
 `list_outputs` fails with `StorageError` where the answer lacks what `include` asked for.
+A txid that is not there yet (empty, null or absent, of an unsigned action) is read as
+this crate's store answers it, in one place, `txid_not_there` (#1004): 64 zeros in
+`listActions`, empty in an output's row, none in a transaction's.
 
 ## Files
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `mod.rs` | 61 | Module exports and usage documentation |
+| `mod.rs` | 73 | Module exports and usage documentation |
 | `auth.rs` | 969 | BRC-31 authentication: nonce creation, request signing, response verification |
 | `json_rpc.rs` | 520 | JSON-RPC 2.0 protocol types (`JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`) and the server's WalletError reader (#436) |
 | `storage_client.rs` | 2713 | `StorageClient` implementation of `WalletStorageProvider` + `MonitorStorage` |
-| `wire.rs` | 511 | Request shapes, reference result aliases, and a server's reading of a request |
-| `wire_tests.rs` | 777 | Reference responses and outgoing-name regressions |
+| `wire.rs` | 538 | Request shapes, reference result aliases, and a server's reading of a request |
+| `wire_tests.rs` | 787 | Reference responses and outgoing-name regressions |
 | `brc104_bounds_tests.rs` | 161 | beta.3's BRC-104 response bounds through the authenticated client (#423) |
 | `volunteered_certificate_tests.rs` | 178 | A certificateResponse volunteered to the policyless client, refused in bsv-rs's words (#488) |
 | `refusal_class_tests.rs` | 352 | A server refusal per class through loopback mockito, and through a `Wallet` (#436) |

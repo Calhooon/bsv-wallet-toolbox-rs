@@ -4,6 +4,7 @@
 use bsv_rs::wallet::{
     CreateActionArgs, ListOutputsArgs, ListOutputsResult, Outpoint, OutputInclude,
 };
+use bsv_rs::Txid;
 use serde::de::{Deserialize, DeserializeOwned};
 use serde_json::{json, Value};
 
@@ -72,11 +73,30 @@ fn entity_to_wire(value: &mut Value, kind: &str) {
     }
 }
 
+/// The txid of a row whose transaction has none yet, as an unsigned action
+/// has: where it is empty, null or absent it is read as `none`, which is what
+/// a store of this crate answers in its place.
+fn txid_not_there(row: &mut Value, none: Value) {
+    if let Some(row) = row.as_object_mut() {
+        let txid = row.get("txid");
+        if txid.is_none_or(|txid| txid.is_null() || txid == "") {
+            row.insert("txid".into(), none);
+        }
+    }
+}
+
 fn entity_from_wire(value: &mut Value, kind: &str) {
     // Other entity aliases already live on the shared Rust types.
     match kind {
-        "transactions" | "provenTxReqs" => alias(value, "inputBEEF", "inputBeef"),
-        "outputs" => alias(value, "type", "outputType"),
+        "transactions" => {
+            alias(value, "inputBEEF", "inputBeef");
+            txid_not_there(value, Value::Null);
+        }
+        "provenTxReqs" => alias(value, "inputBEEF", "inputBeef"),
+        "outputs" => {
+            alias(value, "type", "outputType");
+            txid_not_there(value, "".into());
+        }
         _ => {}
     }
 }
@@ -246,6 +266,13 @@ pub(super) fn request_params(method: &str, params: &mut [Value]) {
 
 pub(super) fn result<T: DeserializeOwned>(method: &str, mut value: Value) -> serde_json::Result<T> {
     match method {
+        "listActions" => {
+            let none = Value::from(Txid::from_display_bytes([0; 32]).to_string());
+            let actions = value.get_mut("actions").and_then(Value::as_array_mut);
+            for action in actions.into_iter().flatten() {
+                txid_not_there(action, none.clone());
+            }
+        }
         "createAction" => {
             if let Some(inputs) = value.get_mut("inputs").and_then(Value::as_array_mut) {
                 for input in inputs {
