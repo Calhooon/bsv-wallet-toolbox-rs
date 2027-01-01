@@ -94,6 +94,13 @@ async fn insert_proven_tx_req(
     .last_insert_rowid()
 }
 
+/// The txid `raw` hashes to.
+fn txid_of(raw: &[u8]) -> String {
+    let mut hash = bsv_rs::primitives::hash::sha256d(raw);
+    hash.reverse();
+    hex::encode(hash)
+}
+
 #[tokio::test]
 async fn sync_to_writer_links_outputs_across_chunk_boundaries() {
     let identity = "a".repeat(66);
@@ -261,8 +268,8 @@ async fn sync_to_writer_transfers_proven_tx_req_with_raw_tx_notify_and_batch() {
 
     let (ruser, _) = reader_store.find_or_insert_user(&identity).await.unwrap();
 
-    let txid = "abcd".repeat(16);
     let raw_tx: Vec<u8> = vec![0x01, 0x00, 0x00, 0x00, 0x01];
+    let txid = txid_of(&raw_tx);
     let notify = "{\"subscribers\":[\"app://wallet\"]}";
     let batch = "batch-multi-tx-1";
 
@@ -392,7 +399,8 @@ async fn sync_to_writer_updates_existing_proven_tx_req_with_all_mutable_fields()
 
     let (_wuser, _) = writer_store.find_or_insert_user(&identity).await.unwrap();
 
-    let txid = "abcd".repeat(16);
+    let new_raw_tx: Vec<u8> = vec![0xFE, 0xED, 0xFA, 0xCE];
+    let txid = txid_of(&new_raw_tx);
     let writer_old_ts = Utc::now();
     let reader_new_ts = writer_old_ts + chrono::Duration::seconds(1);
 
@@ -417,7 +425,6 @@ async fn sync_to_writer_updates_existing_proven_tx_req_with_all_mutable_fields()
     // 'completed' status maps cleanly to ProvenTxReqStatus::Completed and
     // re-serializes to "completed" via the canonical Debug-lowercase path
     // (both "unmined" and unrecognized strings normalize to Pending).
-    let new_raw_tx: Vec<u8> = vec![0xFE, 0xED, 0xFA, 0xCE];
     let new_input_beef: Vec<u8> = vec![0xBE, 0xEF];
     let new_notify = r#"{"subscribers":["app://wallet"]}"#;
     let new_history = r#"[{"attempt":1,"err":"timeout"}]"#;

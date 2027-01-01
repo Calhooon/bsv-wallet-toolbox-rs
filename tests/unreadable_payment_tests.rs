@@ -119,6 +119,31 @@ async fn the_hold_waits_while_no_service_answers() {
     }
 }
 
+/// A service answers X in other encodings: its count of inputs written in three
+/// bytes, and a byte after its end. Neither hashes to X's txid: nothing of them
+/// is stored and the hold stands.
+#[tokio::test]
+async fn a_payment_in_another_encoding_is_not_its_bytes() {
+    let (store, w, fund, [x, y], raw) = beside_an_unreadable().await;
+    held_beside_x(&store, &w, &fund, &x, &y).await;
+    assert_eq!(raw[4], 1, "the count of inputs follows the version");
+    let wider = [&raw[..4], &[0xfd, 1, 0], &raw[5..]].concat();
+    let longer = [&raw[..], &[0]].concat();
+    for other in [wider, longer] {
+        let services = review(&store, answers(Some(other), false)).await;
+        assert_eq!(services.call_count("get_raw_tx"), 1);
+        assert_eq!(coin(&store, &fund).await, (false, None));
+        for table in ["transactions", "proven_tx_reqs"] {
+            let read = format!("SELECT raw_tx FROM {table} WHERE txid = ?");
+            let read = sqlx::query_scalar(sqlx::AssertSqlSafe(read)).bind(&x);
+            let read: Vec<u8> = read.fetch_one(store.pool()).await.unwrap();
+            assert_eq!(read, [1, 2, 3], "{table}");
+        }
+    }
+    review(&store, answers(Some(raw), false)).await;
+    assert_eq!(coin(&store, &fund).await, (false, Some(x)));
+}
+
 /// The first end: a service has the bytes. They are stored in every place,
 /// the coin X spends is X's, and one it does not spend is free.
 #[tokio::test]

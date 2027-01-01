@@ -519,3 +519,24 @@ async fn of_two_faults_of_a_review_the_first_is_answered() {
     assert!(said.contains("the one queued"), "{said}");
     close(run.store).await;
 }
+
+/// What an action waits over is read from its own bytes: another transaction's
+/// in its row, which spend nothing of P, hide nothing, whether its request holds
+/// the right copy or no row does (then by the coins it holds).
+#[tokio::test]
+async fn what_waits_is_judged_by_its_own_bytes() {
+    let other = common::competitor_of(&"22".repeat(32), 0).to_binary();
+    let action = "UPDATE transactions SET raw_tx = X'{raw}' WHERE transaction_id = 5;";
+    let request = "UPDATE proven_tx_reqs SET raw_tx = X'{raw}' WHERE txid = \
+                   (SELECT txid FROM transactions WHERE transaction_id = 5);";
+    for rows in [action.to_string(), format!("{action} {request}")] {
+        let (file, run, _) = left("", false, true, true).await;
+        write_in(&file, &rows.replace("{raw}", &hex::encode(&other))).await;
+        // With no request of P the review comes to it by its bundle alone.
+        write_in(&file, &of("DELETE FROM proven_tx_reqs WHERE txid = {P}")).await;
+        assert_eq!(run.review().await, "reviewed");
+        let stands = run.stands().await;
+        assert_eq!(stands, "T1 failed/invalid holds nothing", "{rows}");
+        close(run.store).await;
+    }
+}

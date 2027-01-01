@@ -118,13 +118,30 @@ pub(crate) async fn write_inputs_on(conn: &mut SqliteConnection, rows: &[InputRo
 /// WHOLE OR NOT AT ALL. It is called in the write that stores the bytes, and
 /// its error ends that write: a part of the inputs is never committed, and nor
 /// are bytes whose inputs could not be.
+///
+/// Bytes that are the transaction's END ITS NOTE here, on every road that stores
+/// them (`unread_bytes::end_note_on`): called once their row is written. A
+/// sync's rows, which end theirs together, call [`index_inputs_on`].
 pub(crate) async fn record_inputs_on(
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
 ) -> Result<()> {
+    if index_inputs_on(conn, txid, raw_tx).await? {
+        super::unread_bytes::end_note_on(conn, &txid.to_ascii_lowercase(), raw_tx).await?;
+    }
+    Ok(())
+}
+
+/// [`record_inputs_on`] but for the end of a note: whether the bytes are the
+/// transaction's.
+pub(super) async fn index_inputs_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    raw_tx: &[u8],
+) -> Result<bool> {
     if raw_tx.is_empty() || txid.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let txid = txid.to_ascii_lowercase();
     match input_rows(&txid, raw_tx) {
@@ -132,9 +149,13 @@ pub(crate) async fn record_inputs_on(
             if read.confiscation {
                 super::held_receipts::note_confiscation_on(conn, &txid).await?;
             }
-            write_inputs_on(conn, &read.inputs).await
+            write_inputs_on(conn, &read.inputs).await?;
+            Ok(true)
         }
-        None => super::unread_bytes::note_on(conn, &txid).await,
+        None => {
+            super::unread_bytes::note_on(conn, &txid).await?;
+            Ok(false)
+        }
     }
 }
 
