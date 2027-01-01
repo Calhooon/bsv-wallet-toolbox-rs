@@ -78,16 +78,20 @@ fn as_the_words_say(
     as_they: AsThey<'_>,
 ) -> BTreeSet<i64> {
     let checked = line.on_a_checked_proof(stands_as);
-    let mined: HashSet<i64> = line.mined().union(&checked).copied().collect();
+    let in_the_chain = line.mined();
+    let is_completed = |id: &i64| line.members[id].status == "completed";
     let all = line.members.iter().map(|(id, member)| {
-        let of_checked = checked.contains(id);
+        // A kept proof shows nothing beside a completed one of its coin.
+        let in_doubt = !in_the_chain.contains(id)
+            && (coins.iter()).any(|coin| coin.by.contains(id) && coin.by.iter().any(is_completed));
+        let of_checked = checked.contains(id) && !in_doubt;
         let numbered = coins.iter().enumerate();
         let spends = numbered.filter(|(_, coin)| coin.by.contains(id));
         let on = line.spends.iter().filter(|(_, _, by)| by == id);
         let one = One {
             ended: member.status == "failed" && !stands_as[id].checked,
             proven: member.status == "completed" || of_checked,
-            mined: mined.contains(id),
+            mined: in_the_chain.contains(id) || of_checked,
             spends: spends.map(|(at, _)| at).collect(),
             on: on.map(|(maker, _, _)| *maker).collect(),
         };

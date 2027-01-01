@@ -365,6 +365,26 @@ const ON_THEIR_WAY_SQL: &str = concat!(
        AND +t.status IN ('unsigned', 'unprocessed', 'sending', 'unproven') ORDER BY 1"
 );
 
+/// The txids, but `txid`, of the `completed` transactions of the store whose
+/// bytes spend one of `coins` ([`coins_of`]).
+pub(crate) async fn completed_at(
+    conn: &mut SqliteConnection,
+    coins: &str,
+    txid: &str,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT t.txid FROM json_each(?1) c \
+           CROSS JOIN tx_inputs i \
+             ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
+           CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+         WHERE i.vin IS NOT NULL AND i.txid <> +?2 AND +t.status = 'completed' ORDER BY 1",
+    )
+    .bind(coins)
+    .bind(txid.to_ascii_lowercase())
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// Every transaction, of any user, whose bytes spend an output of `txid`, a
 /// transaction the store may hold no row of, or that a row of such an output
 /// names.

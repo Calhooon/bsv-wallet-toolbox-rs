@@ -1,9 +1,12 @@
 use super::send_waiting::history_object;
 use super::{
-    append_req_history_note, commit, GetRawTxResult, MerklePath, MonitorStorage, ProvenTxReqStatus,
-    Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
-    WalletStorageReader,
+    append_req_history_note, commit, demote_linked_proof_on, demote_stale_proof_on, GetRawTxResult,
+    MerklePath, MonitorStorage, ProvenTxReqStatus, Result, RetireBasis, RetireOutcome, StorageSqlx,
+    TxSynchronizedStatus, WalletServices, WalletStorageReader,
 };
+use crate::storage::sqlx::competitor_proof::RootAnswer;
+use crate::storage::sqlx::proof_completion::{complete_stored_on, CheckedProof, Completion};
+use crate::storage::sqlx::proof_root_checks::confirm_held_root_on;
 use crate::storage::sqlx::stored_rows::{self, attempts_of, get, readable};
 
 /// The key of a request's history that holds the competitors queued for a
@@ -334,6 +337,185 @@ impl StorageSqlx {
         }
         Ok(results)
     }
+}
+
+/// A payment the store holds a proof of, and that proof as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    txid: String,
+    /// Its row's id, the height and the path; `None` where no proof is stored.
+    proof: Option<(i64, u32, Vec<u8>)>,
+}
+
+impl Held {
+    async fn read_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<Self> {
+        let proof =
+            sqlx::query("SELECT proven_tx_id, height, merkle_path FROM proven_txs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let proof = proof.map(|row| {
+            let (id, height) = (get(&row, "proven_tx_id")?, get(&row, "height")?);
+            Ok::<_, crate::Error>((id, height, get(&row, "merkle_path")?))
+        });
+        Ok(Self {
+            txid: txid.to_string(),
+            proof: proof.transpose()?,
+        })
+    }
+}
+
+/// The payment of a checked proof that completed nothing, and every completed
+/// one that spends a coin of it, if one still does.
+async fn proofs_of_one_coin_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    proven_tx_id: i64,
+) -> Result<Option<Vec<Held>>> {
+    let Some(proof) = CheckedProof::read_on(conn, txid, proven_tx_id).await? else {
+        return Ok(None);
+    };
+    let Some(rivals) = proof.completed_rivals_on(conn).await? else {
+        return Ok(None);
+    };
+    let mut held = vec![Held::read_on(conn, txid).await?];
+    for rival in rivals {
+        held.push(Held::read_on(conn, &rival).await?);
+    }
+    Ok(Some(held))
+}
+
+/// TWO CHECKED PROOFS OF ONE COIN, of which the headers hold one.
+impl StorageSqlx {
+    /// Settles each payment whose checked proof is kept beside a `completed`
+    /// payment of a coin it spends (`proof_completion::Completion::Waits`). The
+    /// two are found by their rows: neither need have a request to queue the
+    /// other on. The headers are asked about each stored proof, outside any
+    /// write; then, in one write, a proof they refute is taken back
+    /// ([`take_back_on`]) and one they hold completes its payment and ends the
+    /// other as beaten (`complete_stored_on`). Where they cannot be asked, or
+    /// hold both, nothing moves and the next pass asks again. One whose rival
+    /// another road took back meanwhile (the reorg task) is settled alone.
+    pub(super) async fn settle_proofs_of_one_coin(&self) -> Result<Vec<TxSynchronizedStatus>> {
+        let waiting: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT DISTINCT p.txid, p.proven_tx_id FROM transactions t \
+               CROSS JOIN proven_txs p ON p.txid = t.txid \
+             WHERE t.status IN ('unsigned', 'unprocessed', 'nosend', 'nonfinal', 'sending', \
+                                'unproven', 'failed', 'unfail') ORDER BY 2",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let mut results = Vec::new();
+        for (txid, proven_tx_id) in waiting {
+            match self.settle_one(&txid, proven_tx_id).await {
+                Ok(settled) => results.extend(settled),
+                // It keeps none of the others waiting; the next pass reads it again.
+                Err(e) => {
+                    tracing::warn!(txid = %txid, error = %e, marker = "proofs_of_one_coin_left", "a checked proof kept beside a completed payment was not settled")
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// One payment whose checked proof completed nothing, and the completed ones
+    /// that spend a coin of it.
+    async fn settle_one(&self, txid: &str, proven_tx_id: i64) -> Result<Vec<TxSynchronizedStatus>> {
+        let held = {
+            let mut conn = self.pool().acquire().await?;
+            proofs_of_one_coin_on(&mut conn, txid, proven_tx_id).await?
+        };
+        let Some(held) = held else {
+            return Ok(Vec::new());
+        };
+        let mut stand: Vec<(&Held, i64, u32, String)> = Vec::new();
+        let mut refuted: Vec<&Held> = Vec::new();
+        for one in &held {
+            let Some((id, height, path)) = &one.proof else {
+                // Completed with no proof: it gives way to one the headers hold.
+                if !stand.is_empty() {
+                    refuted.push(one);
+                }
+                continue;
+            };
+            match self.root_answer(&one.txid, *height, path).await {
+                RootAnswer::Stands(root) => stand.push((one, *id, *height, root)),
+                RootAnswer::Gone => refuted.push(one),
+                RootAnswer::Unanswered => return Ok(Vec::new()),
+            }
+        }
+        if refuted.is_empty() && held.len() > 1 {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.write_tx().await?;
+        // Another write moved one of them meanwhile: the next pass reads it.
+        if proofs_of_one_coin_on(&mut tx, txid, proven_tx_id)
+            .await?
+            .as_ref()
+            != Some(&held)
+        {
+            return Ok(Vec::new());
+        }
+        for one in &refuted {
+            take_back_on(&mut tx, &one.txid).await?;
+        }
+        let now = chrono::Utc::now();
+        let mut completed = Vec::new();
+        for (one, id, height, root) in &stand {
+            // One a sync brought was not checked before now.
+            confirm_held_root_on(&mut tx, &one.txid, *height, root).await?;
+            let completion = complete_stored_on(self, &mut tx, &one.txid, *id, now).await?;
+            if matches!(completion, Completion::Completed(rows) if rows > 0) {
+                completed.push(TxSynchronizedStatus {
+                    txid: one.txid.clone(),
+                    status: ProvenTxReqStatus::Completed,
+                    block_height: Some(*height),
+                    block_hash: None,
+                    merkle_root: Some(root.clone()),
+                    merkle_path: one.proof.as_ref().map(|(.., path)| path.clone()),
+                });
+            }
+        }
+        commit(tx).await?;
+        tracing::warn!(
+            stand = ?stand.iter().map(|(one, ..)| &one.txid).collect::<Vec<_>>(),
+            refuted = ?refuted.iter().map(|one| &one.txid).collect::<Vec<_>>(),
+            marker = "proofs_of_one_coin_settled",
+            "checked proofs kept beside a completed payment: those the headers refute are taken back, the one they hold completes"
+        );
+        Ok(completed)
+    }
+}
+
+/// The stored proof of `txid` is refuted. One that reads `completed`, by its row
+/// or its request, goes back as where its block left the chain, by the function
+/// the reorg task calls (`demote_stale_proof_on`). One its proof never completed
+/// keeps its words and loses the proof alone (`demote_linked_proof_on`, the
+/// status review's).
+async fn take_back_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
+    let completed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND status = 'completed') \
+             OR EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid = ?1 AND status = 'completed')",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?;
+    let had_a_proof = match completed {
+        true => demote_stale_proof_on(conn, txid).await?,
+        false => demote_linked_proof_on(conn, txid).await?,
+    };
+    if !had_a_proof {
+        // `completed` on no proof: unproven, and asked for one.
+        sqlx::query(
+            "UPDATE transactions SET status = 'unproven', updated_at = ? \
+             WHERE txid = ? AND status = 'completed' AND proven_tx_id IS NULL",
+        )
+        .bind(chrono::Utc::now())
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

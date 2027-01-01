@@ -98,7 +98,7 @@ pub(crate) struct CompetitorCheck {
 
 /// What the tracker answers of a stored proof's root now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RootAnswer {
+pub(super) enum RootAnswer {
     /// Our headers carry it (the root the path computes).
     Stands(String),
     /// The path names nothing our headers carry (or does not parse).
@@ -455,7 +455,12 @@ impl StorageSqlx {
     /// path that does not parse or names another height proves nothing; a
     /// tracker that cannot answer (none, or an error) leaves it
     /// unanswered: a stored proof stands only on the tracker's word.
-    async fn root_answer(&self, competitor: &str, height: u32, path: &[u8]) -> RootAnswer {
+    pub(super) async fn root_answer(
+        &self,
+        competitor: &str,
+        height: u32,
+        path: &[u8],
+    ) -> RootAnswer {
         let Ok(bump) = bsv_rs::transaction::MerklePath::from_binary(path) else {
             return RootAnswer::Gone;
         };

@@ -134,7 +134,9 @@ impl StorageSqlx {
     ///    BRC-237, and `proof_root_checks` records its root) gets
     ///    `proven_tx_id` linked and `'completed'`; any proof-eligible req
     ///    for it (`unmined`/`unknown`/`callback`/`sending`/`unconfirmed`)
-    ///    is completed with the same link so it leaves the eligible set.
+    ///    is completed with the same link so it leaves the eligible set. An
+    ///    `unproven` one is not, while a `completed` payment spends a coin of
+    ///    it: the pass asks the headers about the two (`competitors.rs`).
     ///    Beside a proof row that is not checked (one a sync merged, one of
     ///    64 bytes) nothing is linked and no word moves: the req asks for
     ///    the proof as any does, and the ingest links it; a `'completed'`
@@ -168,9 +170,10 @@ impl StorageSqlx {
         //    existence of a proof row somebody else wrote for the same txid.
         //    Judged on a reader first, so a pass with nothing to link takes
         //    no write; then again inside the write that completes.
-        let beside_a_proof: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
+        let beside_a_proof: Vec<(i64, String, i64, Vec<u8>, bool)> = sqlx::query_as(
             r#"
-            SELECT t.transaction_id, t.txid, p.proven_tx_id, p.merkle_path
+            SELECT t.transaction_id, t.txid, p.proven_tx_id, p.merkle_path,
+                   t.status = 'completed'
             FROM transactions t
             JOIN proven_txs p ON p.txid = t.txid
             WHERE t.proven_tx_id IS NULL
@@ -184,12 +187,14 @@ impl StorageSqlx {
         let mut unchecked = Vec::new();
         if !beside_a_proof.is_empty() {
             let mut conn = self.pool().acquire().await?;
-            for (transaction_id, txid, proven_tx_id, merkle_path) in beside_a_proof {
-                if CheckedProof::read_on(&mut conn, &txid, proven_tx_id)
-                    .await?
-                    .is_some()
-                {
-                    checked.push((transaction_id, txid, proven_tx_id));
+            for (transaction_id, txid, proven_tx_id, merkle_path, completed) in beside_a_proof {
+                if let Some(proof) = CheckedProof::read_on(&mut conn, &txid, proven_tx_id).await? {
+                    // Beside a completed payment of a coin of it, one waits for
+                    // the headers (`proof_completion`).
+                    let rivals = proof.completed_rivals_on(&mut conn).await?;
+                    if completed || rivals.unwrap_or_default().is_empty() {
+                        checked.push((transaction_id, txid, proven_tx_id, completed));
+                    }
                 } else {
                     let checkable = MerklePath::from_binary(&merkle_path)
                         .is_ok_and(|path| crate::txid_text::root_text(&path, &txid).is_some());
@@ -199,11 +204,13 @@ impl StorageSqlx {
         }
         if !checked.is_empty() {
             let mut wtx = self.write_tx().await?;
-            for (transaction_id, txid, proven_tx_id) in &checked {
-                if CheckedProof::read_on(&mut wtx, txid, *proven_tx_id)
-                    .await?
-                    .is_none()
-                {
+            for (transaction_id, txid, proven_tx_id, completed) in &checked {
+                let proof = CheckedProof::read_on(&mut wtx, txid, *proven_tx_id).await?;
+                let Some(proof) = proof else {
+                    continue;
+                };
+                let rivals = proof.completed_rivals_on(&mut wtx).await?;
+                if !completed && !rivals.unwrap_or_default().is_empty() {
                     continue;
                 }
                 let linked = sqlx::query(

@@ -1,8 +1,9 @@
 //! What follows a transaction that failed in this wallet and is mined (#942):
 //! the daily task keeps the proof it finds; nothing is completed from bytes that
 //! are not the transaction's; its coins, its later rival and what is built on
-//! that one; the reads of it; the same proof again; and `internalizeAction`
-//! naming it. The scene is `common/mined_scene.rs`, whose T, A, B and L these
+//! that one; the reads of it; the same proof again; `internalizeAction` naming
+//! it; and two payments of one coin that each hold a checked proof, in every
+//! order. The scene is `common/mined_scene.rs`, whose T, A, B and L these
 //! are; every status and road is in `proof_of_every_status_tests.rs`.
 #![cfg(feature = "sqlite")]
 
@@ -719,6 +720,9 @@ async fn one_of_two(s: &Scene, l: &str, step: &str) -> (String, String) {
 /// words read at each step; and the txid of L.
 async fn two_proofs_of_one_coin(order: Order) -> (Scene, String) {
     let mut s = failed().await;
+    // An aborted payment whose request reads `nosend` keeps its row open, and
+    // nobody counts it.
+    assert_eq!(s.change_of(&s.t).await, "open and not counted");
     s.pay_later("unproven").await;
     let l = s.row_of_later().await.2.unwrap();
     let of_l = mined_net::path(&l, HEIGHT + 9).to_binary().unwrap();
@@ -809,7 +813,7 @@ async fn two_payments_of_one_coin_never_both_complete(order: Order) {
             false => (&l, &s.t),
         };
         assert_eq!(s.change_of(stands).await, "counted", "{case}");
-        assert_eq!(s.change_of(ended).await, "closed", "{case}");
+        assert_ne!(s.change_of(ended).await, "counted", "{case}");
         assert_ne!(s.holder(&s.a).await, "free", "{case}");
         assert!(!offered(&s.store, &s.w, ended).await, "{case}");
     }
@@ -833,4 +837,68 @@ async fn a_later_one_completes_and_then_the_proof_of_t_is_met() {
 #[tokio::test]
 async fn t_completes_and_then_the_row_of_a_later_one_is_linked_to_its_kept_proof() {
     two_payments_of_one_coin_never_both_complete(Order::LAdoptedLast).await;
+}
+
+/// T waits beside L, which is completed, and holds no request, or comes by
+/// `internalizeAction`, which refuses it by its status: its proof is kept all
+/// the same, and the next pass completes it where the headers hold it.
+#[tokio::test]
+async fn a_payment_that_waits_is_found_without_a_request() {
+    for named in [false, true] {
+        let mut s = scene().await;
+        s.reads("failed", "none").await;
+        s.pay_later("unproven").await;
+        let l = s.row_of_later().await.2.unwrap();
+        s.named_with_proof(&l, 12_000, HEIGHT + 9).await;
+        assert_eq!(word(&s.store, &l).await, "completed");
+        if named {
+            assert_eq!(s.internalized().await, "refused by its status");
+        } else {
+            push(&s).await;
+        }
+        let words = one_of_two(&s, &l, "T's proof").await;
+        assert_eq!(words, ("failed".into(), "completed".into()));
+        let headers = Arc::new(AllBut(l.clone()));
+        s.store.set_chain_tracker(headers).await;
+        s.store.set_services(s.net.clone());
+        s.store.synchronize_transaction_statuses().await.unwrap();
+        let words = one_of_two(&s, &l, "the pass").await;
+        assert_eq!(words, ("completed".into(), "failed".into()), "{named}");
+    }
+}
+
+/// T is completed and ended L, whose own proof waits. The reorganisation task
+/// takes T's proof back before the proof task runs: L completes at its next
+/// pass, and ends T.
+#[tokio::test]
+async fn a_payment_that_waits_completes_once_the_other_is_taken_back() {
+    let (s, l) = two_proofs_of_one_coin(Order::TThenEndedL).await;
+    s.store
+        .set_chain_tracker(Arc::new(AllBut(s.t.clone())))
+        .await;
+    s.store.set_services(Arc::new(Mined::default()));
+    MonitorStorage::demote_stale_proof(&s.store, &s.t)
+        .await
+        .unwrap();
+    s.store.synchronize_transaction_statuses().await.unwrap();
+    let words = one_of_two(&s, &l, "the pass").await;
+    assert_eq!(words, ("failed".into(), "completed".into()));
+}
+
+/// L reads `completed` and the store holds no proof of it, as an earlier
+/// version left one: it gives way to T, whose proof the headers hold.
+#[tokio::test]
+async fn a_completed_payment_with_no_proof_gives_way_to_one_the_headers_hold() {
+    let mut s = failed().await;
+    s.pay_later("unproven").await;
+    let l = s.row_of_later().await.2.unwrap();
+    let completed = "UPDATE transactions SET status = 'completed' WHERE txid = ?";
+    sql(&s.store, completed, &l).await;
+    push(&s).await;
+    let words = one_of_two(&s, &l, "T's proof").await;
+    assert_eq!(words, ("failed".into(), "completed".into()));
+    s.store.set_services(s.net.clone());
+    s.store.synchronize_transaction_statuses().await.unwrap();
+    let words = one_of_two(&s, &l, "the pass").await;
+    assert_eq!(words, ("completed".into(), "failed".into()));
 }

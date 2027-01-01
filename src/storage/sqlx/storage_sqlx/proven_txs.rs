@@ -684,9 +684,14 @@ impl StorageSqlx {
         if let Some(roots) = pass {
             roots.wrote(txid, &checked_root, block_height);
         }
-        if completion == Completion::NoBytes {
+        let kept_for = match completion {
+            Completion::NoBytes => "no stored copy of the transaction hashes to its txid",
+            Completion::Waits => "a completed payment spends a coin it spends, and the proof pass asks the headers which of the two they hold",
+            Completion::Completed(_) | Completion::NotTheOneChecked => "",
+        };
+        if !kept_for.is_empty() {
             return Ok(ProofIngestOutcome::InvalidProof(format!(
-                "the proof of {txid} is kept and nothing is completed: no stored copy of the transaction hashes to its txid"
+                "the proof of {txid} is kept and nothing is completed: {kept_for}"
             )));
         }
 

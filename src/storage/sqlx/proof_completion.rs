@@ -29,6 +29,13 @@
 //! txid is queued on its request as a competitor (`competitorsQueued`): the
 //! caller of a `nosend` one aborts it, and the proof pass asks about the rest.
 //!
+//! NO PAYMENT IS COMPLETED WHILE ANOTHER `completed` ONE OF THE STORE SPENDS A
+//! COIN IT SPENDS ([`Completion::Waits`]): of two proofs of one coin one is no
+//! longer in the chain, and only the headers say which. No word moves; the proof
+//! stays kept, and the proof pass, which finds the two by their rows, asks the
+//! headers outside any write (`StorageSqlx::settle_proofs_of_one_coin`). A merge
+//! of another store's rows writes the words that store wrote, and is not here.
+//!
 //! Every completion, a `failed` row or none, then tells `contested_change`
 //! (`record_standing_on`): the change of whatever shares a coin with it is
 //! withheld, and what it is built on is shown to be in the chain.
@@ -98,6 +105,26 @@ impl CheckedProof {
             raw_tx,
         }))
     }
+
+    /// The other payments of the store that are `completed` and spend a coin
+    /// this one spends, by txid; `None` where the store holds no bytes of it that
+    /// say what it spends.
+    pub(crate) async fn completed_rivals_on(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<Option<Vec<String>>> {
+        let tx = match super::abort_recovery::transaction_of(&self.txid, &self.raw_tx) {
+            Some(tx) => Some(tx),
+            None => super::abort_recovery::held_transaction_on(conn, &self.txid).await?,
+        };
+        match tx.map(|tx| super::spends::coins_of(&tx)).transpose()? {
+            Some(Some(coins)) => {
+                let rivals = super::spends::completed_at(conn, &coins, &self.txid).await?;
+                Ok(Some(rivals))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// What a checked proof made of its transaction.
@@ -109,6 +136,9 @@ pub(crate) enum Completion {
     /// Every row of it failed and the store holds no copy of it that
     /// hashes to its txid: the proof is kept, and nothing else is written.
     NoBytes,
+    /// Another payment of the store that spends a coin of it is `completed`:
+    /// the proof is kept, and nothing else is written.
+    Waits,
     /// The stored row is not the proof that was checked; nothing written.
     NotTheOneChecked,
 }
@@ -161,8 +191,8 @@ pub(crate) async fn complete_on_proof(
         Some(_) => super::spends::TOUCHED,
         None => "1",
     };
-    let rows: Vec<(i64, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT transaction_id, status IN ('failed', 'unfail'), {touched} AS touched FROM transactions \
+    let rows: Vec<(i64, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT transaction_id, status, {touched} AS touched FROM transactions \
          WHERE txid = +?3 ORDER BY transaction_id"
     )))
     .bind(coins.as_deref())
@@ -171,10 +201,27 @@ pub(crate) async fn complete_on_proof(
     .fetch_all(&mut *conn)
     .await?;
     let touched = rows.iter().any(|(_, _, touched)| *touched);
-    let live = rows.iter().any(|(_, ended, _)| !ended);
+    // One with no row here yet (a payment coming in) is asked about too.
+    let completes = rows.is_empty() || rows.iter().any(|(_, word, _)| word != "completed");
+    if completes && (touched || rows.is_empty()) {
+        let rivals = proof.completed_rivals_on(conn).await?.unwrap_or_default();
+        if !rivals.is_empty() {
+            tracing::warn!(
+                txid = %txid,
+                rivals = ?rivals,
+                marker = "proof_kept_beside_a_completed_payment",
+                "a checked proof is kept and completes nothing: a completed payment spends a coin of it; the proof pass asks the headers which of the two they hold"
+            );
+            // That its proof was checked may withhold or offer what stands.
+            super::contested_change::record_standing_on(conn, txid, now).await?;
+            return Ok(Completion::Waits);
+        }
+    }
+    let ended = |word: &str| matches!(word, "failed" | "unfail");
+    let live = rows.iter().any(|(_, word, _)| !ended(word));
     let mut failed: Vec<i64> = rows
         .into_iter()
-        .filter_map(|(id, ended, _)| ended.then_some(id))
+        .filter_map(|(id, word, _)| ended(&word).then_some(id))
         .collect();
     // What a `failed` row spends and pays is read from the transaction's own
     // bytes, and from no others.

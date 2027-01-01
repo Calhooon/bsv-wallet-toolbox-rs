@@ -897,11 +897,14 @@ impl Line {
 /// ended.
 ///
 /// THE ORDER: the mined ones, a proof the store keeps for later among what
-/// shows them; one that a standing action of the wallet was built on while it
-/// was offered, which keeps its place whatever is heard, started, brought or
-/// brought back later ([`Judged::keep_places_on`]); the wallet's own actions; the received payments, the one whose node's word
-/// stood earlier first and those with no word last; between equals the lower
-/// row. Of the wallet's own actions the one a coin's row names has it,
+/// shows them, but for one that such a proof alone shows beside a `completed`
+/// one, which waits until the headers say which of the two they hold
+/// (`proof_completion`); one that a standing action of the wallet was built on
+/// while it was offered, which keeps its place whatever is heard, started,
+/// brought or brought back later ([`Judged::keep_places_on`]); the wallet's own
+/// actions; the received payments, the one whose node's word stood earlier
+/// first and those with no word last; between equals the lower row. Of the
+/// wallet's own actions the one a coin's row names has it,
 /// whichever is older.
 ///
 /// One is offered, and holds its coins, once what it is built on is offered
@@ -918,7 +921,19 @@ fn withheld_of_line(
     as_they: AsThey<'_>,
 ) -> BTreeMap<i64, Option<i64>> {
     let checked = line.on_a_checked_proof(stands_as);
-    let mined: HashSet<i64> = line.mined().union(&checked).copied().collect();
+    let in_the_chain = line.mined();
+    // Each that a kept proof alone shows, beside a `completed` one.
+    let completed = |id: &&i64| (line.members.get(*id)).is_some_and(|m| m.status == "completed");
+    let mut beside: BTreeMap<i64, i64> = BTreeMap::new();
+    for coin in coins {
+        if let Some(holder) = coin.by.iter().find(completed) {
+            let kept = coin.by.iter().filter(|by| checked.contains(by));
+            let kept = kept.filter(|by| !in_the_chain.contains(by));
+            beside.extend(kept.map(|by| (*by, *holder)));
+        }
+    }
+    let kept = checked.iter().filter(|id| !beside.contains_key(id));
+    let mined: HashSet<i64> = in_the_chain.iter().chain(kept).copied().collect();
     let stands = |id: &i64| line.stands(*id, &mined);
     let stood = |id: &i64| stands_as.get(id).copied().unwrap_or_default();
 
@@ -962,6 +977,9 @@ fn withheld_of_line(
     ended.sort_unstable();
     for id in ended {
         walk.withhold(id, None);
+    }
+    for (id, holder) in beside {
+        walk.withhold(id, Some(holder));
     }
     let mut wanted = Vec::new();
     for coin in coins {

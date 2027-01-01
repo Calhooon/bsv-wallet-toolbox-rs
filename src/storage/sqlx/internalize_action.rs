@@ -177,6 +177,9 @@ pub async fn internalize_action_internal(
     // the request below follow the row, never the claim.
     let mut proof_stored = false;
     let mut new_proven_tx_id = None;
+    // Whether the proof is kept and completes nothing, beside a completed
+    // payment of a coin it spends.
+    let mut waits = false;
 
     // Merging: a checked proof completes the transaction, whatever it reads
     // (`proof_completion`). With none, or one the gate defers, its status is
@@ -186,12 +189,18 @@ pub async fn internalize_action_internal(
             .as_ref()
             .filter(|_| etx.status != TransactionStatus::Completed)
         {
-            proof_stored = keep_proof(storage, &mut tx, &txid, &raw_tx, vb)
-                .await?
-                .is_some();
+            let kept = keep_proof(storage, &mut tx, &txid, &raw_tx, vb).await?;
+            proof_stored = matches!(kept, Some((_, Completion::Completed(_))));
+            waits = matches!(kept, Some((_, Completion::Waits)));
         }
         if !proof_stored {
-            validate_merge_status(&etx.status)?;
+            if let Err(refused) = validate_merge_status(&etx.status) {
+                // The proof that waits stays kept: the proof pass asks the headers.
+                if waits {
+                    super::storage_sqlx::commit(tx).await?;
+                }
+                return Err(refused);
+            }
         }
     }
 
@@ -476,7 +485,10 @@ pub async fn internalize_action_internal(
         // validated proof the LAG gate defers stores no row: the transaction
         // is then born 'unproven' with an 'unmined' request (below).
         new_proven_tx_id = match validated_bump {
-            Some(ref vb) => keep_proof(storage, &mut tx, &txid, &raw_tx, vb).await?,
+            Some(ref vb) => match keep_proof(storage, &mut tx, &txid, &raw_tx, vb).await? {
+                Some((id, Completion::Completed(_))) => Some(id),
+                _ => None,
+            },
             None => None,
         };
         proof_stored = new_proven_tx_id.is_some();
@@ -1242,10 +1254,10 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 /// Stores the `proven_txs` row for a ChainTracker-validated BUMP through the
 /// ONE proof-store funnel (`store_validated_proof_on`), which completes every
 /// row of the txid and its request that are here, and returns its
-/// `proven_tx_id`, or `None` when the proof was DEFERRED above the proof LAG
-/// gate (the block's header has not stayed the chain tip for a full cycle,
-/// or no header has been processed yet). The caller then lands the
-/// transaction exactly where an unconfirmable BUMP lands it: `unproven` with
+/// `proven_tx_id` with what the completion made of it, or `None` when the
+/// proof was DEFERRED above the proof LAG gate (the block's header has not
+/// stayed the chain tip for a full cycle, or no header has been processed
+/// yet). The caller then lands the transaction exactly where an unconfirmable BUMP lands it: `unproven` with
 /// an `unmined` request carrying its bytes, re-proved by `check_for_proofs`
 /// once the header has aged. The payment is never rejected.
 ///
@@ -1265,7 +1277,7 @@ async fn keep_proof(
     txid: &str,
     raw_tx: &[u8],
     vb: &ValidatedBump,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, Completion)>> {
     match store_validated_proof_on(
         storage,
         conn,
@@ -1290,7 +1302,7 @@ async fn keep_proof(
         | StoreProofOutcome::Unchanged {
             proven_tx_id,
             completion,
-        } => Ok(matches!(completion, Completion::Completed(_)).then_some(proven_tx_id)),
+        } => Ok(Some((proven_tx_id, completion))),
         StoreProofOutcome::Deferred {
             block_height,
             processed_height,
