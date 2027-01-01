@@ -351,8 +351,8 @@ async fn read(store: &StorageSqlx, identity: &str, txid: &str) -> Value {
     serde_json::to_value(read.expect("the payment")).unwrap()
 }
 
-/// Of one that stands there is no end to read, and the answer's JSON is what it
-/// was without one.
+/// Of one that stands there is no end to read, and the answer's JSON has no key
+/// for one.
 #[tokio::test]
 async fn a_received_payment_that_stands_has_no_end() {
     let (store, w, funds) = funded(1).await;
