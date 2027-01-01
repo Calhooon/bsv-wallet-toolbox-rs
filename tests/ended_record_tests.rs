@@ -343,7 +343,133 @@ async fn the_last_word_of_each_service_is_kept() {
     assert_eq!(words, json!([word("one"), word("two")]));
 }
 
+/// What a host reads of the received payment `txid`.
+async fn read(store: &StorageSqlx, identity: &str, txid: &str) -> Value {
+    let (user, _) = store.find_or_insert_user(identity).await.unwrap();
+    let auth = AuthId::with_user_id(identity, user.user_id);
+    let read = store.received_standing(&auth, txid).await.unwrap();
+    serde_json::to_value(read.expect("the payment")).unwrap()
+}
+
+/// Each way a received payment ends, P, with a received one built on it, C:
+/// both read as ended, with no reason, beside what is on record of each.
+#[tokio::test]
+async fn each_end_of_a_received_payment_as_a_host_reads_it() {
+    for (road, cause) in [
+        (Road::Beaten, "rivalProven"),
+        (Road::HoldEnds, "nobodyTookIt"),
+        (Road::Internalized, "postFailed"),
+        (Road::Poisoned, "retired"),
+        (Road::LeftByAnOlderStore, "notKnown"),
+    ] {
+        let mut line = line("sending", "unsent").await;
+        line.ready(road).await;
+        let (store, p, c) = (&line.store, &line.p, &line.c);
+        for txid in [p, c] {
+            let received = "UPDATE transactions SET is_outgoing = 0 WHERE txid = ?";
+            sql(store, received, txid).await;
+        }
+        line.take(road).await.unwrap();
+        let rival = (road == Road::Beaten)
+            .then(|| (competitor(&line.funds[0]).id(), i64::from(HEIGHT)))
+            .unzip();
+        let ends = [end_of(store, p).await, end_of(store, c).await];
+        let recorded = road != Road::LeftByAnOlderStore;
+        assert_eq!(
+            ends[0].cause(),
+            ["nothing on record", cause][usize::from(recorded)]
+        );
+        assert_eq!(ends[1].cause(), "builtOnEnded", "{road:?}");
+        assert_eq!(ends[1].detail("over"), *p, "{road:?}");
+        for (txid, end) in [(p, &ends[0]), (c, &ends[1])] {
+            let by = (end.ended_by_txid.clone(), end.ended_height);
+            assert_eq!(by, rival, "{road:?}");
+            let read = read(store, line.w.identity_key(), txid).await;
+            assert_eq!(read["state"], "ended", "{road:?}");
+            assert_eq!(read.get("end"), None, "{road:?}");
+        }
+    }
+}
+
+/// C and U, built on P, which a rival's proof has ended, stand all the same: an
+/// older store left them, or a sync brought them. The review ends them with
+/// the rival on record; a host's retire of P's line ends them `retired`, with
+/// none, though the record of P names it.
+#[tokio::test]
+async fn a_line_left_standing_on_one_a_rival_beat() {
+    for by_a_host in [false, true] {
+        let mut line = line("sending", "unsent").await;
+        line.ready(Road::Beaten).await;
+        line.take(Road::Beaten).await.unwrap();
+        let store = &line.store;
+        let (p, c) = (&line.p, row_of(store, &line.c).await);
+        set_words(store, &line.c, "sending", "unsent").await;
+        for statement in [
+            "UPDATE transactions SET status = 'unsigned' WHERE transaction_id = ?",
+            "DELETE FROM action_records WHERE transaction_id IN \
+             (?, (SELECT t.transaction_id FROM transactions t WHERE t.status = 'sending'))",
+        ] {
+            let set = sqlx::query(statement).bind(line.u);
+            set.execute(store.writer()).await.unwrap();
+        }
+        assert_eq!(end(store, c).await, End::default());
+        if by_a_host {
+            line.take(Road::Poisoned).await.unwrap();
+        } else {
+            line.take(Road::LeftByAnOlderStore).await.unwrap();
+        }
+        let rival = (competitor(&line.funds[0]).id(), i64::from(HEIGHT));
+        let p_end = end_of(store, p).await;
+        assert_eq!(p_end.cause(), "rivalProven");
+        assert_eq!(p_end.ended_by_txid.as_ref(), Some(&rival.0));
+        for (end, over) in [
+            (end(store, c).await, p),
+            (end(store, line.u).await, &line.c),
+        ] {
+            assert_eq!(end.cause(), "builtOnEnded", "by a host {by_a_host}");
+            assert_eq!(end.detail("over"), *over, "by a host {by_a_host}");
+            let first = if by_a_host { "retired" } else { "rivalProven" };
+            assert_eq!(end.detail("because"), first);
+            let by = end.ended_by_txid.clone().zip(end.ended_height);
+            assert_eq!(by, (!by_a_host).then(|| rival.clone()));
+        }
+    }
+}
+
 // ---- a sync
+
+/// P and C, built on it, end in one write of one store, and a sync brings both
+/// to another, which may hold the checked proof of a rival of P: each reads
+/// that a sync ended it, and no cause, whatever that store holds.
+#[tokio::test]
+async fn a_sync_brings_the_end_of_a_line() {
+    for a_rival_is_proven in [false, true] {
+        let line = line("sending", "unsent").await;
+        let (from, p, c) = (&line.store, &line.p, &line.c);
+        let identity = line.root.public_key().to_hex();
+        let (to, _) = open(&line.root, "2").await;
+        sync(from, &to, &identity).await;
+        if a_rival_is_proven {
+            rival_proven(&to, p).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        line.take(Road::Internalized).await.unwrap();
+        assert_eq!(end_of(from, c).await.detail("over"), *p);
+        sync(from, &to, &identity).await;
+        for txid in [p, c] {
+            let end = end_of(&to, txid).await;
+            let case = format!("a rival {a_rival_is_proven}: {end:?}");
+            assert_eq!(end.cause(), "notKnown", "{case}");
+            assert_eq!(end.detail("bySync"), true, "{case}");
+            assert_eq!(end.detail("over"), Value::Null, "{case}");
+            assert_eq!(
+                (&end.ended_by_txid, end.ended_height),
+                (&None, None),
+                "{case}"
+            );
+        }
+    }
+}
 
 /// The payment is ended on one store, and a sync brings that to another that
 /// held it, or did not: the record says so, and the cause where the request
