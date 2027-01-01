@@ -101,6 +101,9 @@ pub struct Double {
     /// Every `MonitorStorage` call this store took, in order: the method
     /// and its arguments, and the answer it gave.
     pub monitor_calls: Mutex<Vec<(String, String)>>,
+    /// It keeps no task's last run and takes no proof it is handed, as a
+    /// remote store, when set.
+    pub as_a_remote_store: AtomicBool,
 }
 
 impl Double {
@@ -138,6 +141,7 @@ impl Double {
             user_read_release: tokio::sync::Notify::new(),
             syncs: Mutex::new(Vec::new()),
             monitor_calls: Mutex::new(Vec::new()),
+            as_a_remote_store: AtomicBool::new(false),
         }
     }
 
@@ -514,6 +518,26 @@ impl MonitorStorage for Double {
         let answer = MonitorStorage::save_header_tracker_state(&self.inner, state).await;
         self.heard("save_header_tracker_state", (state,), answer)
     }
+    async fn claim_task_run(
+        &self,
+        task: &str,
+        every: std::time::Duration,
+        again: std::time::Duration,
+    ) -> Result<TaskTurn> {
+        let asked = (task, every, again);
+        if self.as_a_remote_store.load(Ordering::SeqCst) {
+            return self.heard("claim_task_run", asked, Ok(TaskTurn::NotKept));
+        }
+        let answer = MonitorStorage::claim_task_run(&self.inner, task, every, again).await;
+        self.heard("claim_task_run", asked, answer)
+    }
+    async fn keep_task_run(&self, task: &str) -> Result<()> {
+        if self.as_a_remote_store.load(Ordering::SeqCst) {
+            return self.heard("keep_task_run", (task,), Ok(()));
+        }
+        let answer = MonitorStorage::keep_task_run(&self.inner, task).await;
+        self.heard("keep_task_run", (task,), answer)
+    }
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
         let answer = MonitorStorage::find_proven_txs_by_block_hash(&self.inner, block_hash).await;
         self.heard("find_proven_txs_by_block_hash", (block_hash,), answer)
@@ -664,6 +688,9 @@ impl MonitorStorage for Double {
         block_height: u32,
         block_hash: &str,
     ) -> Result<Option<ProofIngestOutcome>> {
+        if self.as_a_remote_store.load(Ordering::SeqCst) {
+            return self.heard("ingest_push_proof", (txid,), Ok(None));
+        }
         let answer = MonitorStorage::ingest_push_proof(
             &self.inner,
             txid,

@@ -216,7 +216,8 @@ its word (`src/storage/sqlx/abort_recovery.rs`). The call answered
 `aborted: true` and is not answered again: the host reads the undo from
 `listActions` (the action `unproven`) and the balance. A checked proof
 completes the action, a `failed` one included, with its inputs spent by
-it and its change counted (`src/storage/sqlx/proof_completion.rs`). The
+it and its change counted, and a later action that spends one of them ends
+in that write (`src/storage/sqlx/proof_completion.rs`). The
 descendants the abort ended stay ended when the root is recovered.
 
 The direct SDK guards below carry classed refusals too, with their

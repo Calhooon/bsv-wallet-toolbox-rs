@@ -2,7 +2,8 @@
 //!
 //! Unlike intentional transactions, 'nosend' transactions are valid transactions
 //! that were not broadcast by the wallet but may have been mined externally.
-//! This task checks for merkle proofs for these transactions.
+//! This task checks for merkle proofs for these transactions, and hands each it
+//! finds to the store.
 
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{MonitorTask, TaskResult};
-use crate::services::WalletServices;
+use crate::services::traits::ProviderVerdict;
+use crate::services::{BlockHeader, GetMerklePathResult, WalletServices};
 use crate::storage::entities::ProvenTxReqStatus;
-use crate::storage::{FindProvenTxReqsArgs, MonitorStorage};
+use crate::storage::{FindProvenTxReqsArgs, MonitorStorage, ProofIngestOutcome};
 use crate::Result;
 
 /// Task that retrieves merkle proofs for 'nosend' transactions.
@@ -49,6 +51,72 @@ where
     /// Trigger an immediate check on the next run.
     pub fn trigger_check(&self) {
         self.check_now.store(true, Ordering::SeqCst);
+    }
+
+    /// The run did what it is for: the next is due a whole interval on. Until
+    /// then it is due again soon, whatever ends it.
+    async fn keep_turn(&self, result: &mut TaskResult) -> bool {
+        let kept = self.storage.keep_task_run(self.name()).await;
+        if let Err(e) = &kept {
+            result.add_error(format!("The run could not be recorded: {e}"));
+        }
+        kept.is_ok()
+    }
+
+    /// Hands the proof found of `txid` to the store, which checks it and
+    /// completes every row of the transaction, whatever its status. One it does
+    /// not take is asked for again at the next run.
+    async fn keep(&self, txid: &str, path: &str, header: &BlockHeader, result: &mut TaskResult) {
+        let Ok(path) = hex::decode(path) else {
+            result.add_error(format!("The proof found of {txid} is not hexadecimal"));
+            return;
+        };
+        let kept = self
+            .storage
+            .ingest_push_proof(txid, &path, header.height, &header.hash);
+        match kept.await {
+            Ok(Some(ProofIngestOutcome::Ingested(_))) => {
+                tracing::info!(
+                    task = "check_no_sends",
+                    txid = txid,
+                    block_height = header.height,
+                    block_hash = %header.hash,
+                    "A nosend transaction is mined: its proof is kept"
+                );
+                result.items_processed = result.items_processed.saturating_add(1);
+            }
+            Ok(Some(ProofIngestOutcome::DeferredAboveProcessedHeight { .. })) => tracing::debug!(
+                task = "check_no_sends",
+                txid = txid,
+                block_height = header.height,
+                "The proof of a nosend transaction waits for its block to age"
+            ),
+            // A remote store: the host that keeps it finds its proofs.
+            Ok(None) => tracing::debug!(
+                task = "check_no_sends",
+                txid = txid,
+                block_height = header.height,
+                "The store takes no proof it is handed"
+            ),
+            Ok(Some(not_kept)) => {
+                tracing::warn!(
+                    task = "check_no_sends",
+                    txid = txid,
+                    outcome = ?not_kept,
+                    "The proof found of a nosend transaction was not taken"
+                );
+                result.add_error(format!("The proof of {txid} was not taken: {not_kept:?}"));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    task = "check_no_sends",
+                    txid = txid,
+                    error = %e,
+                    "The proof found of a nosend transaction could not be kept"
+                );
+                result.add_error(format!("The proof of {txid} could not be kept: {e}"));
+            }
+        }
     }
 }
 
@@ -98,64 +166,30 @@ where
             "Found nosend transactions to check"
         );
 
+        // The turn is kept at the first answer, so no provider that answers is
+        // asked again before the interval is over; and by a run with nothing to
+        // ask. One nobody answered does not keep it.
+        let mut kept = nosend_reqs.is_empty() && self.keep_turn(&mut result).await;
         for req in nosend_reqs {
             let txid = &req.txid;
 
             // Try to get merkle path for this transaction
-            match self.services.get_merkle_path(txid, false).await {
-                Ok(path_result) => {
-                    if path_result.merkle_path.is_some() {
-                        let block_height =
-                            path_result.header.as_ref().map(|h| h.height).unwrap_or(0);
-                        let block_hash = path_result
-                            .header
-                            .as_ref()
-                            .map(|h| h.hash.as_str())
-                            .unwrap_or("unknown");
-
-                        tracing::info!(
-                            task = "check_no_sends",
-                            txid = txid,
-                            block_height = block_height,
-                            block_hash = block_hash,
-                            proven_tx_req_id = req.proven_tx_req_id,
-                            "Found merkle proof for nosend transaction"
-                        );
-                        result.items_processed += 1;
-
-                        // Persist the proof by delegating to
-                        // synchronize_transaction_statuses. That method independently
-                        // queries for unmined/unknown/callback/sending/unconfirmed
-                        // proven_tx_reqs and persists any proofs it discovers.  It does
-                        // NOT cover nosend status, so the nosend transaction's own
-                        // proof is not persisted here.
-                        //
-                        // Full persistence for nosend proofs requires adding a
-                        // dedicated method to MonitorStorage (e.g.
-                        // `persist_proof_for_txid`) that creates a ProvenTx record
-                        // and updates the proven_tx_req's proven_tx_id and status to
-                        // completed -- mirroring the logic in
-                        // StorageSqlx::synchronize_transaction_statuses.
-                        if let Err(e) = self.storage.synchronize_transaction_statuses().await {
-                            tracing::warn!(
-                                task = "check_no_sends",
-                                txid = txid,
-                                error = %e,
-                                "Failed to synchronize transaction statuses after proof discovery"
-                            );
-                            result.add_error(format!(
-                                "synchronize_transaction_statuses failed for {}: {}",
-                                txid, e
-                            ));
-                        }
-                    } else {
-                        tracing::debug!(
-                            task = "check_no_sends",
-                            txid = txid,
-                            "No merkle proof yet for nosend transaction"
-                        );
+            let found = self.services.get_merkle_path(txid, false).await;
+            if !kept && found.as_ref().is_ok_and(was_answered) {
+                kept = self.keep_turn(&mut result).await;
+            }
+            match found {
+                Ok(found) => match (found.merkle_path, found.header) {
+                    (Some(path), Some(header)) => {
+                        self.keep(txid, &path, &header, &mut result).await;
                     }
-                }
+                    (path, _) => tracing::debug!(
+                        task = "check_no_sends",
+                        txid = txid,
+                        without_a_header = path.is_some(),
+                        "No merkle proof yet for nosend transaction"
+                    ),
+                },
                 Err(e) => {
                     // Log but don't fail the task
                     tracing::debug!(
@@ -171,6 +205,19 @@ where
 
         Ok(result)
     }
+}
+
+/// Whether a provider answered: it served a path that was checked, or its word
+/// of the transaction. With a fault from each there is no answer.
+fn was_answered(found: &GetMerklePathResult) -> bool {
+    let verdicts = found.provider_verdicts();
+    let fault = |v: &ProviderVerdict| matches!(v, ProviderVerdict::Fault { .. });
+    found.merkle_path.is_some()
+        || if verdicts.is_empty() {
+            found.error.is_none()
+        } else {
+            !verdicts.iter().all(fault)
+        }
 }
 
 #[cfg(test)]

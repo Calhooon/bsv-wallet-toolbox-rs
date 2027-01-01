@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use crate::services::WalletServices;
-use crate::storage::MonitorStorage;
+use crate::storage::{MonitorStorage, TaskTurn};
 use crate::{Error, Result};
 
 use super::caught::{caught, failed_by_panic};
@@ -37,6 +37,14 @@ pub struct TaskHealth {
 
 /// The health of each task, shared by the daemon and what reports to it.
 pub(super) type HealthMap = Arc<RwLock<HashMap<TaskType, TaskHealth>>>;
+
+/// How long after a start a task whose last run the store keeps first asks for
+/// its turn, and how long after a cycle it could not ask in.
+const SOON: Duration = Duration::from_secs(5 * 60);
+
+/// When such a task is due again after a run it did not keep: one nobody
+/// answered, or that was cut short.
+const AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// Writes the outcome of one run of a task into its health: an `Ok` clears the
 /// error that stands there, so a task answers `Ok` only when what it last told
@@ -447,15 +455,26 @@ where
 
     /// Stop the monitor daemon.
     ///
-    /// This cancels all running background tasks.
+    /// This cancels all running background tasks, waits until each is over and
+    /// lets go of the locks they held, so a monitor started over the same store
+    /// after it takes up a run that was cut short.
     pub async fn stop(&self) -> Result<()> {
         if !self.running.swap(false, Ordering::SeqCst) {
             return Ok(()); // Already stopped
         }
 
         let mut handles = self.task_handles.write().await;
-        for (_, handle) in handles.drain() {
+        for handle in handles.values() {
             handle.abort();
+        }
+        for (task, handle) in handles.drain() {
+            // Cancelled, which is what was asked of it.
+            let _ = handle.await;
+            let task = task.as_str();
+            let released = self.storage.release_task_lock(task, &self.instance_id);
+            if let Err(e) = released.await {
+                tracing::warn!(task, error = %e, "Failed to release task lock");
+            }
         }
 
         Ok(())
@@ -648,6 +667,10 @@ where
     ) -> JoinHandle<()> {
         let interval = config.interval;
         let start_immediately = config.start_immediately;
+        // A task that runs once a day sleeps longer than many a host is up: the
+        // store keeps when it last ran.
+        let kept = task_type == TaskType::CheckNoSends;
+        let soon = if kept { SOON.min(interval) } else { interval };
         let running = self.running.clone();
         let task_name = task_type.as_str();
         let storage = self.storage.clone();
@@ -660,6 +683,9 @@ where
             // Use 2x interval as TTL so locks expire if an instance crashes
             let lock_ttl = interval * 2;
             let mut set_up = false;
+            // Whether it has waited out an interval since the start, which a
+            // store that keeps no last run asks of it.
+            let mut waited = start_immediately;
 
             while running.load(Ordering::Relaxed) {
                 // The optional setup, before the first run.
@@ -675,13 +701,14 @@ where
                     }
                     set_up = true;
                     if !start_immediately {
-                        tokio::time::sleep(interval).await;
+                        tokio::time::sleep(soon).await;
                         continue;
                     }
                 }
 
-                // One cycle: the distributed lock, then the run. `None`: this
-                // cycle is skipped.
+                // One cycle: the distributed lock, then its turn, then the run.
+                // `None`: this cycle is skipped.
+                let mut next = soon;
                 let outcome = caught(async {
                     match storage
                         .try_acquire_task_lock(task_name, &instance_id, lock_ttl)
@@ -704,6 +731,27 @@ where
                             return Ok(None);
                         }
                     }
+                    let mut after = interval;
+                    if kept {
+                        let again = AGAIN.min(interval);
+                        let turn = storage.claim_task_run(task_name, interval, again).await?;
+                        let first = !std::mem::replace(&mut waited, true);
+                        let (runs, due_in) = match turn {
+                            TaskTurn::DueIn(left) => (false, left),
+                            TaskTurn::NotKept if first => (false, interval.saturating_sub(soon)),
+                            TaskTurn::NotKept => (true, interval),
+                            // Of a turn the run kept, the next look says how
+                            // long is left.
+                            TaskTurn::Taken => (true, again),
+                        };
+                        if !runs {
+                            next = due_in;
+                            storage.release_task_lock(task_name, &instance_id).await?;
+                            return Ok(None);
+                        }
+                        after = due_in;
+                    }
+                    next = after;
                     #[cfg(test)]
                     panic_if_planted(&panic_next, task_type);
                     task.run().await.map(Some)
@@ -750,8 +798,7 @@ where
                     }
                 }
 
-                // Wait for next interval
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(next).await;
             }
         })
     }
