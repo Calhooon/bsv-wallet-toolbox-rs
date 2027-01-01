@@ -15,11 +15,11 @@ pub enum RetireOutcome {
     /// `unmined`/`unproven`, nothing released.
     Alive,
     /// Retired: req → the given terminal status, tx → `failed`, its own
-    /// outputs unspendable. `restored` of its inputs are free again in that
-    /// write, on a competitor's checked proof and on nothing else: no
-    /// explorer's unspent set releases an input on this path
-    /// (bsv-wallet-toolbox-rs #42 point 5). `kept` inputs stay locked, those
-    /// of what ended with it among them.
+    /// outputs unspendable. `restored` inputs are free again in that write: its
+    /// own on a competitor's checked proof and on nothing else, and those of an
+    /// action never signed that ended with it. No explorer's unspent set
+    /// releases an input on this path (bsv-wallet-toolbox-rs #42 point 5).
+    /// `kept` inputs stay locked, those of what ended with it among them.
     Retired { restored: u32, kept: u32 },
 }
 
@@ -206,8 +206,8 @@ impl StorageSqlx {
         }
         let kept = counted(inputs.len());
 
-        // No services: the outside inputs of what ended with it are kept and
-        // scheduled, never released on an explorer's word.
+        // No services: the outside inputs that what ended with it still holds
+        // are kept and scheduled, never released on an explorer's word.
         let settled = self.settle_ended(None, &ended).await;
 
         Ok(RetireOutcome::Retired {

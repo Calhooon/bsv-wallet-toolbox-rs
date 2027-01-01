@@ -222,7 +222,8 @@ async fn a_busy_store_ends_the_pass_and_the_next_one_begins_again() {
 }
 
 /// An action not signed yet that names an output of C the store holds no row
-/// of: it stands on P as one that holds C's change does, and is ended.
+/// of: it stands on P as one that holds C's change does, and is ended, its own
+/// coin free with nobody asked.
 #[tokio::test]
 async fn one_over_an_output_that_was_never_the_wallets_is_ended() {
     let (file, run) = scene(
@@ -243,6 +244,7 @@ async fn one_over_an_output_that_was_never_the_wallets_is_ended() {
     write_in(&file, &over).await;
     assert_eq!(run.review().await, "reviewed");
     assert_eq!(run.stands().await, "T1 failed/none holds nothing");
+    assert_eq!(run.calls(), "no call");
     close(run.store).await;
 }
 

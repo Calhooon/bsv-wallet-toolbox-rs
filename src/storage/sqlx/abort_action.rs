@@ -475,8 +475,9 @@ async fn abort_broadcast(
 
     schedule_lost(storage, &lost).await;
 
-    // The outside inputs of what ended with it stay locked, without a network
-    // call, and are scheduled for the monitor's later check.
+    // The outside inputs of what ended with it, but for those of an action
+    // never signed, stay locked, without a network call, and are scheduled for
+    // the monitor's later check.
     let kept = storage.settle_ended(None, &ended).await.kept;
 
     tracing::warn!(

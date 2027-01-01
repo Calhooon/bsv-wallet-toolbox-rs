@@ -1058,7 +1058,7 @@ async fn record_moved(
         .filter(|(.., status)| failed(status))
         .map(|(id, ..)| *id)
         .collect();
-    let with = super::ended_line::With::WhatNobodyHolds;
+    let with = super::ended_line::With::WhatNobodyHoldsBySync;
     // The rows it brought were recorded as they were written.
     let why = super::end_record::Why::of(super::end_record::EndCause::NotKnown);
     let ended = super::ended_line::end_on(storage, conn, &mut line, &roots, with, why, now).await?;

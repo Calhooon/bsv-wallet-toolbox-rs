@@ -11,7 +11,8 @@
 //!
 //! The other inputs of one a competitor's checked proof ended are free in
 //! the write that ends it (`ended_line::give_back_on`) and do not come here,
-//! but those that one waits for.
+//! but those that one waits for; nor do those of an action never signed that
+//! ends with what it is built on.
 //!
 //! `locked_input_checks` remembers every such input (the retire paths
 //! schedule it; [`StorageSqlx::adopt_locked_inputs`] picks up any locked

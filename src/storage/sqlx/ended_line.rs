@@ -14,12 +14,13 @@
 //! write, and one another transaction's checked proof spends (`held::lost_on`)
 //! is marked `spent-proven` in it: no later ask offers it. Where the end stands
 //! on such a proof ([`With::All`]) the others come back in that write, on that
-//! proof ([`give_back_on`]). After what is still held
+//! proof ([`give_back_on`]); so do those of an action never signed, whatever
+//! ends it with what it is built on ([`never_signed_on`]). After what is still held
 //! [`StorageSqlx::settle_ended`] asks once it is committed: a service is never
 //! asked while the write is held.
 
 use crate::storage::sqlx::amounts::{and_held, IS_COIN};
-use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
+use crate::storage::sqlx::stored_rows::{self, counted, get, one_more_attempt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -45,6 +46,9 @@ pub(crate) enum With {
     All,
     /// Those no broadcaster may hold, and those shown dead (`held.rs`).
     WhatNobodyHolds,
+    /// The same, where a sync brings the end: another store may have signed an
+    /// action this one reads as not signed, so none is taken for never signed.
+    WhatNobodyHoldsBySync,
 }
 
 /// What an end wrote beyond the payment itself, for the steps after its
@@ -59,6 +63,8 @@ pub(crate) struct Ended {
     /// is no coin.
     dead: HashSet<i64>,
     dead_txids: HashSet<String>,
+    /// The coins of the actions never signed, free in the write of the end.
+    given_back: Settled,
 }
 
 impl Ended {
@@ -127,6 +133,8 @@ pub(crate) struct Ending {
     pub standing: Vec<i64>,
     /// Those that had ended before.
     before: Vec<i64>,
+    /// Those of `standing` never signed.
+    never_signed: Vec<i64>,
 }
 
 /// Which of `built`, the transactions built on `roots`, end with them.
@@ -150,11 +158,50 @@ pub(crate) async fn ending_of(
     }
     let (before, mut standing): (Vec<i64>, Vec<i64>) =
         built.iter().partition(|id| word(id) == Some("failed"));
-    if with == With::WhatNobodyHolds && !standing.is_empty() {
+    if with != With::All && !standing.is_empty() {
         let held = storage.held_on(conn, line, &standing).await?;
         standing.retain(|id| !held.contains_key(id));
     }
-    Ok(Ending { standing, before })
+    let never_signed = match with {
+        With::WhatNobodyHoldsBySync => Vec::new(),
+        With::All | With::WhatNobodyHolds => never_signed_on(conn, line, &standing).await?,
+    };
+    Ok(Ending {
+        standing,
+        before,
+        never_signed,
+    })
+}
+
+/// Those of `ids` that were NEVER SIGNED, so that no bytes of them exist
+/// outside the store: the row reads `unsigned` and holds neither a txid, nor
+/// bytes, nor a proof. The write that signs an action, ahead of any answer and
+/// any post, gives its row its txid and its bytes and turns that word
+/// (`process_action_writes`), and no write takes the txid back: one that was
+/// returned to its caller (`noSend`), queued or posted is none of these. Read in
+/// the write that ends them: a signature that comes later is refused.
+async fn never_signed_on(
+    conn: &mut SqliteConnection,
+    line: &Line,
+    ids: &[i64],
+) -> Result<Vec<i64>> {
+    let unsigned = |id: &&i64| {
+        let member = line.members.get(*id);
+        member.is_some_and(|m| m.status == "unsigned")
+    };
+    let asked: Vec<i64> = ids.iter().filter(unsigned).copied().collect();
+    if asked.is_empty() {
+        return Ok(asked);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT t.transaction_id FROM json_each(?) j \
+         CROSS JOIN transactions t ON t.transaction_id = j.value \
+         WHERE t.status = 'unsigned' AND COALESCE(t.txid, '') = '' \
+           AND COALESCE(length(t.raw_tx), 0) = 0 AND t.proven_tx_id IS NULL",
+    )
+    .bind(serde_json::to_string(&asked)?)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// [`end_these_on`] of what [`ending_of`] answered in the same write.
@@ -169,6 +216,7 @@ pub(crate) async fn end_rows_on(
     let Ending {
         standing: ending,
         mut before,
+        never_signed,
     } = ending;
     let mut ended = Ended::default();
     let all: Vec<i64> = roots.iter().chain(&ending).copied().collect();
@@ -217,6 +265,18 @@ pub(crate) async fn end_rows_on(
     ended.dead_txids = txids.map(|txid| txid.to_ascii_lowercase()).collect();
     ended.with_it = ending;
     ended.before = before;
+    if !never_signed.is_empty() {
+        // One of the line that was signed may be out, so none is over for them.
+        let given = free_others_on(conn, &never_signed, &HashSet::new(), now).await?;
+        ended.given_back = given;
+        tracing::info!(
+            ended = ?never_signed,
+            given_back = given.restored,
+            held = given.kept,
+            marker = "given_back_never_signed",
+            "an action never signed ended with what it is built on: its other coins are free in that write"
+        );
+    }
     Ok(ended)
 }
 
@@ -337,29 +397,58 @@ pub(crate) async fn give_back_on(
     if height > super::monitor_state::read_proof_gate_on(conn).await? {
         return Ok(());
     }
-    let unread = sqlx::query_scalar(super::unread_bytes::ANY_NOTE);
-    if unread.fetch_one(&mut *conn).await? {
-        return Ok(());
-    }
     let holders = roots.iter().chain(&ended.with_it).chain(&ended.before);
     let holders: Vec<i64> = holders.copied().collect();
-    let mut coins: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT o.output_id FROM json_each(?) j CROSS JOIN outputs o ON o.spent_by = j.value \
+    let given = free_others_on(conn, &holders, &ended.dead_txids, now).await?;
+    if given != Settled::default() {
+        tracing::info!(
+            ended = ?holders,
+            given_back = given.restored,
+            held = given.kept,
+            marker = "given_back_on_a_rivals_proof",
+            "a checked proof of a competing spend ended a payment: its other coins are free on that proof"
+        );
+    }
+    Ok(())
+}
+
+/// THE ONE QUESTION of both gifts, "may anything still spend this coin?", asked
+/// of each coin that `holders`, ended and over for good, hold from outside what
+/// ended, and the coin set free where the answer is no: what is left as it is,
+/// [`give_back_on`] says. `dead` are the txids (lower case) that are over with
+/// them. Those set free, and as `kept` those that are not.
+async fn free_others_on(
+    conn: &mut SqliteConnection,
+    holders: &[i64],
+    dead: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Result<Settled> {
+    let mut given = Settled::default();
+    let unread = sqlx::query_scalar(super::unread_bytes::ANY_NOTE);
+    if unread.fetch_one(&mut *conn).await? {
+        return Ok(given);
+    }
+    let mut coins: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT o.output_id, o.satoshis FROM json_each(?) j \
+         CROSS JOIN outputs o ON o.spent_by = j.value \
          CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
          WHERE o.spendable = 0 AND m.status <> 'failed' AND {IS_COIN} \
            AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
                            WHERE c.output_id = o.output_id AND c.last_verdict = ?)"
     )))
-    .bind(serde_json::to_string(&holders)?)
+    .bind(serde_json::to_string(holders)?)
     .bind(LOCKED_VERDICT_SPENT_PROVEN)
     .fetch_all(&mut *conn)
     .await?;
-    let held = may_go_to_another_on(conn, &coins, &ended.dead_txids).await?;
-    coins.retain(|output_id| !held.contains(output_id));
+    let ids: Vec<i64> = coins.iter().map(|(output_id, _)| *output_id).collect();
+    let held = may_go_to_another_on(conn, &ids, dead).await?;
+    given.kept = counted(held.len());
+    coins.retain(|(output_id, _)| !held.contains(output_id));
     if coins.is_empty() {
-        return Ok(());
+        return Ok(given);
     }
-    let free = serde_json::to_string(&coins)?;
+    let ids: Vec<i64> = coins.iter().map(|(output_id, _)| *output_id).collect();
+    let free = serde_json::to_string(&ids)?;
     sqlx::query(
         "UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, \
            updated_at = ? WHERE output_id IN (SELECT value FROM json_each(?))",
@@ -374,16 +463,16 @@ pub(crate) async fn give_back_on(
     .bind(&free)
     .execute(&mut *conn)
     .await?;
-    let taken = super::stored_spenders::close_if_spent_here(conn, &coins, None).await?;
-    tracing::info!(
-        ended = ?holders,
-        given_back = coins.len().saturating_sub(taken.len()),
-        taken = taken.len(),
-        held = held.len(),
-        marker = "given_back_on_a_rivals_proof",
-        "a checked proof of a competing spend ended a payment: its other coins are free on that proof"
-    );
-    Ok(())
+    let taken = super::stored_spenders::close_if_spent_here(conn, &ids, None).await?;
+    for (output_id, satoshis) in &coins {
+        if taken.contains(output_id) {
+            given.kept = given.kept.saturating_add(1);
+        } else {
+            given.restored = given.restored.saturating_add(1);
+            given.restored_sats = and_held(given.restored_sats, *satoshis);
+        }
+    }
+    Ok(given)
 }
 
 /// Those of `coins` that a transaction spends which does not stand in this
@@ -472,6 +561,8 @@ impl StorageSqlx {
     /// outside the line is asked after. It
     /// is given back where an explorer lists it unspent, and else stays locked
     /// and is asked again (`locked_inputs`); without `services` every one is.
+    /// The answer counts with them the coins the end gave back itself, of the
+    /// actions never signed.
     ///
     /// The end is written, so no fault here is the caller's: it is logged, and
     /// the re-check adopts a coin left out.
@@ -480,7 +571,11 @@ impl StorageSqlx {
         services: Option<&dyn WalletServices>,
         ended: &Ended,
     ) -> Settled {
-        let mut settled = Settled::default();
+        // What is held is counted where it is asked after.
+        let mut settled = Settled {
+            kept: 0,
+            ..ended.given_back
+        };
         for id in ended.with_it.iter().chain(&ended.before) {
             if let Err(e) = self
                 .settle_coins_of(services, *id, ended, &mut settled)
