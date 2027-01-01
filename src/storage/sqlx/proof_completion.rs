@@ -22,10 +22,10 @@
 //! - the cause on the request's history (`provenOverFailed`, the rows).
 //!
 //! Another action of the wallet that spends one of its inputs has lost to the
-//! proof. One on its way (`unsigned`, `unprocessed`, `sending`, `unproven`) ends
-//! in the same write with what is built on it ([`end_what_it_beats_on`]); of any
-//! other, a `nosend` one among them, the proven txid is queued on its request as
-//! a competitor (`competitorsQueued`), and its caller aborts it.
+//! proof. One that reads `unsigned`, `unprocessed`, `nosend`, `sending` or
+//! `unproven` ends in the same write with what is built on it
+//! ([`end_what_it_beats_on`]); of any other the proven txid is queued on its
+//! request as a competitor (`competitorsQueued`).
 //!
 //! Every completion, a `failed` row or none, then tells `contested_change`
 //! (`record_standing_on`): the change of whatever shares a coin with it is
@@ -248,14 +248,14 @@ pub(crate) async fn complete_on_proof(
 
 /// WHAT THE COMPLETION BEATS, ended in the same write: every action of the
 /// wallet that spends a coin the proven transaction spends, `unsigned`,
-/// `unprocessed`, `sending` or `unproven`, by the road of a checked proof of a
-/// competing spend (`StorageSqlx::end_beaten_on`): its request `doubleSpend`,
+/// `unprocessed`, `nosend`, `sending` or `unproven`, by the road of a checked
+/// proof of a competing spend (`StorageSqlx::end_beaten_on`): its request `doubleSpend`,
 /// what is built on it ended with it, the coins the proof spends marked lost,
 /// no provider asked and none told it is posted. The coins it held beside them
 /// are free in the same write, on the same proof (`ended_line::give_back_on`).
 ///
-/// Left as it is: one its caller keeps (`nosend`, `nonfinal`), whose abort is
-/// theirs; a received one, which `beaten.rs` ends; one the chain shows; and
+/// A `nosend` one is no exception: its caller holds its bytes, and they can
+/// never be mined. Left as it is: a `nonfinal` one; a received one, which `beaten.rs` ends; one the chain shows; and
 /// all of them on a block the proof gate has not let through. Answers the
 /// txids of those ended.
 async fn end_what_it_beats_on(

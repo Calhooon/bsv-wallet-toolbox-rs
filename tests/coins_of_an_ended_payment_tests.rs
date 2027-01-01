@@ -17,6 +17,10 @@ mod common;
 
 use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::WalletInterface;
+use bsv_wallet_toolbox_rs::storage::{
+    AuthId, SentEndCause, SentMay, SentStanding, SentState, WalletStorageReader,
+    WalletStorageWriter,
+};
 use coins_back::*;
 
 /// The proof of X, a stranger's that spends `coin` of P, is checked by the
@@ -751,6 +755,120 @@ async fn the_abort_of_a_refused_payment_gives_its_coins_back_at_once() {
         "A: free
         B: free
         P failed/invalid, outputs closed
+        balance 20000
+        asked: nobody",
+    )
+    .await;
+}
+
+// ---- a payment its caller keeps
+
+/// What the wallet tells a person of `name`.
+async fn standing(s: &Scene, name: &str) -> SentStanding {
+    let key = s.root.public_key().to_hex();
+    let (user, _) = s.store.find_or_insert_user(&key).await.unwrap();
+    let auth = AuthId::with_user_id(&user.identity_key, user.user_id);
+    let said = s.store.sent_standing(&auth, &s.txid(name)).await;
+    said.unwrap().unwrap()
+}
+
+/// P, signed with `noSend` and never posted here, ends in the write that stores
+/// the checked proof of X, a payment in that spends A: B is free in that write,
+/// with nobody asked. P then reads as any payment a proof has beaten.
+#[tokio::test]
+async fn a_no_send_payment_ends_on_a_rivals_checked_proof_and_gives_its_other_coin_back() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+    let (x, told) = s.payment_in("X", "A", 9_000);
+    let height = s.net.mines(&x);
+    s.paid_to_us("X", &x, height, told).await.unwrap();
+    let after = "A: held by P (spent-proven)
+        B: free
+        P failed/doubleSpend, outputs closed
+        X completed/no request, outputs free
+        balance 19000
+        asked:";
+    let asked = "header x1, root A x1, root B x1, root X x1";
+    s.reads("X is received with its proof", &format!("{after} {asked}"))
+        .await;
+    let said = standing(&s, "P").await;
+    let SentState::Ended(end) = &said.state else {
+        panic!("{said:?}");
+    };
+    assert_eq!(end.cause, SentEndCause::RivalProven);
+    assert_eq!(end.rival, Some((s.txid("X"), Some(height))));
+    assert!(end.beaten);
+    assert_eq!((said.may, said.because), (SentMay::PayAgain, None));
+    assert_eq!(
+        s.abort("P").await,
+        "Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted"
+    );
+    s.next_pass().await;
+    s.reads("the next pass", &format!("{after} header x1"))
+        .await;
+    s.the_day().await;
+    let asked = "header x428, path P x24, status P x24";
+    s.reads("a day later", &format!("{after} {asked}")).await;
+    s.pay("N", &["B"], 2_000, Made::Queued).await;
+}
+
+/// P2, built on the change of the `noSend` P, ends in P's write whatever it
+/// reads, and its other coin C is free in that write as P's B is.
+#[tokio::test]
+async fn what_is_built_on_a_beaten_no_send_payment_ends_with_it() {
+    for (made, ended) in [
+        (Made::Unsigned, "failed/no request"),
+        (Made::NoSend, "failed/invalid"),
+    ] {
+        let mut s = Scene::with(&["A", "B", "C"]).await;
+        s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+        s.pay_on_waiting("P2", ("P", &["C"]), 12_000, made).await;
+        let (x, told) = s.payment_in("X", "A", 9_000);
+        let height = s.net.mines(&x);
+        s.forget_who_was_asked();
+        s.paid_to_us("X", &x, height, told).await.unwrap();
+        s.reads(
+            &format!("P2 {made:?}"),
+            &format!(
+                "A: held by P (spent-proven)
+                 B: free
+                 C: free
+                 P failed/doubleSpend, outputs held by P2
+                 P2 {ended}, outputs closed
+                 X completed/no request, outputs free
+                 balance 29000
+                 asked: header x1, root X x1"
+            ),
+        )
+        .await;
+    }
+}
+
+/// With no transaction beside it that spends its coins, a `noSend` payment is
+/// its caller's: it stands, holding both, through the day, and the abort gives
+/// both back.
+#[tokio::test]
+async fn a_no_send_payment_with_no_rival_keeps_its_coins_until_its_abort() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A", "B"], 12_000, Made::NoSend).await;
+    s.forget_who_was_asked();
+    s.next_pass().await;
+    s.the_day().await;
+    s.reads(
+        "a day later",
+        "A: held by P
+        B: held by P
+        P nosend/nosend, outputs free
+        balance 7962
+        asked: header x429, path P x1",
+    )
+    .await;
+    assert_eq!(s.abort("P").await, "aborted: true");
+    s.reads(
+        "P is aborted",
+        "A: free
+        B: free
+        P failed/invalid, outputs free, not listed
         balance 20000
         asked: nobody",
     )
