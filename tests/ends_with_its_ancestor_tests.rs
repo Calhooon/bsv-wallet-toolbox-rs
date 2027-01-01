@@ -33,8 +33,12 @@ async fn every_road_ends_what_is_built_on_the_payment_it_ends() {
         let left = line.open_and_recorded().await;
         let held = line.outside_coin_is_held().await;
         // The review asks an explorer after the commit, and it lists the coin.
-        let asks = matches!(road, Road::InvalidWord | Road::LeftByAnOlderStore);
-        if answered.is_err() || !ended || left != (0, 0) || held == asks {
+        // A competitor's checked proof frees it in the write, nobody asked.
+        let freed = matches!(
+            road,
+            Road::InvalidWord | Road::LeftByAnOlderStore | Road::Beaten
+        );
+        if answered.is_err() || !ended || left != (0, 0) || held == freed {
             wrong.push(format!(
                 "{road:?}: {answered:?} {words:?} (open, recorded) {left:?} held {held}"
             ));

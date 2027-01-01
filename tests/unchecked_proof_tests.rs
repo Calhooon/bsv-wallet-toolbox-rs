@@ -189,7 +189,8 @@ async fn a_proof_asked_for_as_a_competitors() {
 
 /// `internalizeAction` brings T where the store holds no row of it, its request
 /// left or gone: refuted, nothing is written; not aged, T is a payment that waits
-/// for its proof. L stands and holds its coins.
+/// for its proof. L stands and holds its coins. Checked, L ends and its other coin
+/// is free.
 #[tokio::test]
 async fn a_proof_internalize_action_brings_of_a_payment_the_store_has_no_row_of() {
     for request_word in ["nosend", "none"] {
@@ -222,7 +223,7 @@ async fn a_proof_internalize_action_brings_of_a_payment_the_store_has_no_row_of(
                 s.holder(&s.b).await,
             );
             let want = match block {
-                Block::Aged => ("accepted", Some("completed"), 1, "failed", "L"),
+                Block::Aged => ("accepted", Some("completed"), 1, "failed", "free"),
                 Block::Refuted => ("refused by its root", None, 0, "unproven", "L"),
                 Block::Young => ("accepted", Some("unproven"), 0, "unproven", "L"),
             };
