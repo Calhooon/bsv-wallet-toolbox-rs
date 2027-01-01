@@ -13,7 +13,10 @@ use super::named_input_tests::{
 };
 use super::own_word_tests::past_the_memory_budget;
 use crate::services::mock::MockWalletServices;
-use crate::storage::client::{read_create_action_args, read_list_outputs_args, StorageClient};
+use crate::storage::client::{
+    read_create_action_args, read_find_outputs_args, read_find_proven_tx_reqs_args,
+    read_list_outputs_args, StorageClient,
+};
 use crate::storage::{
     AuthId, MonitorStorage, StorageProcessActionArgs, WalletStorageReader, WalletStorageSync,
     WalletStorageWriter,
@@ -211,14 +214,13 @@ impl Server {
             }
             "listActions" => answered(store.list_actions(&auth(), read(&params[1])).await, form),
             "findOutputsAuth" => {
-                // The wire's `partial` holds the filter's fields.
-                let mut args = params[1].clone();
-                let partial = args["partial"].take();
-                let fields = args.as_object_mut().unwrap();
-                fields.extend(partial.as_object().cloned().unwrap_or_default());
-                answered(store.find_outputs(&auth(), read(&args)).await, form)
+                let args = read_find_outputs_args(params[1].clone()).unwrap();
+                answered(store.find_outputs(&auth(), args).await, form)
             }
-            "findProvenTxReqs" => answered(store.find_proven_tx_reqs(read(&params[0])).await, form),
+            "findProvenTxReqs" => {
+                let args = read_find_proven_tx_reqs_args(params[0].clone()).unwrap();
+                answered(store.find_proven_tx_reqs(args).await, form)
+            }
             "getSyncChunk" => answered(store.get_sync_chunk(read(&params[0])).await, form),
             "processSyncChunk" => {
                 let mut chunk = params[1].clone();

@@ -30,7 +30,11 @@ decisions that need the owner.
 `wire.rs` also holds the server's side: a host over a store of this crate reads
 `createAction` with `read_create_action_args` and `listOutputs` with
 `read_list_outputs_args`, which take the reference's shape alone and refuse an
-earlier client's, or a flag that contradicts the arguments, by the field's name.
+earlier client's, or a flag that contradicts the arguments, by the field's name;
+and each find call with its own `read_find_*_args`, which lift `partial` and refuse,
+by its name, a filter the store does not find by (#999). A filter added to a find
+call goes in `filters_in_partial` or in its reader's list, and in
+`tests/find_over_the_client_tests.rs`.
 `list_outputs` fails with `StorageError` where the answer lacks what `include` asked for.
 A txid that is not there yet (empty, null or absent, of an unsigned action) is read as
 this crate's store answers it, in one place, `txid_not_there` (#1004): 64 zeros in
@@ -40,12 +44,12 @@ this crate's store answers it, in one place, `txid_not_there` (#1004): 64 zeros 
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `mod.rs` | 73 | Module exports and usage documentation |
+| `mod.rs` | 77 | Module exports and usage documentation |
 | `auth.rs` | 969 | BRC-31 authentication: nonce creation, request signing, response verification |
 | `json_rpc.rs` | 520 | JSON-RPC 2.0 protocol types (`JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`) and the server's WalletError reader (#436) |
 | `storage_client.rs` | 2713 | `StorageClient` implementation of `WalletStorageProvider` + `MonitorStorage` |
-| `wire.rs` | 538 | Request shapes, reference result aliases, and a server's reading of a request |
-| `wire_tests.rs` | 787 | Reference responses and outgoing-name regressions |
+| `wire.rs` | 622 | Request shapes, reference result aliases, and a server's reading of a request |
+| `wire_tests.rs` | 881 | Reference responses and outgoing-name regressions |
 | `brc104_bounds_tests.rs` | 161 | beta.3's BRC-104 response bounds through the authenticated client (#423) |
 | `volunteered_certificate_tests.rs` | 178 | A certificateResponse volunteered to the policyless client, refused in bsv-rs's words (#488) |
 | `refusal_class_tests.rs` | 352 | A server refusal per class through loopback mockito, and through a `Wallet` (#436) |

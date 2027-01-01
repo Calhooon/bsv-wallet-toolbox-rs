@@ -7,17 +7,19 @@
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::{Transaction, TransactionInput};
 use bsv_rs::wallet::ProtoWallet;
-use bsv_wallet_toolbox_rs::storage::client::StorageClient;
+use bsv_wallet_toolbox_rs::storage::client::{
+    read_find_certificates_args, read_find_output_baskets_args, read_find_outputs_args,
+    read_find_proven_tx_reqs_args, read_find_transactions_args, StorageClient,
+};
 use bsv_wallet_toolbox_rs::storage::entities::{ProvenTxReqStatus, TransactionStatus};
 use bsv_wallet_toolbox_rs::storage::{
     FindCertificatesArgs, FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs,
     FindSincePagedArgs, FindTransactionsArgs, Paged,
 };
 use bsv_wallet_toolbox_rs::{
-    AuthId, Error, Result, StorageSqlx, WalletStorageReader, WalletStorageWriter,
+    AuthId, Result, StorageSqlx, WalletStorageReader, WalletStorageWriter,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 /// The transactions' statuses, by id from 1.
@@ -128,28 +130,31 @@ async fn output(store: &StorageSqlx, id: i64, of: i64, vout: i64, basket: i64) {
         .execute(store.writer()).await.unwrap();
 }
 
-/// The server's answer, over the store it holds. It answers for its
-/// connection's user.
+/// The server's answer, over the store it holds, each call's arguments by this
+/// crate's own reader. It answers for its connection's user.
 async fn answer(store: StorageSqlx, auth: AuthId, body: Value) -> Result<Value> {
-    fn read<T: DeserializeOwned>(args: &Value) -> Result<T> {
-        serde_json::from_value(args.clone()).map_err(Error::JsonError)
-    }
-    let (params, auth) = (&body["params"], &auth);
+    let auth = &auth;
+    let params = |at: usize| body["params"][at].clone();
     let found = match body["method"].as_str().unwrap() {
         "findCertificatesAuth" => {
-            serde_json::to_value(store.find_certificates(auth, read(&params[1])?).await?)
+            let args = read_find_certificates_args(params(1))?;
+            serde_json::to_value(store.find_certificates(auth, args).await?)
         }
         "findOutputBaskets" => {
-            serde_json::to_value(store.find_output_baskets(auth, read(&params[1])?).await?)
+            let args = read_find_output_baskets_args(params(1))?;
+            serde_json::to_value(store.find_output_baskets(auth, args).await?)
         }
         "findOutputsAuth" => {
-            serde_json::to_value(store.find_outputs(auth, read(&params[1])?).await?)
+            let args = read_find_outputs_args(params(1))?;
+            serde_json::to_value(store.find_outputs(auth, args).await?)
         }
         "findProvenTxReqs" => {
-            serde_json::to_value(store.find_proven_tx_reqs(read(&params[0])?).await?)
+            let args = read_find_proven_tx_reqs_args(params(0))?;
+            serde_json::to_value(store.find_proven_tx_reqs(args).await?)
         }
         "findTransactions" => {
-            serde_json::to_value(store.find_transactions(read(&params[0])?).await?)
+            let args = read_find_transactions_args(params(0))?;
+            serde_json::to_value(store.find_transactions(args).await?)
         }
         other => panic!("{other} is not served here"),
     };

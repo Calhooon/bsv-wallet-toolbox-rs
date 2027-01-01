@@ -69,6 +69,16 @@ earlier client of this crate sends, naming the field. Reading the request as
 bsv-rs's own type does not refuse the older shape and drops the two `listOutputs`
 flags unread. `tests/storage_wire_coin_tests.rs` is such a server over a real store.
 
+The find calls have a reader each: `read_find_certificates_args`,
+`read_find_output_baskets_args` and `read_find_outputs_args` for `params[1]`,
+`read_find_proven_tx_reqs_args` and `read_find_transactions_args` for `params[0]`.
+They lift the filters that the wire holds in `partial`, which a reading of the
+request as the trait's own type drops: the answer is then every row. A filter the
+store does not find by, in `partial` or beside it, is refused by its name, and so is
+one of `partial`'s own that stands outside it (#999).
+`tests/find_over_the_client_tests.rs` is such a server: each call and filter beside
+the same call of its store.
+
 A `createAction` flag that contradicts the arguments is refused by its name, and
 none is handed to the store, which acts on the arguments alone: `isNoSend` is
 `options.noSend`; `isDelayed` is `options.acceptDelayedBroadcast`; `isSendWith` is

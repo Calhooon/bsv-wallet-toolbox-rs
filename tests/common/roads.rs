@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::wallet::ProtoWallet;
-use bsv_wallet_toolbox_rs::storage::client::StorageClient;
+use bsv_wallet_toolbox_rs::storage::client::{read_find_proven_tx_reqs_args, StorageClient};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, StorageSqlx, WalletStorageManager};
 
@@ -79,15 +79,8 @@ pub async fn answer(
     auth: AuthId,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, Error> {
-    /// The parameter at `at`; a `partial` lies flat here.
     fn param<T: serde::de::DeserializeOwned>(body: &serde_json::Value, at: usize) -> T {
-        let mut value = body["params"][at].clone();
-        if let Some(object) = value.as_object_mut() {
-            if let Some(serde_json::Value::Object(partial)) = object.remove("partial") {
-                object.extend(partial);
-            }
-        }
-        serde_json::from_value(value).unwrap()
+        serde_json::from_value(body["params"][at].clone()).unwrap()
     }
     let auth = &auth;
     let result = match body["method"].as_str().unwrap() {
@@ -97,7 +90,8 @@ pub async fn answer(
             serde_json::to_value(store.internalize_action(auth, param(&body, 1)).await?)
         }
         "findProvenTxReqs" => {
-            serde_json::to_value(store.find_proven_tx_reqs(param(&body, 0)).await?)
+            let args = read_find_proven_tx_reqs_args(param(&body, 0))?;
+            serde_json::to_value(store.find_proven_tx_reqs(args).await?)
         }
         "makeAvailable" => serde_json::to_value(store.make_available().await?),
         "findOrInsertUser" => {
