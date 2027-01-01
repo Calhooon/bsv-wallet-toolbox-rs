@@ -315,7 +315,8 @@ async fn end_what_it_beats_on(
 
 /// Every other transaction the store records as spending one of `txid`'s
 /// input outpoints (read from the store's copy that hashes to `txid`), not
-/// itself ended: the losers of the proven conflict.
+/// itself ended: the losers of the proven conflict. Not one whose txid is
+/// stored as bytes, which has no request by it to be queued on.
 pub(crate) async fn losers_of(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<String>> {
     let Some(tx) = super::abort_recovery::held_transaction_on(conn, txid).await? else {
         return Ok(Vec::new());
@@ -325,7 +326,7 @@ pub(crate) async fn losers_of(conn: &mut SqliteConnection, txid: &str) -> Result
         let found: Vec<String> = sqlx::query_scalar(
             "SELECT t.txid FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by \
              WHERE lower(o.txid) = lower(?) AND o.vout = ? AND t.txid <> ? \
-               AND t.status NOT IN ('failed', 'completed')",
+               AND t.status NOT IN ('failed', 'completed') AND typeof(t.txid) = 'text'",
         )
         .bind(&source_txid)
         .bind(i64::from(vout))

@@ -29,10 +29,11 @@
 //! ([`StorageSqlx::close_the_spent`]): an older version opens a coin and leaves
 //! no bytes that tell of it.
 //!
-//! A ROW WHOSE `txid` IS STORED AS NO TEXT is left as it is by either, named in
-//! the one warning of the opening that read it, and the others go on: no seek
-//! by a txid finds it, so the index has nothing of it. Another table's row of
-//! the same transaction is read for itself.
+//! A ROW WHOSE `txid` IS STORED AS BYTES is left as it is by either and the others
+//! go on: no seek by a txid finds it, so the index has nothing of it. Every
+//! opening looks at each such row by itself, whatever the marks say, and names
+//! it (`unread_rows`): the coins its bytes spend are closed as spent by it. Another table's row of the
+//! same transaction is read for itself.
 //!
 //! WHAT NEITHER SHOWS: bytes an older version's sync puts in a row of
 //! `transactions` this store already had, under the stamp the other store gave
@@ -45,18 +46,20 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
+use sqlx::sqlite::SqliteRow;
 use sqlx::SqliteConnection;
 
 use super::recovery_records::{input_rows, write_inputs_on, InputRow};
 use super::spends::{who_spends, Outpoint};
 use super::storage_sqlx::StorageSqlx;
-use super::stored_rows::{get, Unreadable};
+use super::stored_rows::{get, is_bytes, Unreadable};
 use super::unread_bytes::{read_written_on, WRITTEN};
+use super::unread_rows::{self, ANY};
 use crate::error::Result;
 
 /// The tables that hold a transaction's bytes, each with its row number.
 /// `transactions` is first: a copy it holds is not read again from another.
-const HOLDERS: [(&str, &str); 3] = [
+pub(super) const HOLDERS: [(&str, &str); 3] = [
     ("transactions", "transaction_id"),
     ("proven_txs", "proven_tx_id"),
     ("proven_tx_reqs", "proven_tx_req_id"),
@@ -99,6 +102,15 @@ const OPEN_AND_NAMED: &str = "\
     FROM outputs o \
     WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM tx_inputs i \
       WHERE i.source_txid = source AND i.source_vout = o.vout AND i.vin IS NOT NULL)";
+
+/// The open coins the records of the transactions `?1` name (`unread_rows`), in the
+/// same columns: the open coins are read through.
+const OPEN_AND_RECORDED: &str = "\
+    SELECT o.output_id, o.user_id, r.other_txid, o.vout \
+    FROM outputs o JOIN transactions m ON m.transaction_id = o.transaction_id \
+      JOIN action_relations r ON r.other_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
+        AND r.kind = 'names:' || o.vout AND r.holds = 1 \
+    WHERE o.spendable = 1 AND r.transaction_id IN (SELECT value FROM json_each(?1))";
 
 /// The rows a later opening reads at a time.
 const READ_ROWS: usize = 1_000;
@@ -150,6 +162,8 @@ struct Since {
     marks: Vec<(String, i64)>,
     rows: usize,
     missing: BTreeSet<String>,
+    /// The rows whose txid is stored as bytes.
+    unread: unread_rows::Found,
 }
 
 /// When the opening that set the marks began, as SQLite spells it
@@ -187,10 +201,10 @@ impl StorageSqlx {
 
     /// [`Self::make_index_whole`], the rows it leaves in `left`.
     async fn read_what_is_missing(&self, left: &mut Unreadable) -> Result<()> {
-        let (whole, noted): (bool, bool) = sqlx::query_as(
+        let (whole, noted, any): (bool, bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ? AND value = 1), \
-               EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?)",
-        )
+               EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?), {ANY}"
+        )))
         .bind(WHOLE)
         .bind(WRITTEN)
         .fetch_one(self.pool())
@@ -201,11 +215,8 @@ impl StorageSqlx {
             self.set_cache(was).await?;
             read?;
         }
-        // What the first reading left it has in `left` already.
-        let mut again = Unreadable::default();
-        let since = self.read_since(if whole { left } else { &mut again });
-        let since = since.await?;
-        if whole && !noted && since.missing.is_empty() {
+        let since = self.read_since(whole, any, left).await?;
+        if whole && !noted && since.missing.is_empty() && since.unread.is_recorded() {
             if since.rows > RE_READ {
                 if let Err(e) = self.move_marks(&since).await {
                     tracing::debug!(error = %e, "the rows read are indexed, and are read again by the next opening");
@@ -214,13 +225,13 @@ impl StorageSqlx {
         } else if whole && self.is_read_only().await? {
             // It opens no coin: it is read as it is, as one above this
             // version's floor.
-            tracing::warn!("the store is read-only and an earlier version wrote to it: what that spends is not indexed");
+            tracing::warn!("the store is read-only and holds what an earlier version wrote, or a row whose txid is bytes: what that spends is not indexed");
             return Ok(());
         } else {
             self.move_marks(&since).await?;
             self.read_noted_in().await?;
         }
-        self.close_the_spent(whole).await
+        self.close_the_spent(whole, &since.unread.standing).await
     }
 
     /// Reads the index in again from every row the store holds, as the first
@@ -250,10 +261,13 @@ impl StorageSqlx {
     }
 
     /// Reads the rows an older version may have written since the marks were
-    /// set, on a reader.
-    async fn read_since(&self, left: &mut Unreadable) -> Result<Since> {
+    /// set, on a reader; and where the store holds `any`, the rows whose txid is
+    /// bytes. What the first reading left it has in `left` already.
+    async fn read_since(&self, whole: bool, any: bool, left: &mut Unreadable) -> Result<Since> {
         let mut conn = self.pool().acquire().await?;
+        let mut again = Unreadable::default();
         let mut since = Since {
+            unread: unread_rows::Found::default(),
             began: Utc::now(),
             marks: Vec::new(),
             rows: 0,
@@ -265,13 +279,15 @@ impl StorageSqlx {
             since.rows = since.rows.saturating_add(rows.len());
             since.marks.extend(last.map(|last| (mark(table), last)));
             for rows in rows.chunks(READ_ROWS) {
-                let missing = not_indexed_on(&mut conn, (table, id), rows, &mut read, left).await?;
-                since.missing.extend(missing);
+                let left = if whole { &mut *left } else { &mut again };
+                let missing = not_indexed_on(&mut conn, (table, id), rows, &mut read, left);
+                since.missing.extend(missing.await?);
             }
         }
         // Whole bytes put where damaged ones were (a sync's proof).
         let mended = super::unread_bytes::noted_and_held_on(&mut conn).await?;
         since.missing.extend(mended);
+        since.unread = unread_rows::look_on(&mut conn, any, left).await?;
         Ok(since)
     }
 
@@ -282,6 +298,7 @@ impl StorageSqlx {
         for txid in &since.missing {
             super::unread_bytes::note_written_on(&mut write, txid).await?;
         }
+        since.unread.record_on(&mut write).await?;
         for (key, value) in &since.marks {
             if *value > 0 {
                 set_on(&mut write, key, *value).await?;
@@ -301,9 +318,10 @@ impl StorageSqlx {
     /// stands spends, and says that the first reading is over. Looked for at
     /// every opening, on a reader, whatever was read into the index: such a
     /// version opens a coin and stores no bytes with it. Where the first
-    /// reading was over (`whole`) and there is none, nothing is written.
-    async fn close_the_spent(&self, whole: bool) -> Result<()> {
-        let spent = open_and_spent_on(&mut *self.pool().acquire().await?).await?;
+    /// reading was over (`whole`) and there is none, nothing is written. `unread`
+    /// are the payments whose row's txid is bytes.
+    async fn close_the_spent(&self, whole: bool, unread: &[i64]) -> Result<()> {
+        let spent = open_and_spent_on(&mut *self.pool().acquire().await?, unread).await?;
         if whole && spent.is_empty() {
             return Ok(());
         }
@@ -429,10 +447,19 @@ impl StorageSqlx {
     }
 }
 
-/// The open coins a transaction that stands spends, as the index has it.
-async fn open_and_spent_on(conn: &mut SqliteConnection) -> Result<Vec<i64>> {
-    let named: Vec<(i64, i64, String, u32)> =
-        sqlx::query_as(OPEN_AND_NAMED).fetch_all(&mut *conn).await?;
+/// The open coins a transaction that stands spends, as the index has it, and as
+/// the records of `unread` do.
+async fn open_and_spent_on(conn: &mut SqliteConnection, unread: &[i64]) -> Result<Vec<i64>> {
+    type Named = (i64, i64, String, u32);
+    let named: Vec<Named> = sqlx::query_as(OPEN_AND_NAMED).fetch_all(&mut *conn).await?;
+    let mut named: BTreeSet<Named> = named.into_iter().collect();
+    if !unread.is_empty() {
+        let recorded: Vec<Named> = sqlx::query_as(OPEN_AND_RECORDED)
+            .bind(serde_json::to_string(unread)?)
+            .fetch_all(&mut *conn)
+            .await?;
+        named.extend(recorded);
+    }
     let mut by_user: BTreeMap<i64, (Vec<i64>, Vec<Outpoint>)> = BTreeMap::new();
     for (output, user, txid, vout) in named {
         let (outputs, coins) = by_user.entry(user).or_default();
@@ -503,7 +530,7 @@ async fn rows_since_on(
 /// Of the `rows` of `table`, the txids of those whose bytes the index neither
 /// holds every input of nor notes as not to be read. `read` is of the txids
 /// whose own bytes were read, from whichever table: their other copies are not.
-/// A row whose txid cannot be read goes to `left`.
+/// A row whose txid cannot be read goes to `left`, but one stored as bytes.
 async fn not_indexed_on(
     conn: &mut SqliteConnection,
     (table, id): (&str, &str),
@@ -521,10 +548,9 @@ async fn not_indexed_on(
         .fetch(&mut *conn);
     let (mut inputs, mut unread): (Vec<InputRow>, Vec<String>) = Default::default();
     while let Some(row) = held.try_next().await? {
-        let Some(txid) = left.or_left(get::<&str>(&row, "txid"))? else {
+        let Some(txid) = text_of(&row, left)? else {
             continue;
         };
-        let txid = txid.to_ascii_lowercase();
         if read.contains(&txid) {
             continue;
         }
@@ -561,9 +587,20 @@ async fn not_indexed_on(
     Ok(missing)
 }
 
+/// The txid of a row, in lower case; `None` where it cannot be read: one stored as
+/// bytes, which `unread_rows` names, or another, which goes to `left`.
+fn text_of(row: &SqliteRow, left: &mut Unreadable) -> Result<Option<String>> {
+    let read = get::<&str>(row, "txid");
+    if read.is_err() && is_bytes(row, "txid") {
+        return Ok(None);
+    }
+    Ok(left.or_left(read)?.map(str::to_ascii_lowercase))
+}
+
 /// Reads the next batch of `table` into the index and moves its mark: how
 /// many rows it read and the last one's number, `None` with none left. A row
-/// whose txid cannot be read goes to `left`, and the mark moves past it.
+/// whose txid cannot be read goes to `left`, but one stored as bytes, and the
+/// mark moves past it: `unread_rows` looks at each such row by itself.
 async fn index_on(
     conn: &mut SqliteConnection,
     table: &str,
@@ -583,10 +620,9 @@ async fn index_on(
             break;
         };
         (read, to) = (read.saturating_add(1), get(&row, id)?);
-        let Some(txid) = left.or_left(get::<&str>(&row, "txid"))? else {
+        let Some(txid) = text_of(&row, left)? else {
             continue;
         };
-        let txid = txid.to_ascii_lowercase();
         let raw: Option<&[u8]> = get(&row, "raw_tx")?;
         let Some(raw) = raw.filter(|raw| !raw.is_empty() && !txid.is_empty()) else {
             continue;

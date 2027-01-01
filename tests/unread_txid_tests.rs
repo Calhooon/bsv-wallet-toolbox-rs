@@ -116,10 +116,10 @@ async fn missing(store: &StorageSqlx) -> Vec<(String, i64, String)> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Met {
     AtFirst,
-    /// By a later one that reads it: it was stamped, or came, since.
+    /// A later one, by a stamp or a mark that has it read the row.
     Later,
-    /// By a later one, past what it reads.
-    Never,
+    /// A later one, past its marks and with no stamp.
+    BelowTheMarks,
 }
 
 /// The store 0.13.10 left, the txid of one row stored as `bytes`.
@@ -143,16 +143,15 @@ async fn damaged(table: &str, id: &str, row: i64, bytes: &str, met: Met) -> File
 }
 
 /// The store opens at both doors, and again: the row is left as it is, named
-/// once by each opening that reads it, and what every other row spends is in
-/// the index. The first opening's mark goes past the row, so the next one does
-/// not read it.
+/// once by every opening, wherever the marks stand, and what every other row
+/// spends is in the index.
 #[tokio::test]
 async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
     let (heard, _guard) = warnings::Warnings::heard();
     for (table, id, row) in ROWS {
         for bytes in BYTES {
             for by in [By::MakeAvailable, By::Migrate] {
-                for met in [Met::AtFirst, Met::Later, Met::Never] {
+                for met in [Met::AtFirst, Met::Later, Met::BelowTheMarks] {
                     let scene = format!("{table}, {bytes}, by {by:?}, met {met:?}");
                     let file = damaged(table, id, row, bytes, met).await;
                     let txid = format!("SELECT hex(txid) FROM {table} WHERE {id} = {row}");
@@ -161,12 +160,7 @@ async fn an_opening_leaves_a_txid_stored_as_bytes_and_names_it() {
                         let store = opened(&file, by).await;
                         let store = store.unwrap_or_else(|e| panic!("{scene}, {again}: {e}"));
                         let named = heard.with(LEFT);
-                        let reads = match met {
-                            Met::AtFirst => !again,
-                            Met::Later => true,
-                            Met::Never => false,
-                        };
-                        assert_eq!(named.len(), usize::from(reads), "{scene}: {named:?}");
+                        assert_eq!(named.len(), 1, "{scene}: {named:?}");
                         let entity = match table {
                             "transactions" => "transaction",
                             "proven_tx_reqs" => "provenTxReq",

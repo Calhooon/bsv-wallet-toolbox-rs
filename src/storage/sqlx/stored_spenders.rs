@@ -448,8 +448,8 @@ pub(crate) async fn close_released_on(
     Ok(shut)
 }
 
-/// [`close_released_on`], and an output still open beside a payment whose
-/// bytes could not be read is held (`unread_bytes::hold_beside_on`), but for
+/// [`close_released_on`], and an output still open beside a payment that
+/// cannot be read is held (`unread_bytes::hold_beside_on`), but for
 /// one of `ending`, what is built on `ended` and ends with it. Returns the
 /// outputs not open.
 pub(crate) async fn close_or_hold_on(
@@ -464,7 +464,7 @@ pub(crate) async fn close_or_hold_on(
         members.any(|member| member.eq_ignore_ascii_case(txid))
     };
     let mut beside = super::unread_bytes::settle_on(conn).await?;
-    beside.retain(|txid| !ends(txid));
+    beside.txids.retain(|txid| !ends(txid));
     shut.extend(super::unread_bytes::hold_beside_on(conn, &beside, outputs, ended).await?);
     Ok(shut)
 }
