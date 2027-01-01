@@ -148,6 +148,21 @@ pub(crate) enum Stored {
     Nothing,
 }
 
+/// The copies the rows of the txid `?1` hold, those that spell it so.
+const COPIES: &str = "\
+    SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND length(raw_tx) > 0";
+
+/// The same, in capitals and in small letters too.
+const COPIES_HOWEVER_SPELLED: &str = "\
+    SELECT raw_tx FROM proven_tx_reqs \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM transactions \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM proven_txs \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0";
+
 /// The same read ([`bytes_of_on`]), for a caller that must say why it has none.
 pub(crate) async fn stored_on(
     conn: &mut SqliteConnection,
@@ -157,26 +172,23 @@ pub(crate) async fn stored_on(
     if let Some(read) = read.filter(|raw| hashes_to(raw, txid)) {
         return Ok(Stored::Own(read));
     }
-    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0",
-    )
-    .bind(txid)
-    .fetch_all(&mut *conn)
-    .await?;
+    // By the spelling given, which is nearly every row's; by each one where no
+    // such row holds the right copy.
     let mut others = Stored::Nothing;
-    for raw in copies {
-        if hashes_to(&raw, txid) {
-            return Ok(Stored::Own(raw));
-        }
-        if Transaction::from_binary(&raw).is_ok() {
-            others = Stored::Anothers;
-        } else if matches!(others, Stored::Nothing) {
-            others = Stored::NotOne;
+    for ask in [COPIES, COPIES_HOWEVER_SPELLED] {
+        let copies: Vec<Vec<u8>> = sqlx::query_scalar(ask)
+            .bind(txid)
+            .fetch_all(&mut *conn)
+            .await?;
+        for raw in copies {
+            if hashes_to(&raw, txid) {
+                return Ok(Stored::Own(raw));
+            }
+            if Transaction::from_binary(&raw).is_ok() {
+                others = Stored::Anothers;
+            } else if matches!(others, Stored::Nothing) {
+                others = Stored::NotOne;
+            }
         }
     }
     Ok(others)
