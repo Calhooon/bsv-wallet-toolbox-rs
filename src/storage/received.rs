@@ -2,8 +2,11 @@
 //! waits: declared without a feature gate, so a wallet over a remote store
 //! names the same types.
 
+use bsv_rs::transaction::Txid;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::sent::SentEndCause;
 use super::traits::{ReviewActionResultStatus, SendWithResult, StorageInternalizeActionResult};
 
 /// When a received payment is counted, and when any action may spend it
@@ -86,6 +89,68 @@ pub struct ReceivedStanding {
     /// `underReceivedRule`, or `underReceivedRule:<txid>` with this one's txid.
     /// The two are given the payment's own coin alike.
     pub named: ReceivedSpend,
+    /// How it ended; `None` for one that has not ([`ReceivedState::Ended`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<ReceivedEnd>,
+}
+
+/// How a received payment ended, as recorded when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ReceivedEnd {
+    /// Why. [`SentEndCause::NotKnown`] where the store has no reason on
+    /// record.
+    pub cause: SentEndCause,
+    /// The transaction whose checked proof spends a coin of it, or of the
+    /// payment it is built on, and that proof's height: the money went
+    /// elsewhere.
+    #[serde(with = "rival_text")]
+    pub rival: Option<(Txid, Option<u32>)>,
+    /// The payment it was built on, which ended first.
+    #[serde(with = "txid_text")]
+    pub over: Option<Txid>,
+    /// When it ended.
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// A txid as its 64 hexadecimal digits, or none.
+mod txid_text {
+    use super::Txid;
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(txid: &Option<Txid>, to: S) -> Result<S::Ok, S::Error> {
+        txid.map(|txid| txid.to_string()).serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Txid>, D::Error> {
+        let text = Option::<String>::deserialize(from)?;
+        text.map(|text| Txid::from_hex(&text))
+            .transpose()
+            .map_err(D::Error::custom)
+    }
+}
+
+/// The same beside a height.
+mod rival_text {
+    use super::Txid;
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    type Rival = Option<(Txid, Option<u32>)>;
+
+    pub fn serialize<S: Serializer>(rival: &Rival, to: S) -> Result<S::Ok, S::Error> {
+        rival
+            .map(|(txid, height)| (txid.to_string(), height))
+            .serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Rival, D::Error> {
+        let rival = Option::<(String, Option<u32>)>::deserialize(from)?;
+        rival
+            .map(|(text, height)| Ok((Txid::from_hex(&text)?, height)))
+            .transpose()
+            .map_err(|why: bsv_rs::Error| D::Error::custom(why))
+    }
 }
 
 /// May an action spend the coin of a received payment, and from which word:

@@ -105,7 +105,8 @@ pub struct SentEnd {
     pub beaten: bool,
 }
 
-/// Why a payment the wallet made ended.
+/// Why a payment ended: one the wallet made ([`SentEnd`]), or one it received
+/// (`ReceivedEnd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -126,7 +127,14 @@ pub enum SentEndCause {
     RequestInvalid,
     /// It was built on a payment that ended ([`SentEnd::over`]).
     BuiltOnEnded,
-    /// Nothing says why: an earlier version ended it.
+    /// A received payment that no broadcaster and no node took, offered as
+    /// often as the store offers one: the money never arrived. Not answered of
+    /// one the wallet made.
+    NobodyTookIt,
+    /// A received payment whose post failed as it came in. Not answered of one
+    /// the wallet made.
+    PostFailed,
+    /// Nothing says why: an earlier version ended it, or another store did.
     NotKnown,
 }
 

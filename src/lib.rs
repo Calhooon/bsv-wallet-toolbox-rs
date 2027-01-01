@@ -97,7 +97,7 @@ pub use error::{Error, Result, StoreBusyReason};
 
 // Re-export storage types
 pub use storage::{
-    AuthId, HeardKind, HeardWord, MonitorStorage, ProofIngestOutcome, ReceivedAnswer,
+    AuthId, HeardKind, HeardWord, MonitorStorage, ProofIngestOutcome, ReceivedAnswer, ReceivedEnd,
     ReceivedPayment, ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait,
     ReceivedWord, SentBecause, SentEnd, SentEndCause, SentMay, SentStanding, SentState,
     ServiceSaid, WalletStorageProvider, WalletStorageReader, WalletStorageSync,

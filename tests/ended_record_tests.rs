@@ -19,8 +19,8 @@ use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWal
 use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
 use bsv_wallet_toolbox_rs::storage::{PurgeParams, RequestSyncChunkArgs, SyncOffset};
 use bsv_wallet_toolbox_rs::{
-    AuthId, MonitorStorage, SentMay, SentState, StorageSqlx, WalletStorageProvider,
-    WalletStorageReader, WalletStorageSync, WalletStorageWriter,
+    AuthId, MonitorStorage, ReceivedStanding, SentMay, SentState, StorageSqlx,
+    WalletStorageProvider, WalletStorageReader, WalletStorageSync, WalletStorageWriter,
 };
 use end_roads::*;
 use serde_json::{json, Value};
@@ -351,8 +351,37 @@ async fn read(store: &StorageSqlx, identity: &str, txid: &str) -> Value {
     serde_json::to_value(read.expect("the payment")).unwrap()
 }
 
+/// Of one that stands there is no end to read, and the answer's JSON is what it
+/// was without one.
+#[tokio::test]
+async fn a_received_payment_that_stands_has_no_end() {
+    let (store, w, funds) = funded(1).await;
+    let mut standing = read(&store, w.identity_key(), &funds[0]).await;
+    assert_eq!(standing.get("end"), None, "{standing}");
+    let held: ReceivedStanding = serde_json::from_value(standing.clone()).unwrap();
+    assert_eq!(held.end, None);
+
+    // And an end goes through its JSON and back.
+    let (by, over) = ("ab".repeat(32), "cd".repeat(32));
+    standing["end"] = json!({"cause": "rivalProven", "rival": [by, 7], "over": over,
+        "at": "2026-01-02T03:04:05Z"});
+    let ended: ReceivedStanding = serde_json::from_value(standing.clone()).unwrap();
+    let end = ended.end.unwrap();
+    assert_eq!(end.rival.unwrap().0, by);
+    assert_eq!(end.over.unwrap(), over);
+    assert_eq!(serde_json::to_value(ended).unwrap(), standing);
+    for (field, text) in [("rival", json!(["ab", 7])), ("over", json!("ab"))] {
+        let mut wrong = standing.clone();
+        wrong["end"][field] = text;
+        assert!(serde_json::from_value::<ReceivedStanding>(wrong).is_err());
+    }
+}
+
 /// Each way a received payment ends, P, with a received one built on it, C:
-/// both read as ended, with no reason, beside what is on record of each.
+/// both read as ended, and why, as it is on record: a rival's proof with the
+/// rival and its height, nobody took it, its post failed, a host retired it,
+/// or what it is built on; one an older store ended is answered too, the cause
+/// not known.
 #[tokio::test]
 async fn each_end_of_a_received_payment_as_a_host_reads_it() {
     for (road, cause) in [
@@ -386,7 +415,14 @@ async fn each_end_of_a_received_payment_as_a_host_reads_it() {
             assert_eq!(by, rival, "{road:?}");
             let read = read(store, line.w.identity_key(), txid).await;
             assert_eq!(read["state"], "ended", "{road:?}");
-            assert_eq!(read.get("end"), None, "{road:?}");
+            let over = (txid == c).then_some(p);
+            let why = if txid == c { "builtOnEnded" } else { cause };
+            let rival = rival.0.as_ref().map(|by| json!([by, HEIGHT]));
+            let mut shown = read["end"].clone();
+            let at = shown.as_object_mut().unwrap().remove("at").unwrap();
+            assert_eq!(at.is_string(), end.ended_at.is_some(), "{road:?}");
+            let expected = json!({"cause": why, "rival": rival, "over": over});
+            assert_eq!(shown, expected, "{road:?}");
         }
     }
 }
