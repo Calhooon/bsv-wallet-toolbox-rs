@@ -278,6 +278,22 @@ fn rows_of_doors() -> Vec<(&'static str, Vec<&'static str>)> {
         ("FUND", vec![FUND]),
         ("FUND's proof", vec![PROOF]),
         ("FUND and its proof", vec![FUND, PROOF]),
+        (
+            "C and its request, which reads completed",
+            vec![
+                C,
+                OF_C,
+                "UPDATE proven_tx_reqs SET status = 'completed' WHERE proven_tx_req_id = 2",
+            ],
+        ),
+        (
+            "C and its request, which reads invalid",
+            vec![
+                C,
+                OF_C,
+                "UPDATE proven_tx_reqs SET status = 'invalid' WHERE proven_tx_req_id = 2",
+            ],
+        ),
     ]
 }
 
@@ -293,108 +309,155 @@ async fn wallet(store: &StorageSqlx) -> W {
     w
 }
 
+/// What a door says, and the warnings of its call that name a row left.
+type Answer = Result<(String, Vec<String>), String>;
+
 /// What each door answers, by its name: the txids listed, the coins listed, a
 /// payment made from G and aborted, and the two status reviews.
-async fn doors(store: &StorageSqlx) -> Vec<(&'static str, Result<String, String>)> {
+async fn doors(store: &StorageSqlx, heard: &warnings::Warnings) -> Vec<(&'static str, Answer)> {
     let w = wallet(store).await;
+    heard.with("");
     let mut answers = Vec::new();
+    let mut says = |door, said: Result<String, String>| {
+        answers.push((door, said.map(|said| (said, heard.with(LEFT)))));
+    };
 
     let args = r#"{"labels":[],"includeInputs":true,"includeOutputs":true}"#;
     let args: ListActionsArgs = serde_json::from_str(args).unwrap();
-    let listed = w.list_actions(args, APP).await;
-    answers.push((
-        "listActions",
-        listed
-            .map(|listed| {
-                let txids = listed.actions.iter().map(|a| a.txid.to_string());
-                txids.collect::<Vec<_>>().join(" ")
-            })
-            .map_err(|e| e.to_string()),
-    ));
+    let listed = w.list_actions(args, APP).await.map(|listed| {
+        let txids = listed.actions.iter().map(|a| a.txid.to_string());
+        txids.collect::<Vec<_>>().join(" ")
+    });
+    says("listActions", listed.map_err(|e| e.to_string()));
 
     let args: ListOutputsArgs = serde_json::from_str(r#"{"basket":"default"}"#).unwrap();
-    let listed = w.list_outputs(args, APP).await;
-    answers.push((
-        "listOutputs",
-        listed
-            .map(|listed| {
-                let coins = listed.outputs.iter().map(|o| o.outpoint.to_string());
-                coins.collect::<Vec<_>>().join(" ")
-            })
-            .map_err(|e| e.to_string()),
-    ));
+    let listed = w.list_outputs(args, APP).await.map(|listed| {
+        let coins = listed.outputs.iter().map(|o| o.outpoint.to_string());
+        coins.collect::<Vec<_>>().join(" ")
+    });
+    says("listOutputs", listed.map_err(|e| e.to_string()));
 
-    let paid = w.create_action(payment_of(500, true, true), APP).await;
-    let aborted = match paid {
+    let of_g = [8];
+    let paid = w.create_action_offering(payment_of(500, true, true), APP, &of_g, &[]);
+    let aborted = match paid.await {
         Ok(paid) => try_abort(&w, &paid.txid.unwrap().to_string()).await,
         Err(e) => Err(format!("not made: {e}")),
     };
-    answers.push(("abortAction", aborted.map(|()| String::new())));
+    says("abortAction", aborted.map(|()| String::new()));
 
-    let user: (String, i64) = sqlx::query_as("SELECT identity_key, user_id FROM users")
+    let (key, id): (String, i64) = sqlx::query_as("SELECT identity_key, user_id FROM users")
         .fetch_one(store.pool())
         .await
         .unwrap();
-    let auth = AuthId::with_user_id(user.0, user.1);
-    let aged = chrono::Utc::now();
-    let review = WalletStorageWriter::review_status(store, &auth, aged).await;
+    let auth = AuthId::with_user_id(key, id);
+    let review = WalletStorageWriter::review_status(store, &auth, chrono::Utc::now()).await;
     let said = review.map(|review| review.log).map_err(|e| e.to_string());
-    answers.push(("the user's review", said));
+    says("the user's review", said);
     let review = MonitorStorage::review_status(store).await;
     let said = review.map(|review| review.log).map_err(|e| e.to_string());
-    answers.push(("the monitor's review", said));
+    says("the monitor's review", said);
     answers
 }
 
-/// What the doors answer in a store that held the row at a later opening. The
-/// listing of the actions leaves it out and names it. Another door is refused
-/// whole where the row is on its way: `refused` has them, by the rows.
+/// Each door answers for the other rows, whichever opening met the row first.
+/// The listing of the actions leaves out a payment whose own txid is bytes and
+/// names it; the monitor's review names, in one warning, the payment that it
+/// leaves for the row; the user's review counts every request that waits.
 #[tokio::test]
 async fn the_doors_of_a_store_with_a_txid_stored_as_bytes() {
     let (heard, _guard) = warnings::Warnings::heard();
-    for (rows, statements) in rows_of_doors() {
-        let refused: &[&str] = match rows {
-            "C" => &["listOutputs", "abortAction", "the monitor's review"],
-            "C's request" => &["the user's review"],
-            "C and its request" => &[
-                "listOutputs",
-                "abortAction",
-                "the user's review",
-                "the monitor's review",
-            ],
-            "P" => &["listOutputs", "abortAction"],
-            "P and its request" => &["listOutputs", "abortAction", "the monitor's review"],
-            _ => &[],
-        };
-        for bytes in BYTES {
-            let scene = format!("{rows}, {bytes}");
-            let file = File::left_as(PROVEN).await;
-            close(file.opened().await).await;
-            for statement in &statements {
-                change(&file, &statement.replace("{}", bytes)).await;
-            }
-            let store = file.opened().await;
-            heard.with("");
-            let answers = doors(&store).await;
-            let named = heard.with(LEFT);
-            let mut failed = Vec::new();
-            for (door, answer) in &answers {
-                match answer {
-                    Ok(said) if *door == "listActions" => {
-                        // P ended and is listed by no label of its own.
-                        let left = matches!(rows, "C" | "FUND") || rows.contains("C and");
-                        let left = left || rows.contains("FUND and");
-                        let listed = said.split(' ').count();
-                        assert_eq!(listed, if left { 2 } else { 3 }, "{scene}: {said}");
-                        assert_eq!(named.len(), usize::from(left), "{scene}: {named:?}");
-                    }
-                    Ok(_) => {}
-                    Err(_) => failed.push(*door),
+    let mut failed = Vec::new();
+    for at_first in [false, true] {
+        for (rows, statements) in rows_of_doors() {
+            for bytes in BYTES {
+                let scene = format!("{rows}, {bytes}, at the first opening: {at_first}");
+                let file = File::left_as(PROVEN).await;
+                if !at_first {
+                    close(file.opened().await).await;
                 }
+                for statement in &statements {
+                    change(&file, &statement.replace("{}", bytes)).await;
+                }
+                let store = file.opened().await;
+                let of_c = rows == "C" || rows.starts_with("C and its");
+                let of_fund = rows == "FUND" || rows == "FUND and its proof";
+                for (door, answer) in doors(&store, &heard).await {
+                    let (said, named) = match answer {
+                        Ok(answer) => answer,
+                        Err(e) => {
+                            failed.push(format!("{scene}, {door}: {e}"));
+                            continue;
+                        }
+                    };
+                    let names = match door {
+                        "listActions" => {
+                            let left = of_c || of_fund;
+                            let listed = said.split(' ').count();
+                            assert_eq!(listed, if left { 2 } else { 3 }, "{scene}: {said}");
+                            left.then_some(if of_c { 3 } else { 1 })
+                        }
+                        "the user's review" => {
+                            let waits = said.starts_with("Found 1 aged");
+                            assert_eq!(waits, !rows.contains("reads"), "{scene}: {said}");
+                            rows.ends_with("completed").then_some(3)
+                        }
+                        "the monitor's review" if of_c => Some(3),
+                        "the monitor's review" if rows == "P and its request" => Some(2),
+                        _ => None,
+                    };
+                    let its_name = names.map(|row| format!("the row of transaction {row} cannot"));
+                    let its_name = its_name.unwrap_or_default();
+                    let one = named.len() == usize::from(names.is_some());
+                    if !one || !named.iter().all(|n| n.contains(&its_name)) {
+                        failed.push(format!("{scene}, {door}: named {named:?}"));
+                    }
+                }
+                close(store).await;
             }
-            assert_eq!(failed, refused, "{scene}: {answers:?}");
-            close(store).await;
         }
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+}
+
+/// The word of a request ends its payment beside another whose line holds a
+/// txid stored as bytes. That one stands, as it does where a broadcaster may
+/// hold what is built on it, and the row is named.
+#[tokio::test]
+async fn a_review_ends_the_other_payments_and_leaves_the_one_it_cannot_judge() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let q = "ab".repeat(32);
+    for bytes in BYTES {
+        let file = File::left_as(PROVEN).await;
+        close(file.opened().await).await;
+        for statement in [
+            &format!("UPDATE transactions SET txid = {bytes} WHERE transaction_id = 3"),
+            "UPDATE transactions SET status = 'unproven' WHERE transaction_id = 2",
+            &format!(
+                "INSERT INTO transactions \
+                   (transaction_id, user_id, status, reference, is_outgoing, description, txid) \
+                 VALUES (9, 1, 'sending', 'q', 1, '', '{q}')"
+            ),
+            &format!(
+                "INSERT INTO proven_tx_reqs (txid, status, history, raw_tx) \
+                 VALUES ('{q}', 'invalid', '{{}}', X'')"
+            ),
+        ] {
+            change(&file, statement).await;
+        }
+        let store = file.opened().await;
+        heard.with("");
+        MonitorStorage::review_status(&store).await.unwrap();
+        let named = heard.with(LEFT);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].contains("the row of transaction 3 "), "{named:?}");
+        let words: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM transactions ORDER BY +transaction_id")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        let stand = ["completed", "unproven", "unproven", "completed", "failed"];
+        assert_eq!(words, stand, "{bytes}");
+        close(store).await;
     }
 }
 

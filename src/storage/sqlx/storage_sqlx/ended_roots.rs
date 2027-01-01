@@ -146,9 +146,13 @@ const RECORDED_BESIDE: &str = "\
         AND json_extract(e.details, '$.transactionId') = ?1 AND o.transaction_id = ?2)";
 
 impl StorageSqlx {
-    /// The ended payments something stands on, each with its txid.
-    pub(super) async fn ended_roots(&self) -> Result<Vec<(i64, String)>> {
-        Ok(sqlx::query_as(ROOTS).fetch_all(self.pool()).await?)
+    /// The ended payments something stands on, each with its txid. One whose
+    /// txid cannot be read goes to `left`.
+    pub(super) async fn ended_roots(&self, left: &mut Unreadable) -> Result<Vec<(i64, String)>> {
+        let roots = sqlx::query(ROOTS).fetch_all(self.pool()).await?;
+        left.each(&roots, |row| {
+            Ok((get(row, "transaction_id")?, get(row, "txid")?))
+        })
     }
 
     /// The chain evidence held for `txid`, but where another transaction's
