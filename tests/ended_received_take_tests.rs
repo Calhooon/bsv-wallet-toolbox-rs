@@ -14,10 +14,12 @@ mod rival;
 use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
-use bsv_wallet_toolbox_rs::{MonitorStorage, WalletStorageWriter};
-use common::{Post, World, ORIGIN};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, ReceivedTake, WalletStorageProvider, WalletStorageReader, WalletStorageWriter,
+};
+use common::{paying_out, services, Post, World, ORIGIN, WORTH};
 use proof_blocks::Blocks;
-use rival::{headers_of, other_of, Q_HEIGHT};
+use rival::{headers_of, other_of, Q_HEIGHT, Q_WORTH};
 
 /// How the payment ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,11 +56,16 @@ const WORDS: [Word; 4] = [
 /// A received payment that ended by `end`: its row `failed`, its request
 /// `invalid` or `doubleSpend`.
 async fn ended(end: End) -> World {
+    ended_asking(end, ReceivedTake::Node).await
+}
+
+/// [`ended`], in a store that takes a received payment on `least`.
+async fn ended_asking(end: End, least: ReceivedTake) -> World {
     let posts = match end {
         End::ByTheCount | End::PostFailed => [Post::Refuses],
         End::Beaten => [Post::Takes(TakenBy::Node)],
     };
-    let w = World::new(&posts, &["unknown"]).await;
+    let w = World::asking(&posts, &["unknown"], least).await;
     match end {
         End::ByTheCount => {
             w.presented().await;
@@ -149,18 +156,19 @@ async fn what_a_take_heard_after_the_end_of_a_received_payment_leaves() {
     assert_eq!(told, TOLD, "{told:#?}");
 }
 
-/// A node's word and a success naming nobody leave the request waiting beside
-/// the ended row, and every block reads the status of it; where a proof has
-/// beaten the payment nothing moves. The balance there is the rival's.
+/// Taken on a node's word, held on any other, and off the schedule where a
+/// proof has beaten it; the balance there is the rival's. A held one is taken
+/// at the first block, by the source that knows it, and read at six more; one
+/// whose broadcaster pushes is read at none.
 const TOLD: [&str; 12] = [
-    "ByTheCount, OfNobody: failed unmined; Ended on NoBroadcaster, balance 0, listed 0; read 111111111111",
-    "ByTheCount, Of(Broadcaster): failed unmined; Ended on Broadcaster, balance 0, listed 0; read 111111111111",
-    "ByTheCount, Of(Node): failed unmined; Ended on Node, balance 0, listed 0; read 111111111111",
-    "ByTheCount, Pushed: failed unmined; Ended on Node, balance 0, listed 0; read 111111111111",
-    "PostFailed, OfNobody: failed unmined; Ended on NoBroadcaster, balance 0, listed 0; read 111111111111",
-    "PostFailed, Of(Broadcaster): failed unmined; Ended on Broadcaster, balance 0, listed 0; read 111111111111",
-    "PostFailed, Of(Node): failed unmined; Ended on Node, balance 0, listed 0; read 111111111111",
-    "PostFailed, Pushed: failed unmined; Ended on Node, balance 0, listed 0; read 111111111111",
+    "ByTheCount, OfNobody: sending unsent; Held on NoBroadcaster, balance 0, listed 0; read 111111100000",
+    "ByTheCount, Of(Broadcaster): sending unsent; Held on Broadcaster, balance 0, listed 0; read 111111100000",
+    "ByTheCount, Of(Node): unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000",
+    "ByTheCount, Pushed: unproven unmined; Taken on Node, balance 4500, listed 1; read 000000000000",
+    "PostFailed, OfNobody: sending unsent; Held on NoBroadcaster, balance 0, listed 0; read 111111100000",
+    "PostFailed, Of(Broadcaster): sending unsent; Held on Broadcaster, balance 0, listed 0; read 111111100000",
+    "PostFailed, Of(Node): unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000",
+    "PostFailed, Pushed: unproven unmined; Taken on Node, balance 4500, listed 1; read 000000000000",
     "Beaten, OfNobody: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
     "Beaten, Of(Broadcaster): failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
     "Beaten, Of(Node): failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
@@ -235,11 +243,210 @@ async fn what_a_take_leaves_of_a_payment_held_in_both_directions() {
     assert_eq!(told, IN_BOTH, "{told:#?}");
 }
 
-/// The wallet's own row comes back where no coin is still spent by it, and the
-/// output is counted once, by that row; else nothing moves.
+/// The wallet's own row comes back where no coin is still spent by it, else the
+/// received one: the output is counted once.
 const IN_BOTH: [&str; 4] = [
     "locked false, OfNobody: own unproven, received failed, unmined; balance 4500, listed 1",
     "locked false, Pushed: own unproven, received failed, unmined; balance 4500, listed 1",
-    "locked true, OfNobody: own failed, received failed, invalid; balance 0, listed 0",
-    "locked true, Pushed: own failed, received failed, invalid; balance 0, listed 0",
+    "locked true, OfNobody: own failed, received sending, unsent; balance 0, listed 0",
+    "locked true, Pushed: own failed, received unproven, unmined; balance 4500, listed 1",
 ];
+
+/// Whether the record of the payment's end stands.
+async fn has_an_end(w: &World) -> bool {
+    let read = "SELECT EXISTS (SELECT 1 FROM action_records WHERE txid = ? AND ended = 1)";
+    let read = sqlx::query_scalar(read).bind(&w.paid.txid);
+    read.fetch_one(w.store().pool()).await.unwrap()
+}
+
+/// All that a host reads of the payment, the reads of its status over twelve
+/// blocks, and whether an action that names no rule is then given its coin.
+async fn whole(w: &World) -> String {
+    let stands = standing(w).await;
+    let read = w.standing().await;
+    let auth = w.auth().await;
+    let listed = w.store().received_payments(&auth).await.unwrap();
+    let action = w.wallet.create_action(paying_out(1_000, &[]), Some(ORIGIN));
+    let spends = action.await.is_ok();
+    let txid = &w.paid.txid;
+    let mut blocks = Blocks::over(w.store(), Q_HEIGHT, &[txid]);
+    let [reads] = blocks.reads(12, [txid]).await;
+    format!("{stands}; {read:?}; {listed:?}; spends {spends}; {reads:?}")
+}
+
+/// At each least word a store takes a payment on: one that ended and then
+/// heard `word` stands as the same payment that heard it while it was first
+/// held, and its end is off the record.
+#[tokio::test]
+async fn an_ended_payment_stands_on_a_word_as_one_first_presented_with_it() {
+    use ReceivedTake::{CheckedProof, Node, NodeCounted};
+    for least in [Node, NodeCounted, CheckedProof] {
+        for word in WORDS {
+            let first = World::asking(&[Post::Refuses], &["unknown"], least).await;
+            first.presented().await;
+            word.told(&first).await;
+            let txid = first.paid.txid.clone();
+            let as_first = whole(&first).await.replace(&txid, "P");
+            for end in [End::ByTheCount, End::PostFailed] {
+                let w = ended_asking(end, least).await;
+                assert!(has_an_end(&w).await);
+                word.told(&w).await;
+                assert!(!has_an_end(&w).await, "{least:?} {end:?} {word:?}");
+                let stands = whole(&w).await.replace(&w.paid.txid, "P");
+                assert_eq!(stands, as_first, "{least:?} {end:?} {word:?}");
+            }
+        }
+    }
+}
+
+/// Every row that says where the payment and its rival stand, but for a
+/// request's notes and the time of the last, which a post's answer moves.
+async fn rows(w: &World) -> Vec<String> {
+    let read = "SELECT 'transaction ' || txid || ' ' || status || ' ' || updated_at \
+           FROM transactions \
+         UNION ALL SELECT 'request ' || txid || ' ' || status || ' ' || attempts \
+           FROM proven_tx_reqs \
+         UNION ALL SELECT 'output ' || txid || '.' || vout || ' ' || spendable FROM outputs \
+         UNION ALL SELECT 'word ' || txid || ' ' || provider || ' ' || status \
+           FROM broadcast_seen \
+         UNION ALL SELECT 'end ' || txid || ' ' || end_cause FROM action_records \
+           WHERE ended = 1 \
+         ORDER BY 1";
+    let read = sqlx::query_scalar(read);
+    read.fetch_all(w.store().pool()).await.unwrap()
+}
+
+/// The `what` of the last note on the payment's request.
+async fn last_note(w: &World) -> String {
+    let read = "SELECT json_extract(history, '$.notes[#-1].what') FROM proven_tx_reqs \
+                WHERE txid = ?";
+    let read = sqlx::query_scalar(read).bind(&w.paid.txid);
+    read.fetch_one(w.store().pool()).await.unwrap()
+}
+
+/// A checked proof of another that spends its coin stands, as deep as the
+/// store asks or not yet: a word is a note on the payment's request.
+#[tokio::test]
+async fn a_take_of_an_ended_payment_a_checked_proof_has_beaten_is_a_note() {
+    for deep in [true, false] {
+        for word in WORDS {
+            let w = if deep {
+                ended(End::Beaten).await
+            } else {
+                let w = ended(End::ByTheCount).await;
+                let q = other_of(&w);
+                headers_of(&w, &q).await;
+                let gate = w.store().set_max_acceptable_proof_height(Q_HEIGHT - 1);
+                gate.await.unwrap();
+                let answer = w.wallet.internalize_action(q.mined, Some(ORIGIN)).await;
+                assert_eq!(common::answer_word(answer, "the rival"), "accepted");
+                w
+            };
+            let before = rows(&w).await;
+            word.told(&w).await;
+            assert_eq!(rows(&w).await, before, "deep {deep} {word:?}");
+            assert_eq!(
+                last_note(&w).await,
+                "takeNotCounted",
+                "deep {deep} {word:?}"
+            );
+        }
+    }
+}
+
+/// Another payment to the wallet spends the same coin, and a node was heard to
+/// have that one first: the one that comes back is held beside it.
+#[tokio::test]
+async fn an_ended_payment_that_comes_back_beside_another_of_its_coin_is_not_counted() {
+    let w = ended(End::ByTheCount).await;
+    let q = other_of(&w);
+    headers_of(&w, &q).await;
+    let answer = w.wallet.internalize_action(q.unmined, Some(ORIGIN)).await;
+    let _ = common::read_answer(answer);
+    let first = q.tx.id();
+    let seen = w
+        .store()
+        .mark_transaction_seen_on_network_by(&first, "a service");
+    seen.await.unwrap();
+    // The record keeps whole seconds.
+    sqlx::query("UPDATE broadcast_seen SET seen_at = '2026-01-01 00:00:00' WHERE txid = ?")
+        .bind(&first)
+        .execute(w.store().writer())
+        .await
+        .unwrap();
+    Word::Pushed.told(&w).await;
+    assert_eq!(
+        standing(&w).await,
+        format!("unproven unmined; Held on Node, balance {Q_WORTH}, listed 1")
+    );
+}
+
+/// Held again on a word that no node stands behind, a payment whose eight
+/// offers were made is offered no more: it ends again where every source says
+/// it is absent, and is taken where one has it.
+#[tokio::test]
+async fn one_held_again_is_posted_no_more_and_ends_or_is_taken() {
+    for known in [false, true] {
+        let w = ended(End::ByTheCount).await;
+        let posts = w.posts();
+        Word::OfNobody.told(&w).await;
+        let status = if known { "known" } else { "unknown" };
+        let answers = std::sync::Arc::new(services(&w.paid, &[Post::Refuses], &[status]));
+        w.store().set_services(answers.clone());
+        w.after(10_000).await;
+        w.pass().await;
+        let words = w.words().await;
+        let expected = if known {
+            ("unproven", "unmined")
+        } else {
+            ("failed", "invalid")
+        };
+        assert_eq!((words.0.as_str(), words.1.as_str()), expected);
+        assert_eq!((w.posts(), answers.call_count("post_beef")), (posts, 0));
+    }
+}
+
+/// A push brings it back also where its request is gone, as a purge may leave
+/// it, or already waits beside the ended row, as an earlier version left it.
+#[tokio::test]
+async fn a_push_brings_an_ended_payment_back_whatever_its_request() {
+    for left in [
+        "DELETE FROM proven_tx_reqs WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?",
+    ] {
+        let w = ended(End::ByTheCount).await;
+        sql(&w, left).await;
+        Word::Pushed.told(&w).await;
+        w.store().synchronize_transaction_statuses().await.unwrap();
+        assert_eq!(
+            standing(&w).await,
+            format!("unproven unmined; Taken on Node, balance {WORTH}, listed 1"),
+            "{left}"
+        );
+    }
+}
+
+/// The store holds no bytes of it that hash to its txid: neither a word nor
+/// the unfail pass, where a source knows it, leaves its request waiting.
+#[tokio::test]
+async fn an_ended_payment_without_its_bytes_stays_ended_with_its_request() {
+    for unfail in [false, true] {
+        let w = ended(End::ByTheCount).await;
+        sql(&w, "UPDATE transactions SET raw_tx = X'01' WHERE txid = ?").await;
+        sql(
+            &w,
+            "UPDATE proven_tx_reqs SET raw_tx = X'01' WHERE txid = ?",
+        )
+        .await;
+        if unfail {
+            let known = services(&w.paid, &[Post::Refuses], &["known"]);
+            w.store().set_services(std::sync::Arc::new(known));
+            w.after(10_000).await;
+            w.store().un_fail().await.unwrap();
+        } else {
+            Word::Pushed.told(&w).await;
+        }
+        assert_eq!(w.words().await, ("failed".into(), "invalid".into()));
+        assert_eq!(last_note(&w).await, "takeNotRecovered", "{unfail}");
+    }
+}

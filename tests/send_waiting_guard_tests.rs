@@ -2,7 +2,8 @@
 //! another write set: a request retired after the loop picked it is not
 //! posted and keeps its word; a take moves a row the store ended or proved
 //! only where the take recovers it (`held_answer_abort_take_tests.rs`), it
-//! reopens no ended request, and the caller is told what the row reads.
+//! reopens no ended request but that of a received payment, which comes back
+//! whole, and the caller is told what the row reads.
 //! Real SQLite, mock services; nothing is sent.
 
 #![cfg(feature = "sqlite")]
@@ -192,7 +193,8 @@ async fn a_take_beside_an_ended_or_proved_row_leaves_it_and_says_so() {
 }
 
 /// (b) The same row ended during the post, its request with it: the take
-/// reopens no ended request.
+/// reopens no ended request but a received payment's, which comes back with
+/// its row, as no checked proof has beaten it.
 #[tokio::test]
 async fn a_take_reopens_no_request_ended_during_the_post() {
     for road in ROADS {
@@ -211,12 +213,16 @@ async fn a_take_reopens_no_request_ended_during_the_post() {
                 set(&landing, Some(row), request).await;
             }));
             let heard = pass(&f.store).await;
+            let (row, request) = match row {
+                ("failed", false) => ("unproven", "unmined"),
+                (word, _) => (word, request),
+            };
             assert_eq!(
                 words(&f).await,
-                (row.0.to_string(), request.to_string()),
+                (row.to_string(), request.to_string()),
                 "{cell}"
             );
-            assert_eq!(heard, vec![(f.txid.clone(), row.0.to_string())], "{cell}");
+            assert_eq!(heard, vec![(f.txid.clone(), row.to_string())], "{cell}");
         }
     }
 }

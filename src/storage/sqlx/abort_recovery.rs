@@ -33,6 +33,15 @@
 //!   recovered, no row lifted, no take recorded, the request keeps its
 //!   word and a `takeNotCounted` note names the rows.
 //!
+//! A RECEIVED PAYMENT ALL OF WHOSE ROWS HAVE ENDED ([`EndedRows::received`])
+//! comes back in that write by the same recovery, whatever ended it: its row
+//! `unproven` where the word takes it, else `sending`, held
+//! (`held_receipts.rs`), its outputs open again, its end's record cleared. It
+//! has no locked state, since a coin of the wallet's that it spends stays
+//! spent by it. A take of one that a checked proof has beaten, at whatever
+//! depth, is refused. Beside a row of the wallet's own that comes back it
+//! stays ended, so an output is counted once.
+//!
 //! A refusal of the wallet's own run leaves no record on an outgoing row:
 //! the signing check refuses before anything is written. So a request
 //! `unmined` beside a `failed` row whose inputs are released never stands
@@ -218,7 +227,7 @@ pub(crate) enum FailedState {
     Evidence,
 }
 
-/// A `failed` outgoing row of the txid and its state.
+/// A `failed` row of the txid and its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FailedRow {
     pub(crate) transaction_id: i64,
@@ -233,16 +242,53 @@ pub(crate) async fn failed_outgoing_rows(
     txid: &str,
     outpoints: &[(String, u32)],
 ) -> Result<Vec<FailedRow>> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT transaction_id FROM transactions \
-         WHERE txid = ? AND status IN ('failed', 'unfail') AND is_outgoing = 1 \
+    Ok(ended_rows(conn, txid, outpoints).await?.outgoing)
+}
+
+/// The rows of a txid that have ended, as a take reads them.
+pub(crate) struct EndedRows {
+    /// As [`failed_outgoing_rows`] answers them.
+    pub(crate) outgoing: Vec<FailedRow>,
+    /// The `failed` received rows, where every row of the txid has ended; none
+    /// where one has not. Each is [`FailedState::Released`]: a coin of the
+    /// wallet's that such a payment spends stays spent by it when it ends, and
+    /// what keeps one ended is a checked proof alone, which the take's
+    /// judgement reads (`beaten.rs`), never a mark that names no spender, since
+    /// the payment may be that spender.
+    pub(crate) received: Vec<FailedRow>,
+}
+
+/// The ended rows of `txid`, both directions of them in one statement, since
+/// every take asks.
+pub(crate) async fn ended_rows(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    outpoints: &[(String, u32)],
+) -> Result<EndedRows> {
+    let ids: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT transaction_id, is_outgoing FROM transactions \
+         WHERE txid = ? AND status IN ('failed', 'unfail') \
+           AND (is_outgoing = 1 OR status = 'failed') \
          ORDER BY transaction_id",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
+    let (ids, received): (Vec<_>, Vec<_>) = ids.into_iter().partition(|(_, outgoing)| *outgoing);
+    let stands = !received.is_empty() && {
+        let live = "SELECT EXISTS (SELECT 1 FROM transactions \
+                    WHERE txid = ? AND status NOT IN ('failed', 'unfail'))";
+        let live = sqlx::query_scalar(live).bind(txid);
+        live.fetch_one(&mut *conn).await?
+    };
+    let released = |(transaction_id, _)| FailedRow {
+        transaction_id,
+        state: FailedState::Released,
+    };
+    let received = received.into_iter().filter(|_| !stands);
+    let received = received.map(released).collect();
     let mut rows = Vec::with_capacity(ids.len());
-    for transaction_id in ids {
+    for (transaction_id, _) in ids {
         let mut evidence = false;
         for outpoint in outpoints {
             if super::word_scope::spent_proven_against_on(
@@ -273,7 +319,10 @@ pub(crate) async fn failed_outgoing_rows(
             state,
         });
     }
-    Ok(rows)
+    Ok(EndedRows {
+        outgoing: rows,
+        received,
+    })
 }
 
 /// The rows of the outputs the abort's mark on `txid`'s request names as
@@ -691,9 +740,12 @@ impl<'a> RecoveryCause<'a> {
 }
 
 /// THE RECOVERY OF A ROW RELEASED ON NO EVIDENCE, on the caller's write
-/// (see the module): every `failed` outgoing row of `txid` in
-/// [`FailedState::Released`] is recovered. One caller: the take's write.
-/// Returns the rows recovered.
+/// (see the module): each of `rows`, `failed` rows of `txid`, in
+/// [`FailedState::Released`] is recovered. A received one then reads
+/// `unproven` or `sending` by the one definition of taken
+/// (`held_receipts::write_by_definition_on`), on the takes on record: the
+/// caller records them first. One caller: the take's write. Returns how many
+/// were recovered.
 pub(crate) async fn recover_released_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -721,6 +773,7 @@ pub(crate) async fn recover_released_on(
         .bind(transaction_id)
         .execute(&mut *conn)
         .await?;
+        super::held_receipts::write_by_definition_on(conn, &[transaction_id]).await?;
         super::end_record::brought_back_on(conn, &[transaction_id], now).await?;
         let opens = !matches!(cause, RecoveryCause::Unfail(_));
         let closed = if opens {
@@ -755,7 +808,7 @@ pub(crate) async fn recover_released_on(
             marked = was_marked,
             cause = what,
             marker = "taken_after_release",
-            "a release made on no evidence is undone: the transaction unproven, its free inputs marked again"
+            "a release made on no evidence is undone: the transaction stands, its free inputs marked again"
         );
         recovered = recovered.saturating_add(1);
     }
