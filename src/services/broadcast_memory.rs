@@ -55,6 +55,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
+use crate::storage::sent::memory_name;
 use crate::{Error, Result};
 
 /// Locks one of the in-memory maps, whether or not a holder of it panicked:
@@ -156,7 +157,7 @@ pub(crate) struct HeldAncestors {
 pub(crate) fn accepted_by(provider: &str, records: &[BroadcastSeenRecord]) -> HashSet<String> {
     records
         .iter()
-        .filter(|r| r.provider == provider && r.status == BROADCAST_STATUS_ACCEPTED)
+        .filter(|r| r.status == BROADCAST_STATUS_ACCEPTED && is_of(r, provider))
         .map(|r| r.txid.clone())
         .collect()
 }
@@ -423,6 +424,12 @@ impl BroadcastSeenRecord {
     }
 }
 
+/// Is `record` a word of the service `provider`, by whichever of its names
+/// either is given?
+fn is_of(record: &BroadcastSeenRecord, provider: &str) -> bool {
+    record.provider == provider || memory_name(&record.provider) == memory_name(provider)
+}
+
 /// The freshest network-evidence row that counts for `provider` on `txid`
 /// (its own `seen`/`mined` row or the network's, unless its own row is a
 /// negative verdict), from `records`.
@@ -433,7 +440,7 @@ fn qualifying_record<'a>(
 ) -> Option<&'a BroadcastSeenRecord> {
     let own = records
         .iter()
-        .find(|r| r.txid == txid && r.provider == provider);
+        .find(|r| r.txid == txid && is_of(r, provider));
     let own_status = own.and_then(|r| r.ladder_status());
     if own_status.is_some_and(|s| s.is_negative()) {
         return None;
@@ -505,7 +512,9 @@ pub fn oldest_stale_ancestor(
 /// Keys are the postBeef provider names used by
 /// [`Services`](crate::services::Services)' provider collection
 /// ([`PROVIDER_TAAL_ARC`], [`PROVIDER_ARCADE_V2`], ...) and the
-/// [`BROADCAST_PROVIDER_NETWORK`] pseudo-provider.
+/// [`BROADCAST_PROVIDER_NETWORK`] pseudo-provider. The memories of this crate
+/// take a service by any name it goes by (`arcTaal`, `WoC`), and keep and
+/// answer one row a service, under its key.
 ///
 /// Implementations must be cheap to read: the broadcast path issues one
 /// record query per provider it actually tries (usually one) and one
@@ -584,7 +593,7 @@ pub trait BroadcastMemory: Send + Sync {
         let records = self
             .broadcast_records(Some(provider), std::slice::from_ref(&txid.to_string()))
             .await?;
-        Ok(records.into_iter().find(|r| r.provider == provider))
+        Ok(records.into_iter().find(|r| is_of(r, provider)))
     }
 
     /// Alias of [`BroadcastMemory::record_broadcast_status`] (0.3.56 name).
@@ -654,14 +663,14 @@ impl InMemoryBroadcastMemory {
     /// The status recorded for `(txid, provider)`, if any.
     pub fn status_of(&self, txid: &str, provider: &str) -> Option<String> {
         held(&self.seen)
-            .get(&(txid.to_string(), provider.to_string()))
+            .get(&(txid.to_string(), memory_name(provider).to_string()))
             .map(|(s, _)| s.clone())
     }
 
     /// The `seen_at` recorded for `(txid, provider)`, if any.
     pub fn seen_at_of(&self, txid: &str, provider: &str) -> Option<DateTime<Utc>> {
         held(&self.seen)
-            .get(&(txid.to_string(), provider.to_string()))
+            .get(&(txid.to_string(), memory_name(provider).to_string()))
             .map(|(_, at)| *at)
     }
 
@@ -676,7 +685,7 @@ impl InMemoryBroadcastMemory {
         at: DateTime<Utc>,
     ) -> Result<()> {
         refuse_kept_name(provider)?;
-        let key = (txid.to_string(), provider.to_string());
+        let key = (txid.to_string(), memory_name(provider).to_string());
         if status == BROADCAST_STATUS_HANDED {
             // Off the ladder: a row of its own where there is none, a
             // refresh of a `handed` row, every other row left as it is.
@@ -717,6 +726,7 @@ impl BroadcastMemory for InMemoryBroadcastMemory {
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
+        let provider = provider.map(memory_name);
         let seen = held(&self.seen);
         let wanted: HashSet<&String> = txids.iter().collect();
         Ok(seen

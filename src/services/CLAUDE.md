@@ -779,7 +779,8 @@ keep it for a txid their one answer leaves out too. ARC is no status source:
 by the name their results carry (`ArcadeV2`, `arcTaal`, `arcGorillaPool`,
 `Bitails`, `WoC`), with their kind; `None` is "not known" and closes nothing.
 The memory's rows and the call history keep the collection's names
-(`WhatsOnChain`, `TaalArcBeef`, `GorillaPoolArcBeef`). Witnesses:
+(`WhatsOnChain`, `TaalArcBeef`, `GorillaPoolArcBeef`); the memory takes either
+and keeps one row a service (`storage::sent::memory_name`). Witnesses:
 `post_answer_tests.rs`.
 
 ## Whose word a success is

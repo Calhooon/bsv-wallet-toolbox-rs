@@ -36,17 +36,20 @@ use super::{
 };
 use crate::lock_utils::{lock_read, lock_write};
 use crate::services::broadcast_memory::{
-    is_global_provider, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN,
+    is_global_provider, BroadcastSeenRecord, BroadcastStatus, BROADCAST_PROVIDER_CHAIN,
+    BROADCAST_STATUS_SEEN,
 };
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::post_answer::ByIdAnswer;
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
-use crate::storage::sent::HeardWord;
+use crate::storage::sent::{memory_name, HeardWord};
 use crate::storage::sqlx::beaten::beaten_condition;
-use crate::storage::sqlx::broadcast_seen::latest_word_condition;
+use crate::storage::sqlx::broadcast_seen::{
+    latest_word_condition, one_word_a_service, parse_db_timestamp,
+};
 use crate::storage::sqlx::heard;
 use crate::storage::sqlx::held_receipts::{
-    node_or_proof_condition, taken_condition, HELD_WORDS, REPLACED_BLOCK,
+    node_or_proof_condition, taken_condition, REPLACED_BLOCK,
 };
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::{hear_on, PostStart};
@@ -365,9 +368,8 @@ impl StorageSqlx {
             // Read beside this store's own record of the word: a history
             // synced from another store tells of pushes to that one's host.
             let kept = Kept::read(&req.history);
-            let pushes = seen_by
-                .zip(kept.last_take.and_then(|take| take.pushed_by))
-                .is_some_and(|(seen_by, by)| seen_by.split('\n').any(|p| p == by));
+            let pushed_by = kept.last_take.and_then(|take| take.pushed_by);
+            let pushes = pushed_by.is_some_and(|by| seen_by.iter().any(|p| p == memory_name(&by)));
             let (payment, is_asked) = turn.of(kept.reasks, pushes, hint, req.created_at);
             if is_asked {
                 asked.push(req.clone());
@@ -411,21 +413,22 @@ impl StorageSqlx {
 
     /// The payments a broadcaster took that wait for their proof, by the id
     /// of their request: when one last said it holds the payment, and those
-    /// whose word here is that it is seen, a line each. One no broadcaster
+    /// whose word here is that it is seen, each by its one name. One no broadcaster
     /// has taken is the send-waiting pass's. A received payment a node holds
     /// that waits, held, for its proof is among them. What the store kept of a
     /// block that left the chain, and a word kept from before a service's
     /// latest one, are nobody's word of now. Grouped in the order
     /// of the status index, so SQLite sorts nothing.
-    async fn taken_and_unproven(
+    pub(super) async fn taken_and_unproven(
         &self,
-    ) -> Result<HashMap<i64, (Option<DateTime<Utc>>, Option<String>)>> {
+    ) -> Result<HashMap<i64, (Option<DateTime<Utc>>, Vec<String>)>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT r.proven_tx_req_id, MAX(s.seen_at) AS seen_at, \
-               GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') AS seen_by \
+            "SELECT r.proven_tx_req_id, r.txid, \
+               json_group_array(json_array(s.provider, s.status, CAST(s.seen_at AS TEXT))) \
+                 FILTER (WHERE s.txid IS NOT NULL) AS words \
              FROM proven_tx_reqs r \
              LEFT JOIN broadcast_seen s ON s.txid = r.txid \
-               AND s.status IN ({HELD_WORDS}) AND s.provider NOT IN ('network', '{REPLACED_BLOCK}') AND {} \
+               AND s.provider NOT IN ('network', '{REPLACED_BLOCK}') AND {} \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
                AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
                  AND (t.status = 'unproven' OR (t.status = 'sending' AND t.is_outgoing = 0))) \
@@ -436,7 +439,28 @@ impl StorageSqlx {
         .await?;
         let taken = readable(&rows, |row| {
             let id = get(row, "proven_tx_req_id")?;
-            Ok((id, (get(row, "seen_at")?, get(row, "seen_by")?)))
+            let words: Vec<(String, String, String)> =
+                serde_json::from_str(&get::<String>(row, "words")?)?;
+            let txid: String = get(row, "txid")?;
+            let words = words
+                .into_iter()
+                .map(|(provider, status, at)| BroadcastSeenRecord {
+                    txid: txid.clone(),
+                    provider,
+                    status,
+                    seen_at: parse_db_timestamp(&at),
+                });
+            let mut words = one_word_a_service(words.collect());
+            words.retain(|word| {
+                let said = word.ladder_status();
+                said.is_some_and(BroadcastStatus::says_it_is_held)
+            });
+            let last = words.iter().map(|word| word.seen_at).max();
+            words.retain(|word| {
+                word.status == BROADCAST_STATUS_SEEN && word.provider != BROADCAST_PROVIDER_CHAIN
+            });
+            let seen_by = words.into_iter().map(|word| word.provider).collect();
+            Ok((id, (last, seen_by)))
         })?;
         Ok(taken.into_iter().collect())
     }

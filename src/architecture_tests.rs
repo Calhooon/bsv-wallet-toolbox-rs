@@ -65,7 +65,7 @@ const SERVICE_ANSWERS: &[&str] = &[
 // #62 separates the storage adapters; #63 keeps unknown answers typed.
 // The existing no-services fallback may shrink, never spread.
 const ANSWER_CEILINGS: &[(&str, usize)] = &[
-    ("src/storage/sqlx/broadcast_seen.rs", 2), // BroadcastStatus::parse
+    ("src/storage/sqlx/broadcast_seen.rs", 1), // BroadcastStatus::parse
     ("src/storage/sqlx/poisoned_chain.rs", 1),
 ];
 
