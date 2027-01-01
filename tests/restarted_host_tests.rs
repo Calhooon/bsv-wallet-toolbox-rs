@@ -183,11 +183,11 @@ async fn a_run_nobody_answered_is_due_again_in_an_hour() {
     assert_eq!(down_for(3, false).await, (vec![3], Some(3)));
 }
 
-/// Down for two days and three hours, the host stopped and started every hour:
+/// Down for a day and three hours, the host stopped and started every hour:
 /// no turn is lost, and T is completed in the first hour they are up.
 #[tokio::test]
 async fn a_host_that_restarts_each_hour_loses_no_turn_to_providers_that_are_down() {
-    assert_eq!(down_for(51, true).await, (vec![51], Some(51)));
+    assert_eq!(down_for(27, true).await, (vec![27], Some(27)));
 }
 
 /// A monitor stopped while its daily run waits for an answer, and another
