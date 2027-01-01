@@ -216,18 +216,58 @@ async fn the_held_transaction_is_found_whichever_way_its_row_spells_the_txid() {
     }
 }
 
-/// A proof row that spells its txid in capitals and holds another's bytes takes
-/// the copy that hashes as a proof of the transaction is stored.
-#[tokio::test]
-async fn a_proof_row_in_capitals_takes_the_copy_that_hashes() {
-    let (s, txid, raw) = spelled("transactions").await;
-    open_gate(&s, HEIGHT).await;
-    let (path, root) = honest_path(&txid, HEIGHT);
+/// The gate open and a tracker that knows `HEIGHT`'s root, then a proof of
+/// `txid` there kept.
+async fn keep_proof(s: &StorageSqlx, txid: &str) -> ProofIngestOutcome {
+    open_gate(s, HEIGHT).await;
+    let (path, root) = honest_path(txid, HEIGHT);
     let mut tracker = MockChainTracker::new(HEIGHT + 6);
     tracker.add_root(HEIGHT, root);
     s.set_chain_tracker(Arc::new(tracker)).await;
     let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
-    let stored = s.ingest_merkle_proof(&txid, &path, HEIGHT, &block, None);
-    stored.await.unwrap();
-    assert_eq!(proof_row_bytes(&s, &txid.to_uppercase()).await, raw);
+    let kept = s.ingest_merkle_proof(txid, &path, HEIGHT, &block, None);
+    kept.await.unwrap()
+}
+
+/// The rows of proofs: their ids, txids and bytes.
+async fn proof_rows(s: &StorageSqlx) -> Vec<(i64, String, Vec<u8>)> {
+    sqlx::query_as("SELECT proven_tx_id, txid, raw_tx FROM proven_txs")
+        .fetch_all(s.pool())
+        .await
+        .unwrap()
+}
+
+/// The held proof row is the txid's one row, whichever way it and the one who
+/// asks spell it: it takes the copy that hashes, the proof and small letters,
+/// and the transaction is completed on it. So where it already holds that
+/// proof, and where it holds another.
+#[tokio::test]
+async fn a_held_proof_row_is_the_one_row_of_its_txid_whatever_its_spelling() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    let upper = txid.to_uppercase();
+    for (height, row, asked) in [HEIGHT, HEIGHT - 1].into_iter().flat_map(|height| {
+        let ways = [(&upper, &txid), (&txid, &upper), (&upper, &upper)];
+        ways.map(|(row, asked)| (height, row, asked))
+    }) {
+        let s = storage().await;
+        let (path, _) = honest_path(&txid, height);
+        let (path, block) = (path.to_binary().unwrap(), "e".repeat(64));
+        let held = insert_proven(&s, row, height, &block, &wrong, &path).await;
+        let (user_id, _) = seed_user(&s).await;
+        let action = seed_completed_tx(&s, user_id, asked, None, Some(&raw)).await;
+        let kept = keep_proof(&s, asked).await;
+        assert!(matches!(kept, ProofIngestOutcome::Ingested(_)), "{kept:?}");
+        let one = (held, txid.clone(), raw.clone());
+        assert_eq!(proof_rows(&s).await, [one], "{height}, {row}, {asked}");
+        let linked: (String, i64, i64) = sqlx::query_as(
+            "SELECT t.status, t.proven_tx_id, p.height FROM transactions t \
+             JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id WHERE t.transaction_id = ?",
+        )
+        .bind(action)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(linked, ("completed".into(), held, i64::from(HEIGHT)));
+    }
 }
