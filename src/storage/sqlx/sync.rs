@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -19,6 +20,7 @@ use super::left_out;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::output_from_row;
 use super::stored_rows::{self, get, read_row, read_rows, whole};
+use super::unread_bytes::{bytes_of_on, bytes_of_row_on};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -127,6 +129,9 @@ pub type SyncMap = HashMap<String, SyncMapEntity>;
 /// - `LIMIT max_items` constraint
 /// - Tracks rough size to stay under `max_rough_size`
 /// - Uses offsets to resume from previous chunk
+///
+/// A row is sent with the bytes that hash to its txid, from whichever row of it
+/// holds them, and with none where no row does (`unread_bytes`).
 ///
 /// The rows are sent in the reference's order (`getSyncChunk.ts`), whatever
 /// order the offsets are listed in: proofs ahead of the transactions that
@@ -1173,9 +1178,10 @@ async fn fetch_proven_txs_for_sync(
     }
     query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-    let rows = query.fetch_all(storage.pool()).await?;
+    let mut conn = storage.pool().acquire().await?;
+    let rows = query.fetch_all(&mut *conn).await?;
 
-    read_rows(&rows, entity_names::PROVEN_TX, "proven_tx_id", |row| {
+    let mut proofs = read_rows(&rows, entity_names::PROVEN_TX, "proven_tx_id", |row| {
         Ok(TableProvenTx {
             proven_tx_id: row.try_get("proven_tx_id")?,
             txid: row.try_get("txid")?,
@@ -1188,7 +1194,13 @@ async fn fetch_proven_txs_for_sync(
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
-    })
+    })?;
+    for proof in &mut proofs {
+        let held = std::mem::take(&mut proof.raw_tx);
+        let bytes = bytes_of_on(&mut conn, &proof.txid, Some(held)).await?;
+        proof.raw_tx = bytes.unwrap_or_default();
+    }
+    Ok(proofs)
 }
 
 /// The requests of the user's transactions, and no other's.
@@ -1221,9 +1233,18 @@ async fn fetch_proven_tx_reqs_for_sync(
     }
     query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-    let rows = query.fetch_all(storage.pool()).await?;
+    let mut conn = storage.pool().acquire().await?;
+    let rows = query.fetch_all(&mut *conn).await?;
 
-    rows.iter().map(stored_rows::request).collect()
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut request = stored_rows::request(row)?;
+        let bytes = bytes_of_on(&mut conn, &request.txid, request.raw_tx.take()).await?;
+        // The reference's request always has the field: none is sent empty.
+        request.raw_tx = Some(bytes.unwrap_or_default());
+        requests.push(request);
+    }
+    Ok(requests)
 }
 
 async fn fetch_tx_labels_for_sync(
@@ -1336,9 +1357,10 @@ async fn fetch_transactions_for_sync(
     }
     query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-    let rows = query.fetch_all(storage.pool()).await?;
+    let mut conn = storage.pool().acquire().await?;
+    let rows = query.fetch_all(&mut *conn).await?;
 
-    let transaction = |row| {
+    let transaction = |row: &SqliteRow| {
         // A figure that is none is sent as one not set: the action goes with
         // it, and the coins it made with the action.
         let net = whole(row, "satoshis")?.and_then(amounts::net_held);
@@ -1380,7 +1402,14 @@ async fn fetch_transactions_for_sync(
             })
         })
     };
-    rows.iter().map(transaction).collect()
+    let mut actions = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut action: TableTransaction = transaction(row)?;
+        let (txid, held) = (action.txid.as_deref(), action.raw_tx.take());
+        action.raw_tx = bytes_of_row_on(&mut conn, txid, held).await?;
+        actions.push(action);
+    }
+    Ok(actions)
 }
 
 async fn fetch_outputs_for_sync(

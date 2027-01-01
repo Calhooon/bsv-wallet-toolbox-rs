@@ -123,6 +123,19 @@ pub(crate) async fn bytes_of_on(
     })
 }
 
+/// The same of a row as it was read, `read` its bytes. One that names no txid
+/// (an action not signed) has the bytes it holds: no other row has any for it.
+pub(crate) async fn bytes_of_row_on(
+    conn: &mut SqliteConnection,
+    txid: Option<&str>,
+    read: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    match txid.filter(|txid| !txid.is_empty()) {
+        Some(txid) => bytes_of_on(conn, txid, read).await,
+        None => Ok(read),
+    }
+}
+
 /// What the rows of a txid hold where its bytes belong.
 pub(crate) enum Stored {
     /// Its own bytes, in one row at least.

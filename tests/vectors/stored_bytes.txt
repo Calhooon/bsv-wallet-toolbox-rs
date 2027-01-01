@@ -739,39 +739,39 @@ delayed true, P's rows (Anothers, Anothers): answers [P Failed, Q Failed]
   after the pass, left: NOTHING
 
 ## a chunk sent from rows with anothers bytes
-X holds another's, its own, its own: sends another's, its own, its own
-X holds its own, another's, its own: sends its own, another's, its own
-X holds another's, another's, its own: sends another's, another's, its own
-X holds its own, its own, another's: sends its own, its own, another's
-X holds another's, its own, another's: sends another's, its own, another's
-X holds its own, another's, another's: sends its own, another's, another's
-X holds another's, another's, another's: sends another's, another's, another's
-X holds none, its own, its own: sends none, its own, its own
-X holds its own, none, its own: sends its own, empty, its own
-X holds none, none, its own: sends none, empty, its own
-X holds its own, its own, none: sends its own, its own, empty
-X holds none, its own, none: sends none, its own, empty
-X holds its own, none, none: sends its own, empty, empty
+X holds another's, its own, its own: sends its own, its own, its own
+X holds its own, another's, its own: sends its own, its own, its own
+X holds another's, another's, its own: sends its own, its own, its own
+X holds its own, its own, another's: sends its own, its own, its own
+X holds another's, its own, another's: sends its own, its own, its own
+X holds its own, another's, another's: sends its own, its own, its own
+X holds another's, another's, another's: sends none, empty, empty
+X holds none, its own, its own: sends its own, its own, its own
+X holds its own, none, its own: sends its own, its own, its own
+X holds none, none, its own: sends its own, its own, its own
+X holds its own, its own, none: sends its own, its own, its own
+X holds none, its own, none: sends its own, its own, its own
+X holds its own, none, none: sends its own, its own, its own
 X holds none, none, none: sends none, empty, empty
-X holds another's, its own, its own, the proof in capitals: sends another's, its own, its own
-X holds its own, another's, its own, the proof in capitals: sends its own, another's, its own
-X holds another's, another's, its own, the proof in capitals: sends another's, another's, its own
-X holds its own, its own, another's, the proof in capitals: sends its own, its own, another's
-X holds another's, its own, another's, the proof in capitals: sends another's, its own, another's
-X holds its own, another's, another's, the proof in capitals: sends its own, another's, another's
-X holds another's, another's, another's, the proof in capitals: sends another's, another's, another's
-X holds none, its own, its own, the proof in capitals: sends none, its own, its own
-X holds its own, none, its own, the proof in capitals: sends its own, empty, its own
-X holds none, none, its own, the proof in capitals: sends none, empty, its own
-X holds its own, its own, none, the proof in capitals: sends its own, its own, empty
-X holds none, its own, none, the proof in capitals: sends none, its own, empty
-X holds its own, none, none, the proof in capitals: sends its own, empty, empty
+X holds another's, its own, its own, the proof in capitals: sends its own, its own, its own
+X holds its own, another's, its own, the proof in capitals: sends its own, its own, its own
+X holds another's, another's, its own, the proof in capitals: sends its own, its own, its own
+X holds its own, its own, another's, the proof in capitals: sends its own, its own, its own
+X holds another's, its own, another's, the proof in capitals: sends its own, its own, its own
+X holds its own, another's, another's, the proof in capitals: sends its own, its own, its own
+X holds another's, another's, another's, the proof in capitals: sends none, empty, empty
+X holds none, its own, its own, the proof in capitals: sends its own, its own, its own
+X holds its own, none, its own, the proof in capitals: sends its own, its own, its own
+X holds none, none, its own, the proof in capitals: sends its own, its own, its own
+X holds its own, its own, none, the proof in capitals: sends its own, its own, its own
+X holds none, its own, none, the proof in capitals: sends its own, its own, its own
+X holds its own, none, none, the proof in capitals: sends its own, its own, its own
 X holds none, none, none, the proof in capitals: sends none, empty, empty
-P holds another's, its own: sends another's, its own, no row
-P holds its own, another's: sends its own, another's, no row
-P holds another's, another's: sends another's, another's, no row
-P holds none, its own: sends none, its own, no row
-P holds its own, none: sends its own, empty, no row
+P holds another's, its own: sends its own, its own, no row
+P holds its own, another's: sends its own, its own, no row
+P holds another's, another's: sends none, empty, no row
+P holds none, its own: sends its own, its own, no row
+P holds its own, none: sends its own, its own, no row
 P holds none, none: sends none, empty, no row
 
 ## a chunk with anothers bytes in a coins action
