@@ -137,3 +137,31 @@ fn absent_is_only_an_unknown_that_was_answered() {
     let erred = Err(crate::Error::NetworkError("no answer".to_string()));
     assert_eq!(AliveCheck::of(&erred, "p"), AliveCheck::CouldNotLook);
 }
+
+/// A source holds P, which X gave up, and no row holds P's own bytes, so its
+/// inputs cannot be read and the source's word waits: the retire ends neither
+/// the request nor Y's row, and says that it could not look.
+#[tokio::test]
+async fn the_undelivered_retire_ends_nothing_where_a_sources_word_waits_for_the_bytes() {
+    let c = seed("sending").await;
+    for statement in [
+        "UPDATE transactions SET raw_tx = X'00' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET raw_tx = X'00' WHERE txid = ?",
+        "UPDATE transactions SET status = 'failed' WHERE txid = ? AND is_outgoing = 1",
+    ] {
+        let write = sqlx::query(statement).bind(&c.p);
+        write.execute(c.s.writer()).await.unwrap();
+    }
+    let services = answering(Read::Known);
+    WalletStorageProvider::set_services(&c.s, services.clone());
+    let retired =
+        c.s.retire_undeliverable_txid(services.as_ref(), &c.p, "invalid");
+    let refused = retired.await.unwrap_err().to_string();
+    assert!(refused.contains("could not be settled"), "{refused}");
+    let (req, x) = words(&c).await;
+    let y = read(&c).await.y_row;
+    assert_eq!(
+        (req.as_str(), x.as_str(), y.as_str()),
+        ("unsent", "failed", "sending")
+    );
+}

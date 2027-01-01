@@ -1672,20 +1672,23 @@ pub(crate) enum AliveCheck {
     /// the parent.
     Orphan,
     /// A source could not look and none holds it, or the call erred: no
-    /// answer. Nothing is retired, failed or released on it; the next pass
-    /// asks again.
+    /// answer. Or one holds it and its word waits (`promote_if_alive`).
+    /// Nothing is retired, failed or released on it; the next pass asks
+    /// again.
     CouldNotLook,
 }
 
 impl AliveCheck {
-    /// The refusal of a retire on this answer: not every status source
-    /// answered (or the call erred), or a node holds it as an orphan.
-    /// Nothing was retired.
+    /// The refusal of a retire on this answer: the question could not be
+    /// settled, or a node holds it as an orphan. Nothing was retired.
     pub(crate) fn refuse_unless_answered(self, txid: &str) -> Result<()> {
         let why = match self {
             Self::Alive | Self::NotAlive => return Ok(()),
             Self::Orphan => format!("a status source holds {txid} as an orphan"),
-            Self::CouldNotLook => format!("not every status source answered for {txid}"),
+            Self::CouldNotLook => format!(
+                "whether {txid} is alive could not be settled (a status or a header service \
+                 did not answer, or the store lacks its bytes)"
+            ),
         };
         Err(crate::Error::ServiceError(format!(
             "{why}: nothing retired, ask again"

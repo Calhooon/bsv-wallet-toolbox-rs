@@ -558,10 +558,10 @@ impl StorageSqlx {
         }
         drop(conn);
         let applies = match raise {
-            true => {
-                self.apply_take(txid, &A_SOURCES_WORD, TakeRows::Held)
-                    .await?
-            }
+            true => self
+                .apply_take(txid, &A_SOURCES_WORD, TakeRows::Held)
+                .await?
+                .applied(),
             false => self.would_take(txid).await?,
         };
         Ok(match applies {
