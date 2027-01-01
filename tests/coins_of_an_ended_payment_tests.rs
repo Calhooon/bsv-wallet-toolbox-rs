@@ -3,7 +3,8 @@
 //! write that ends it, on that same proof, and so does what is built on it:
 //! nobody is asked about them, then or later. A coin that something else may
 //! still take does not come back so, nor do the coins of a payment that ended
-//! on anything less than such a proof: those wait for the re-check of locked
+//! on anything less than such a proof, but for an action never signed, which
+//! nothing can send: those wait for the re-check of locked
 //! inputs, which asks an explorer. Each coin, the balance and every call to a
 //! service are read in the write that ends the payment, after the Monitor's next
 //! pass of each task ten minutes later, and a day after that. The words of a
@@ -755,4 +756,183 @@ async fn the_abort_of_a_refused_payment_gives_its_coins_back_at_once() {
         asked: nobody",
     )
     .await;
+}
+
+// ---- an action never signed
+
+/// B, P and C as they read once P, queued, is aborted and C, never signed and
+/// built on P's change, has ended with it.
+const ENDED_WITH_P: &str = "A: free
+    B: free
+    P failed/invalid, outputs held by C
+    C failed/no request, outputs closed
+    balance 20000
+    asked:";
+
+/// An action never signed ends in the write that aborts what it is built on, and
+/// its other coin B is free in that write: nobody is asked about it, then or in
+/// the day after. Its own abort is refused, and it can not be signed any more.
+#[tokio::test]
+async fn an_unsigned_action_ends_with_its_aborted_parent_and_its_other_coin_is_free() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A"], 2_000, Made::Queued).await;
+    s.pay_on_waiting("C", ("P", &["B"]), 12_000, Made::Unsigned)
+        .await;
+    s.reads(
+        "C is made on P, which waits to be posted",
+        "A: held by P
+        B: held by C
+        P sending/unsent, outputs held by C
+        C unsigned/no request, outputs closed
+        balance 0
+        asked: root A x2, root B x1",
+    )
+    .await;
+    assert_eq!(s.abort("P").await, "aborted: true");
+    s.reads("P is aborted", &format!("{ENDED_WITH_P} nobody"))
+        .await;
+    assert_eq!(s.abort("C").await, "Invalid transaction status: cannot abort action: action with status 'failed' cannot be aborted");
+    let refused = s.sign("C").await;
+    assert_ne!(refused, "signed");
+    s.reads(
+        "C's abort and its signature",
+        &format!("{ENDED_WITH_P} nobody"),
+    )
+    .await;
+    s.next_pass().await;
+    s.reads("the next pass", &format!("{ENDED_WITH_P} header x1"))
+        .await;
+    s.the_day().await;
+    let day = format!("{ENDED_WITH_P} header x428, path P x22, status P x22");
+    s.reads("a day later", &day).await;
+}
+
+/// The same with every explorer down, and a new payment spends the coin.
+#[tokio::test]
+async fn the_other_coin_of_an_unsigned_action_is_spent_again_while_no_explorer_answers() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A"], 2_000, Made::Queued).await;
+    s.pay_on_waiting("C", ("P", &["B"]), 12_000, Made::Unsigned)
+        .await;
+    s.net.down(true);
+    assert_eq!(s.abort("P").await, "aborted: true");
+    assert_eq!(listed(&s, &["A", "B"]).await, ["A", "B"]);
+    s.pay("N", &["B"], 2_000, Made::Queued).await;
+}
+
+/// The abort of a `noSend` parent is refused while the unsigned action spends its
+/// change; aborted first, the action gives B back at once, and the parent then
+/// gives A back at once, with nobody asked.
+#[tokio::test]
+async fn an_unsigned_action_keeps_its_no_send_parent_until_it_is_aborted_itself() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("P", &["A"], 2_000, Made::NoSend).await;
+    s.pay_on_waiting("C", ("P", &["B"]), 12_000, Made::Unsigned)
+        .await;
+    assert_eq!(s.abort("P").await, "Invalid transaction status: cannot abort action: transaction has outputs that have been spent");
+    s.reads(
+        "P's abort is refused",
+        "A: held by P
+        B: held by C
+        P nosend/nosend, outputs held by C
+        C unsigned/no request, outputs closed
+        balance 0
+        asked: root A x2, root B x1",
+    )
+    .await;
+    assert_eq!(s.abort("C").await, "aborted: true");
+    s.reads(
+        "C is aborted",
+        "A: held by P
+        B: free
+        P nosend/nosend, outputs free
+        C failed/no request, outputs closed
+        balance 17977
+        asked: nobody",
+    )
+    .await;
+    assert_eq!(s.abort("P").await, "aborted: true");
+    s.reads(
+        "P is aborted",
+        "A: free
+        B: free
+        P failed/invalid, outputs free, not listed
+        C failed/no request, outputs closed
+        balance 20000
+        asked: nobody",
+    )
+    .await;
+}
+
+/// A child whose bytes were returned to its caller, by `createAction` or by
+/// `signAction`, or that is queued ends with its aborted parent and keeps its other
+/// coin until an explorer lists it; one that a node took keeps the parent's abort
+/// closed.
+#[tokio::test]
+async fn a_signed_child_of_an_aborted_payment_keeps_its_other_coin() {
+    for (made, signed_later) in [
+        (Made::NoSend, false),
+        (Made::Queued, false),
+        (Made::Unsigned, true),
+        (Made::Posted, false),
+    ] {
+        let mut s = Scene::with(&["A", "B"]).await;
+        s.pay("P", &["A"], 2_000, Made::Queued).await;
+        s.pay_on_waiting("C", ("P", &["B"]), 12_000, made).await;
+        if signed_later {
+            assert_eq!(s.sign("C").await, "signed");
+        }
+        s.forget_who_was_asked();
+        let case = format!("{made:?}, signed later: {signed_later}");
+        let aborted = s.abort("P").await;
+        let none: [&str; 0] = [];
+        if made == Made::Posted {
+            assert!(aborted.contains("cannot abort action"), "{case}: {aborted}");
+            assert_eq!(listed(&s, &["A", "B"]).await, none, "{case}");
+            continue;
+        }
+        assert_eq!(aborted, "aborted: true", "{case}");
+        assert_eq!(listed(&s, &["A", "B"]).await, ["A"], "{case}");
+        s.next_pass().await;
+        let said = s.reading().await;
+        assert!(said.contains("B: free"), "{case}:\n{said}");
+        assert!(said.contains("is unspent B x1"), "{case}:\n{said}");
+    }
+}
+
+/// B, which C, never signed, holds, is spent too by Q, given up before and then
+/// seen by a node: Q stands, so B is Q's and comes back to no one at C's end.
+#[tokio::test]
+async fn a_coin_of_an_unsigned_action_that_a_standing_payment_spends_stays_with_it() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("Q", &["B"], 2_000, Made::NoSend).await;
+    let raw = s.bytes("Q").await;
+    assert_eq!(s.abort("Q").await, "aborted: true");
+    s.pay("P", &["A"], 2_000, Made::Queued).await;
+    s.pay_on_waiting("C", ("P", &["B"]), 12_000, Made::Unsigned)
+        .await;
+    s.net.knows(&s.txid("Q"), raw);
+    s.event("Q", "SEEN_ON_NETWORK", &[]).await;
+    assert_eq!(s.abort("P").await, "aborted: true");
+    let said = s.reading().await;
+    assert!(said.contains("B: held by Q"), "{said}");
+    assert!(said.contains("C failed/no request"), "{said}");
+    s.the_day().await;
+    assert_eq!(listed(&s, &["A", "B"]).await, ["A"], "a day later");
+}
+
+/// The same while Q, which its caller may hold, reads `failed`: Q may still be
+/// mined, so B waits for an explorer.
+#[tokio::test]
+async fn a_coin_of_an_unsigned_action_that_a_payment_given_up_spends_waits() {
+    let mut s = Scene::with(&["A", "B"]).await;
+    s.pay("Q", &["B"], 2_000, Made::NoSend).await;
+    assert_eq!(s.abort("Q").await, "aborted: true");
+    s.pay("P", &["A"], 2_000, Made::Queued).await;
+    s.pay_on_waiting("C", ("P", &["B"]), 12_000, Made::Unsigned)
+        .await;
+    assert_eq!(s.abort("P").await, "aborted: true");
+    assert_eq!(listed(&s, &["A", "B"]).await, ["A"], "P is aborted");
+    s.next_pass().await;
+    assert_eq!(listed(&s, &["A", "B"]).await, ["A", "B"], "the next pass");
 }

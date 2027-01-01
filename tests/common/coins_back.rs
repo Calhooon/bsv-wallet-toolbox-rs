@@ -854,6 +854,19 @@ impl Scene {
         }
     }
 
+    /// What `signAction` answers of the action `name`.
+    pub async fn sign(&self, name: &str) -> String {
+        let args = SignActionArgs {
+            spends: HashMap::new(),
+            reference: self.references[name].clone(),
+            options: None,
+        };
+        match self.w.sign_action(args, APP).await {
+            Ok(_) => "signed".into(),
+            Err(e) => self.in_names(&e.to_string()),
+        }
+    }
+
     /// The bytes the store holds of `name`.
     pub async fn bytes(&self, name: &str) -> Vec<u8> {
         sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
@@ -1093,6 +1106,11 @@ impl Scene {
         let said = self.read().await;
         let expected: Vec<&str> = expected.trim().lines().map(str::trim).collect();
         assert_eq!(said, expected.join("\n"), "{moment}:\n{said}\n");
+    }
+
+    /// The next reading, for a test that holds a part of it.
+    pub async fn reading(&self) -> String {
+        self.read().await
     }
 
     /// Each coin (who holds it, and what its re-check last read), each payment
