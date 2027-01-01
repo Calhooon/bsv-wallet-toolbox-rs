@@ -238,12 +238,16 @@ impl StorageSqlx {
             .bind(rows.proven_tx_req_id)
             .execute(&mut *db_tx)
             .await?;
+        let word = (!rows.evidence).then_some(&rows.ask);
+        let ended = retired_rows_on(&mut db_tx, rows.txid, word, rows.now).await?;
         // The competitor's checked proof, kept in this write: its proof row
         // and this store's root-check record for it, the records a checked
         // proof is read from, so every mark this retire writes has its
-        // spender on record.
+        // spender on record. Where the competitor is a payment of this store
+        // the write that keeps its proof completes it, and ends what it beats.
         if let Some((competitor, proof)) = rows.competitor {
             super::proven_txs::store_validated_proof_on(
+                self,
                 &mut db_tx,
                 &super::proven_txs::ValidatedProofRow {
                     txid: competitor,
@@ -258,45 +262,36 @@ impl StorageSqlx {
             )
             .await?;
         }
-        let ended = retired_rows_on(
-            &mut db_tx,
-            rows.txid,
-            (!rows.evidence).then_some(&rows.ask),
-            rows.now,
-        )
-        .await?;
         let [transaction_id, ..] = ended[..] else {
             super::commit(db_tx).await?;
             return Ok(None);
         };
 
         let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
+        if rows.evidence
+            && retired_rows_on(&mut db_tx, rows.txid, None, rows.now)
+                .await?
+                .is_empty()
+        {
+            super::commit(db_tx).await?;
+            return Ok(Some((Ended::default(), inputs)));
+        }
         // Their own outputs never fund anything again.
-        let with = if rows.evidence {
-            With::All
-        } else {
-            With::WhatNobodyHolds
+        let ended = match rows.competitor {
+            Some((competitor, proof)) => {
+                self.end_beaten_on(&mut db_tx, &ended, (competitor, proof.height), rows.now)
+                    .await?
+            }
+            None => {
+                let why = Why {
+                    told: Some(rows.req_status),
+                    ..Why::of(EndCause::Retired)
+                };
+                let (free, with) = ("AND spent_by IS NULL", With::WhatNobodyHolds);
+                self.fail_rows_on(&mut db_tx, &ended, free, with, why, rows.now)
+                    .await?
+            }
         };
-        let why = match rows.competitor {
-            Some((competitor, proof)) => Why {
-                rival: Some((competitor, proof.height)),
-                ..Why::of(EndCause::RivalProven)
-            },
-            None => Why {
-                told: Some(rows.req_status),
-                ..Why::of(EndCause::Retired)
-            },
-        };
-        let ended = self
-            .fail_rows_on(
-                &mut db_tx,
-                &ended,
-                "AND spent_by IS NULL",
-                with,
-                why,
-                rows.now,
-            )
-            .await?;
         // The coins the named competitor's proof spends, at whatever depth.
         let named = |source: &str, vout: u32| {
             let same = |(t, v): &(String, u32)| *v == vout && t.eq_ignore_ascii_case(source);
@@ -498,6 +493,25 @@ async fn retire_inputs(
 }
 
 impl StorageSqlx {
+    /// `ids`, payments of which `rival`'s checked proof (its txid and the
+    /// proof's height) spends a coin, ended with all that is built on them, on
+    /// the caller's write: the one end by a competing spend, for a retire and
+    /// for the write that completes the rival.
+    pub(in crate::storage::sqlx) async fn end_beaten_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        ids: &[i64],
+        rival: (&str, u32),
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Ended> {
+        let why = Why {
+            rival: Some(rival),
+            ..Why::of(EndCause::RivalProven)
+        };
+        self.fail_rows_on(conn, ids, "AND spent_by IS NULL", With::All, why, now)
+            .await
+    }
+
     /// `ids` ended with what is built on them (`ended_line::end_on`), each
     /// one's own outputs unspendable (`outputs_clause` narrows which: `AND
     /// spent_by IS NULL` for the retire), on the caller's write.

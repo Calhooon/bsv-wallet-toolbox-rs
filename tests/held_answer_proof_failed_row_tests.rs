@@ -9,9 +9,8 @@
 //! checked proof arrives (`ingest_merkle_proof`).
 //!
 //! The rule: every row of the txid `completed` with its proof, its inputs
-//! marked spent by it (they are, on chain), an input another action spent
-//! left with that action and the proven txid queued on that action's
-//! request as its competitor (the competitor proof ask retires it), its own
+//! marked spent by it (they are, on chain), another action on its way that
+//! spent one ended in the same write, its own
 //! outputs that nothing spent spendable again and counted, the cause on
 //! the request's history (`provenOverFailed`).
 
@@ -45,8 +44,8 @@ const STATES: [Cause; 6] = [
 #[derive(Debug)]
 struct Proved {
     reading: Reading,
-    /// The other action's request names the proven txid as its competitor.
-    loser_queued: bool,
+    /// The other action reads `failed` and its request `doubleSpend`.
+    loser_ended: bool,
     proven_over_failed: bool,
 }
 
@@ -71,8 +70,7 @@ async fn proved(cause: Cause) -> Proved {
         abort_now(&fixture, cause).await;
     }
     if cause == Cause::AbortSpentByOther {
-        // The meanwhile spender's own request, which the proof's loser
-        // queue writes to.
+        // The meanwhile spender's own request, which the proof ends.
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, \
              raw_tx, created_at, updated_at) VALUES (?, 'sending', 0, '{}', 0, '{}', ?, ?, ?)",
@@ -113,12 +111,14 @@ async fn proved(cause: Cause) -> Proved {
         "{cause:?}: the checked proof is stored: {outcome:?}"
     );
     let reading = read(&fixture, cause == Cause::Received).await;
-    let other: Option<String> =
-        sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-            .bind(id_of(&fixture.competitor))
-            .fetch_optional(store.pool())
-            .await
-            .unwrap();
+    let other: Option<(String, String)> = sqlx::query_as(
+        "SELECT t.status, r.status FROM transactions t \
+         JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?",
+    )
+    .bind(id_of(&fixture.competitor))
+    .fetch_optional(store.pool())
+    .await
+    .unwrap();
     let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
         .bind(&fixture.txid)
         .fetch_one(store.pool())
@@ -126,7 +126,7 @@ async fn proved(cause: Cause) -> Proved {
         .unwrap();
     Proved {
         reading,
-        loser_queued: other.is_some_and(|h| h.contains(&fixture.txid)),
+        loser_ended: other.is_some_and(|read| read == ("failed".into(), "doubleSpend".into())),
         proven_over_failed: history.contains("provenOverFailed"),
     }
 }
@@ -145,7 +145,7 @@ fn judge(cause: Cause, got: &Proved) -> Option<String> {
                 && r.request.as_deref() == Some("completed")
                 && r.inputs == own("other")
                 && r.own_output_spendable == Some(true)
-                && got.loser_queued
+                && got.loser_ended
                 && got.proven_over_failed
         }
         _ => {
@@ -167,8 +167,8 @@ async fn a_checked_proof_completes_a_failed_row_in_every_state() {
         let got = proved(cause).await;
         let r = &got.reading;
         println!(
-            "PROOF {cause:?} -> row {:?} request {:?} inputs {:?} own output {:?} balance {} provenOverFailed {} loser queued {}",
-            r.row, r.request, r.inputs, r.own_output_spendable, r.balance, got.proven_over_failed, got.loser_queued
+            "PROOF {cause:?} -> row {:?} request {:?} inputs {:?} own output {:?} balance {} provenOverFailed {} loser ended {}",
+            r.row, r.request, r.inputs, r.own_output_spendable, r.balance, got.proven_over_failed, got.loser_ended
         );
         if let Some(w) = judge(cause, &got) {
             wrong.push(w);

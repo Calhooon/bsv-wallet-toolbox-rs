@@ -415,6 +415,8 @@ async fn of_a_monitor(at: &At<'_>, f: &Several) -> Vec<String> {
         s.set_max_acceptable_proof_height(1),
         s.load_header_tracker_state(),
         s.save_header_tracker_state(&HeaderTrackerState::default()),
+        s.claim_task_run("a task", Duration::ZERO, Duration::ZERO),
+        s.keep_task_run("a task"),
         s.find_proven_txs_by_block_hash("ab"),
         s.find_proven_txs_in_heights(0, u32::MAX),
         s.demote_stale_proof(txid),
