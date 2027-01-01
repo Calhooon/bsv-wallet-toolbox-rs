@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -13,11 +14,13 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::amounts::{self, IS_INDEX, IS_PROOF};
+use super::brought_bytes::Brought;
 use super::kept_script::{KeptScript, KeptScripts};
 use super::left_out;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::output_from_row;
 use super::stored_rows::{self, get, read_row, read_rows, whole};
+use super::unread_bytes::{bytes_of_on, bytes_of_row_on};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -126,6 +129,9 @@ pub type SyncMap = HashMap<String, SyncMapEntity>;
 /// - `LIMIT max_items` constraint
 /// - Tracks rough size to stay under `max_rough_size`
 /// - Uses offsets to resume from previous chunk
+///
+/// A row is sent with the bytes that hash to its txid, from whichever row of it
+/// holds them, and with none where no row does (`unread_bytes`).
 ///
 /// The rows are sent in the reference's order (`getSyncChunk.ts`), whatever
 /// order the offsets are listed in: proofs ahead of the transactions that
@@ -773,9 +779,10 @@ async fn apply_chunk(
     if let Some(transactions) = &chunk.transactions {
         for tx in transactions {
             let mut tx = tx.clone();
-            let raw = tx.raw_tx.as_deref();
+            let (txid, raw) = (tx.txid.clone(), tx.raw_tx.take());
+            let brought = Brought::by("transactions", txid.as_deref(), raw.as_deref());
             let named = tx.proof_txid.is_some();
-            match held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await? {
+            match held_proof_link(&mut *conn, named, txid.as_deref(), brought.own()).await? {
                 ProofLink::Held(id) => tx.proof_txid = id.map(|id| id.to_string()),
                 ProofLink::NotHeld => {
                     tx.proof_txid = None;
@@ -785,7 +792,7 @@ async fn apply_chunk(
                 }
             }
             let tx = &tx;
-            let upsert_result = upsert_transaction(&mut *conn, user_id, tx).await?;
+            let upsert_result = upsert_transaction(&mut *conn, user_id, tx, &brought).await?;
             moved.insert(upsert_result.local_id);
             remap(
                 transaction_id_map,
@@ -937,9 +944,10 @@ async fn apply_chunk(
     if let Some(reqs) = &chunk.proven_tx_reqs {
         for req in reqs {
             let mut req = req.clone();
-            let raw = req.raw_tx.as_deref();
+            let raw = req.raw_tx.take();
+            let brought = Brought::by("proven_tx_reqs", Some(&req.txid), raw.as_deref());
             let named = req.proven_tx_id.is_some();
-            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
+            match held_proof_link(&mut *conn, named, Some(&req.txid), brought.own()).await? {
                 ProofLink::Held(id) => req.proven_tx_id = id,
                 ProofLink::NotHeld => {
                     req.proven_tx_id = None;
@@ -951,7 +959,7 @@ async fn apply_chunk(
             if let Some(notify) = mapped_notify(&req.notify, transaction_id_map) {
                 req.notify = notify;
             }
-            let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
+            let upsert_result = upsert_proven_tx_req(&mut *conn, &req, &brought).await?;
             count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, req.updated_at);
         }
@@ -960,7 +968,9 @@ async fn apply_chunk(
         moved.extend(standing_by_requests(&mut *conn, user_id, reqs).await?);
     }
 
-    // After the requests: one may carry bytes no other row does.
+    // After the requests: one may carry bytes no other row does. What cannot be
+    // read is noted ahead of what opens a coin.
+    super::unread_bytes::note_brought_on(&mut *conn, &moved).await?;
     if !moved.is_empty() || !coins.is_empty() {
         after = record_moved(storage, &mut *conn, user_id, &moved, &coins).await?;
     }
@@ -1170,9 +1180,10 @@ async fn fetch_proven_txs_for_sync(
     }
     query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-    let rows = query.fetch_all(storage.pool()).await?;
+    let mut conn = storage.pool().acquire().await?;
+    let rows = query.fetch_all(&mut *conn).await?;
 
-    read_rows(&rows, entity_names::PROVEN_TX, "proven_tx_id", |row| {
+    let mut proofs = read_rows(&rows, entity_names::PROVEN_TX, "proven_tx_id", |row| {
         Ok(TableProvenTx {
             proven_tx_id: row.try_get("proven_tx_id")?,
             txid: row.try_get("txid")?,
@@ -1185,7 +1196,13 @@ async fn fetch_proven_txs_for_sync(
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
-    })
+    })?;
+    for proof in &mut proofs {
+        let held = std::mem::take(&mut proof.raw_tx);
+        let bytes = bytes_of_on(&mut conn, &proof.txid, Some(held)).await?;
+        proof.raw_tx = bytes.unwrap_or_default();
+    }
+    Ok(proofs)
 }
 
 /// The requests of the user's transactions, and no other's.
@@ -1218,9 +1235,18 @@ async fn fetch_proven_tx_reqs_for_sync(
     }
     query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-    let rows = query.fetch_all(storage.pool()).await?;
+    let mut conn = storage.pool().acquire().await?;
+    let rows = query.fetch_all(&mut *conn).await?;
 
-    rows.iter().map(stored_rows::request).collect()
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut request = stored_rows::request(row)?;
+        let bytes = bytes_of_on(&mut conn, &request.txid, request.raw_tx.take()).await?;
+        // The reference's request always has the field: none is sent empty.
+        request.raw_tx = Some(bytes.unwrap_or_default());
+        requests.push(request);
+    }
+    Ok(requests)
 }
 
 async fn fetch_tx_labels_for_sync(
@@ -1333,9 +1359,10 @@ async fn fetch_transactions_for_sync(
     }
     query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-    let rows = query.fetch_all(storage.pool()).await?;
+    let mut conn = storage.pool().acquire().await?;
+    let rows = query.fetch_all(&mut *conn).await?;
 
-    let transaction = |row| {
+    let transaction = |row: &SqliteRow| {
         // A figure that is none is sent as one not set: the action goes with
         // it, and the coins it made with the action.
         let net = whole(row, "satoshis")?.and_then(amounts::net_held);
@@ -1377,7 +1404,14 @@ async fn fetch_transactions_for_sync(
             })
         })
     };
-    rows.iter().map(transaction).collect()
+    let mut actions = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut action: TableTransaction = transaction(row)?;
+        let (txid, held) = (action.txid.as_deref(), action.raw_tx.take());
+        action.raw_tx = bytes_of_row_on(&mut conn, txid, held).await?;
+        actions.push(action);
+    }
+    Ok(actions)
 }
 
 async fn fetch_outputs_for_sync(
@@ -1811,24 +1845,27 @@ enum ProofLink {
     NotHeld,
 }
 
-/// The link a synced transaction or request of `txid` and bytes `raw_tx`
-/// takes here, `named` when the peer's row names a proof row. The peer's id
-/// is its own store's; the row is found here by its txid, whichever chunk or
-/// session brought it.
+/// The link a synced transaction or request of `txid` takes here, `raw_tx` the
+/// bytes of its txid it brought ([`Brought::own`]), `named` when the peer's row
+/// names a proof row. The peer's id is its own store's; the row is found here
+/// by its txid, whichever chunk or session brought it.
 async fn held_proof_link(
     conn: &mut SqliteConnection,
     named: bool,
     txid: Option<&str>,
     raw_tx: Option<&[u8]>,
 ) -> Result<ProofLink> {
-    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
+    // The row's own bytes are every copy that hashes: the store is asked for one
+    // only where the row brought none.
+    let proves = match (raw_tx, txid) {
+        (Some(raw), _) => crate::proof_leaf::path_can_prove(raw),
+        (None, Some(txid)) => super::storage_sqlx::hashing_copy_on(&mut *conn, txid, None)
+            .await?
+            .is_none_or(|copy| crate::proof_leaf::path_can_prove(&copy.raw_tx)),
+        (None, None) => true,
+    };
+    if !proves {
         return Ok(ProofLink::NotHeld);
-    }
-    if let Some(txid) = txid {
-        let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, raw_tx).await?;
-        if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
-            return Ok(ProofLink::NotHeld);
-        }
     }
     if !named {
         return Ok(ProofLink::Held(None));
@@ -1844,7 +1881,8 @@ async fn held_proof_link(
     })
 }
 
-/// Writes a synced proof row [`check_chunk`] found to prove its own bytes.
+/// Writes a synced proof row [`check_chunk`] found to prove its own bytes, so
+/// bytes that hash to its txid.
 /// The chain's answer for the root is not asked here: a row stored by sync
 /// carries no root-check record and is checked by the stored-proof read
 /// check when it is used (`proof_root_checks`).
@@ -1944,15 +1982,19 @@ fn mapped_notify(notify: &str, transactions: &HashMap<i64, i64>) -> Option<Strin
 async fn upsert_proven_tx_req(
     conn: &mut SqliteConnection,
     req: &TableProvenTxReq,
+    brought: &Brought<'_>,
 ) -> Result<UpsertResult> {
-    // Check if exists by txid
+    // Check if exists by txid. The bytes it holds are read only where the
+    // chunk brings none that are the txid's.
     let existing = sqlx::query(
         r#"
-        SELECT proven_tx_req_id, updated_at FROM proven_tx_reqs
-        WHERE txid = ?
+        SELECT proven_tx_req_id, updated_at,
+               CASE WHEN ?2 AND typeof(raw_tx) = 'blob' THEN raw_tx END AS held
+        FROM proven_tx_reqs WHERE txid = ?1
         "#,
     )
     .bind(&req.txid)
+    .bind(brought.own().is_none())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -1968,9 +2010,9 @@ async fn upsert_proven_tx_req(
         // batch regroup), so the UPDATE must refresh those alongside
         // status/attempts/history/notified/proven_tx_id or a newer-wins
         // replacement on an existing local row silently keeps the older
-        // mutable state. raw_tx is BLOB NOT NULL — coalesce to empty if
-        // the chunk's req carries None (real reqs always carry it).
+        // mutable state. raw_tx is BLOB NOT NULL: none is written empty.
         if req.updated_at > local_updated {
+            let bytes = brought.over(Some(&req.txid), get(&row, "held")?);
             sqlx::query(
                 r#"
                 UPDATE proven_tx_reqs
@@ -1985,7 +2027,7 @@ async fn upsert_proven_tx_req(
             .bind(&req.history)
             .bind(req.notified as i32)
             .bind(&req.notify)
-            .bind(req.raw_tx.clone().unwrap_or_default())
+            .bind(bytes.as_deref().unwrap_or_default())
             .bind(&req.input_beef)
             .bind(req.proven_tx_id)
             .bind(&req.batch)
@@ -1993,7 +2035,8 @@ async fn upsert_proven_tx_req(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
-            record_inputs_on(conn, &req.txid, req.raw_tx.as_deref().unwrap_or_default()).await?;
+            let stored = bytes.as_deref();
+            brought.record_on(conn, Some(&req.txid), stored).await?;
         }
 
         Ok(UpsertResult {
@@ -2006,8 +2049,8 @@ async fn upsert_proven_tx_req(
         // NOT NULL constraint (sqlite rc=19), aborting the sync. Also carry
         // input_beef/notify/batch for re-broadcast fidelity (notify drives the
         // monitor's notification state; batch groups multi-tx broadcasts in
-        // send_waiting). Coalesce a missing raw_tx to an empty blob (real reqs
-        // always carry it).
+        // send_waiting). A missing raw_tx is written as an empty blob.
+        let bytes = brought.over(Some(&req.txid), None);
         let result = sqlx::query(
             r#"
             INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, input_beef, proven_tx_id, batch, created_at, updated_at)
@@ -2020,7 +2063,7 @@ async fn upsert_proven_tx_req(
         .bind(&req.history)
         .bind(req.notified as i32)
         .bind(&req.notify)
-        .bind(req.raw_tx.clone().unwrap_or_default())
+        .bind(bytes.as_deref().unwrap_or_default())
         .bind(&req.input_beef)
         .bind(req.proven_tx_id)
         .bind(&req.batch)
@@ -2028,7 +2071,8 @@ async fn upsert_proven_tx_req(
         .bind(req.updated_at)
         .execute(&mut *conn)
         .await?;
-        record_inputs_on(conn, &req.txid, req.raw_tx.as_deref().unwrap_or_default()).await?;
+        let stored = bytes.as_deref();
+        brought.record_on(conn, Some(&req.txid), stored).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -2172,16 +2216,21 @@ async fn upsert_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
     tx: &TableTransaction,
+    brought: &Brought<'_>,
 ) -> Result<UpsertResult> {
-    // Check if exists by reference (unique per user)
+    let txid = tx.txid.as_deref();
+    // Check if exists by reference (unique per user). The bytes it holds are
+    // read only where the chunk brings none that are the txid's.
     let existing = sqlx::query(
         r#"
-        SELECT transaction_id, updated_at, status FROM transactions
-        WHERE user_id = ? AND reference = ?
+        SELECT transaction_id, updated_at, status,
+               CASE WHEN ?3 AND typeof(raw_tx) = 'blob' THEN raw_tx END AS held
+        FROM transactions WHERE user_id = ?1 AND reference = ?2
         "#,
     )
     .bind(user_id)
     .bind(&tx.reference)
+    .bind(brought.own().is_none())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -2193,6 +2242,7 @@ async fn upsert_transaction(
 
         // Update if chunk is newer
         if tx.updated_at > local_updated {
+            let bytes = brought.over(txid, get(&row, "held")?);
             sqlx::query(
                 r#"
                 UPDATE transactions
@@ -2207,7 +2257,7 @@ async fn upsert_transaction(
             .bind(tx.satoshis)
             .bind(tx.version)
             .bind(tx.lock_time)
-            .bind(&tx.raw_tx)
+            .bind(bytes.as_deref())
             .bind(&tx.input_beef)
             .bind(tx.is_outgoing)
             .bind(&tx.proof_txid)
@@ -2215,9 +2265,7 @@ async fn upsert_transaction(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
-            if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
-                record_inputs_on(conn, txid, raw_tx).await?;
-            }
+            brought.record_on(conn, txid, bytes.as_deref()).await?;
             let read: String = get(&row, "status")?;
             match (read.as_str(), status_str) {
                 ("failed", "failed") => {}
@@ -2235,6 +2283,7 @@ async fn upsert_transaction(
         })
     } else {
         // Insert new
+        let bytes = brought.over(txid, None);
         let result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, version, lock_time, raw_tx, input_beef, is_outgoing, proven_tx_id, created_at, updated_at)
@@ -2249,7 +2298,7 @@ async fn upsert_transaction(
         .bind(tx.satoshis)
         .bind(tx.version)
         .bind(tx.lock_time)
-        .bind(&tx.raw_tx)
+        .bind(bytes.as_deref())
         .bind(&tx.input_beef)
         .bind(tx.is_outgoing)
         .bind(&tx.proof_txid)
@@ -2257,9 +2306,7 @@ async fn upsert_transaction(
         .bind(tx.updated_at)
         .execute(&mut *conn)
         .await?;
-        if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
-            record_inputs_on(conn, txid, raw_tx).await?;
-        }
+        brought.record_on(conn, txid, bytes.as_deref()).await?;
 
         let local_id = result.last_insert_rowid();
         if status_str == "failed" {

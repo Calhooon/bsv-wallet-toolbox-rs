@@ -145,3 +145,174 @@ async fn a_real_64_byte_transaction_in_both_copies_is_left_out_with_the_note() {
     println!("CELL both real 64: {answer:?}");
     assert_eq!(answer, (0, true));
 }
+
+/// A store whose proof row, request and action of one transaction each spell
+/// its txid their own way, `own` the one that holds its bytes; the two others
+/// hold another transaction's.
+async fn spelled(own: &str) -> (StorageSqlx, String, Vec<u8>) {
+    let s = storage().await;
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    let of = |table: &str| if table == own { &raw } else { &wrong };
+    let upper = txid.to_uppercase();
+    let (path, _) = honest_path(&txid, HEIGHT);
+    let path = path.to_binary().unwrap();
+    let block = "d".repeat(64);
+    insert_proven(&s, &upper, HEIGHT, &block, of("proven_txs"), &path).await;
+    let request = of("proven_tx_reqs");
+    insert_req(&s, &upper, request, "unmined", 0, None, Utc::now()).await;
+    let (user_id, _) = seed_user(&s).await;
+    seed_completed_tx(&s, user_id, &upper, None, Some(of("transactions"))).await;
+    (s, txid, raw)
+}
+
+/// The copy that hashes to a txid is found whichever way the row that holds it
+/// spells the txid, and whichever way it is asked.
+#[tokio::test]
+async fn the_copy_that_hashes_is_found_whichever_way_its_row_spells_the_txid() {
+    for own in ["proven_txs", "proven_tx_reqs", "transactions"] {
+        let (s, txid, raw) = spelled(own).await;
+        let mut conn = s.pool().acquire().await.unwrap();
+        for asked in [txid.clone(), txid.to_uppercase()] {
+            let copy = super::storage_sqlx::hashing_copy_on(&mut conn, &asked, None).await;
+            let copy = copy
+                .unwrap()
+                .unwrap_or_else(|| panic!("{own}, asked {asked}"));
+            assert_eq!(copy.raw_tx, raw, "{own}");
+            assert_eq!(copy.heals_proof_row, own != "proven_txs", "{own}");
+        }
+    }
+}
+
+/// So is the transaction an input is read from.
+#[tokio::test]
+async fn the_held_transaction_is_found_whichever_way_its_row_spells_the_txid() {
+    for own in ["proven_txs", "proven_tx_reqs", "transactions"] {
+        let s = storage().await;
+        let mut raw = tx_of_len(65, 0x42);
+        raw[5..37].copy_from_slice(&[0x11; 32]);
+        let txid = txid_of(&raw);
+        let (user_id, _) = seed_user(&s).await;
+        let upper = txid.to_uppercase();
+        match own {
+            "proven_txs" => {
+                let (path, _) = honest_path(&txid, HEIGHT);
+                let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+                insert_proven(&s, &upper, HEIGHT, &block, &raw, &path).await;
+            }
+            "proven_tx_reqs" => {
+                insert_req(&s, &upper, &raw, "unmined", 0, None, Utc::now()).await;
+            }
+            _ => {
+                seed_completed_tx(&s, user_id, &upper, None, Some(&raw)).await;
+            }
+        }
+        let mut conn = s.pool().acquire().await.unwrap();
+        for asked in [txid.clone(), upper] {
+            let held = super::abort_recovery::held_transaction_on(&mut conn, &asked).await;
+            let held = held.unwrap().map(|tx| tx.id());
+            assert_eq!(held.as_deref(), Some(&txid[..]), "{own}, asked {asked}");
+        }
+    }
+}
+
+/// The gate open and a tracker that knows `HEIGHT`'s root, then a proof of
+/// `txid` there kept.
+async fn keep_proof(s: &StorageSqlx, txid: &str) -> ProofIngestOutcome {
+    open_gate(s, HEIGHT).await;
+    let (path, root) = honest_path(txid, HEIGHT);
+    let mut tracker = MockChainTracker::new(HEIGHT + 6);
+    tracker.add_root(HEIGHT, root);
+    s.set_chain_tracker(Arc::new(tracker)).await;
+    let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+    let kept = s.ingest_merkle_proof(txid, &path, HEIGHT, &block, None);
+    kept.await.unwrap()
+}
+
+/// The rows of proofs: their ids, txids and bytes.
+async fn proof_rows(s: &StorageSqlx) -> Vec<(i64, String, Vec<u8>)> {
+    sqlx::query_as("SELECT proven_tx_id, txid, raw_tx FROM proven_txs")
+        .fetch_all(s.pool())
+        .await
+        .unwrap()
+}
+
+/// The held proof row is the txid's one row, whichever way it and the one who
+/// asks spell it: it takes the copy that hashes, the proof and small letters,
+/// and the transaction is completed on it. So where it already holds that
+/// proof, and where it holds another.
+#[tokio::test]
+async fn a_held_proof_row_is_the_one_row_of_its_txid_whatever_its_spelling() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    let upper = txid.to_uppercase();
+    for (height, row, asked) in [HEIGHT, HEIGHT - 1].into_iter().flat_map(|height| {
+        let ways = [(&upper, &txid), (&txid, &upper), (&upper, &upper)];
+        ways.map(|(row, asked)| (height, row, asked))
+    }) {
+        let s = storage().await;
+        let (path, _) = honest_path(&txid, height);
+        let (path, block) = (path.to_binary().unwrap(), "e".repeat(64));
+        let held = insert_proven(&s, row, height, &block, &wrong, &path).await;
+        let (user_id, _) = seed_user(&s).await;
+        let action = seed_completed_tx(&s, user_id, asked, None, Some(&raw)).await;
+        let kept = keep_proof(&s, asked).await;
+        assert!(matches!(kept, ProofIngestOutcome::Ingested(_)), "{kept:?}");
+        let one = (held, txid.clone(), raw.clone());
+        assert_eq!(proof_rows(&s).await, [one], "{height}, {row}, {asked}");
+        let linked: (String, i64, i64) = sqlx::query_as(
+            "SELECT t.status, t.proven_tx_id, p.height FROM transactions t \
+             JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id WHERE t.transaction_id = ?",
+        )
+        .bind(action)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(linked, ("completed".into(), held, i64::from(HEIGHT)));
+    }
+}
+
+/// A proof kept where no row holds its transaction's own bytes, and others, or
+/// none, stand where they belong: its row holds empty ones.
+#[tokio::test]
+async fn a_proof_kept_with_no_right_copy_at_hand_holds_no_bytes() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    for (name, action, request) in [
+        ("others in both", Some(&wrong[..]), &wrong[..]),
+        ("others on the action", Some(&wrong[..]), &[][..]),
+        ("others on the request", None, &wrong[..]),
+        ("none", None, &[][..]),
+    ] {
+        let s = storage().await;
+        let (user_id, _) = seed_user(&s).await;
+        insert_req(&s, &txid, request, "unmined", 0, None, Utc::now()).await;
+        seed_completed_tx(&s, user_id, &txid, None, action).await;
+        let kept = keep_proof(&s, &txid).await;
+        assert!(
+            matches!(kept, ProofIngestOutcome::Ingested(_)),
+            "{name}: {kept:?}"
+        );
+        let bytes: Vec<_> = proof_rows(&s).await.into_iter().map(|row| row.2).collect();
+        assert_eq!(bytes, [Vec::<u8>::new()], "{name}");
+    }
+}
+
+/// So does a proof row that is held with another transaction's bytes, whether
+/// it holds the proof that is kept or another.
+#[tokio::test]
+async fn a_held_proof_row_with_no_right_copy_at_hand_is_left_no_bytes() {
+    let (raw, wrong) = (tx_of_len(65, 0x42), tx_of_len(65, 0x43));
+    let txid = txid_of(&raw);
+    for height in [HEIGHT, HEIGHT - 1] {
+        let s = storage().await;
+        let (path, _) = honest_path(&txid, height);
+        let (path, block) = (path.to_binary().unwrap(), "d".repeat(64));
+        let held = insert_proven(&s, &txid, height, &block, &wrong, &path).await;
+        let (user_id, _) = seed_user(&s).await;
+        seed_completed_tx(&s, user_id, &txid, None, Some(&wrong)).await;
+        keep_proof(&s, &txid).await;
+        let row = (held, txid.clone(), Vec::new());
+        assert_eq!(proof_rows(&s).await, [row], "{height}");
+    }
+}

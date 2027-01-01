@@ -5,7 +5,9 @@
 //! take that for "nobody spends it". So:
 //!
 //! 1. The index NOTES such a txid where it would have put its inputs
-//!    ([`note_on`]): a row of `tx_inputs` with no source ([`NO_SOURCE`]).
+//!    ([`note_on`]): a row of `tx_inputs` with no source ([`NO_SOURCE`]). So is
+//!    one a sync brought with no bytes, or with others, and no proof
+//!    ([`note_brought_on`]).
 //! 2. A write that asks who spends a coin LOOKS FOR ANOTHER COPY that hashes
 //!    to the txid ([`settle_on`]): the transaction's other rows, and once, as
 //!    it passes over every bundle, the bundles. One found is the payment's
@@ -21,12 +23,13 @@
 //! BYTES AN OPENING HAS YET TO LOOK AT ([`WRITTEN`]), those of a version that
 //! writes no index, are noted in the same place while it runs (`whole_index`).
 //!
-//! A row with no bytes at all is none of these: an action not signed, or one
+//! An action that names no txid, not signed, is none of these, and nor is one
 //! whose bytes a purge left to its proof.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bsv_rs::transaction::{Beef, Transaction};
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use sqlx::SqliteConnection;
 
@@ -90,6 +93,45 @@ pub(crate) async fn note_written_on(conn: &mut SqliteConnection, txid: &str) -> 
     Ok(())
 }
 
+/// The actions of `?1` that stand, name a txid, and are noted or have no proof:
+/// whether they are noted, and the bytes their own row holds.
+const MAY_BE_NOTED: &str = "\
+    SELECT t.txid, EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = '' \
+        AND i.source_vout IN (0, 1) AND i.txid = lower(t.txid)) AS noted, \
+      CASE WHEN typeof(t.raw_tx) = 'blob' THEN t.raw_tx END \
+    FROM json_each(?1) brought CROSS JOIN transactions t ON t.transaction_id = brought.value \
+    WHERE t.status <> 'failed' AND t.txid <> '' AND (noted OR t.proven_tx_id IS NULL)";
+
+/// The rows of a chunk are written, `actions` those it brought: each that
+/// stands with a right copy in no row, and with no proof, is noted, whether the
+/// chunk brought others' bytes of it or none; one noted whose right copy a row
+/// holds now is read from it.
+pub(super) async fn note_brought_on(
+    conn: &mut SqliteConnection,
+    actions: &BTreeSet<i64>,
+) -> Result<()> {
+    let asked: Vec<(String, bool)> = {
+        let mut rows = sqlx::query_as::<_, (String, bool, Option<Vec<u8>>)>(MAY_BE_NOTED)
+            .bind(serde_json::to_string(actions)?)
+            .fetch(&mut *conn);
+        let mut asked = Vec::new();
+        while let Some((txid, noted, raw)) = rows.try_next().await? {
+            if noted || !raw.is_some_and(|raw| hashes_to(&raw, &txid)) {
+                asked.push((txid.to_ascii_lowercase(), noted));
+            }
+        }
+        asked
+    };
+    for (txid, noted) in asked {
+        match copy_of_on(conn, &txid).await? {
+            Some(tx) if noted => read_at(conn, &txid, tx, None).await?,
+            None if !noted => note_on(conn, &txid).await?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The bytes held of `txid` (lower case) were looked at.
 async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND source_vout = ? AND txid = ?")
@@ -123,6 +165,19 @@ pub(crate) async fn bytes_of_on(
     })
 }
 
+/// The same of a row as it was read, `read` its bytes. One that names no txid
+/// (an action not signed) has the bytes it holds: no other row has any for it.
+pub(crate) async fn bytes_of_row_on(
+    conn: &mut SqliteConnection,
+    txid: Option<&str>,
+    read: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    match txid.filter(|txid| !txid.is_empty()) {
+        Some(txid) => bytes_of_on(conn, txid, read).await,
+        None => Ok(read),
+    }
+}
+
 /// What the rows of a txid hold where its bytes belong.
 pub(crate) enum Stored {
     /// Its own bytes, in one row at least.
@@ -135,6 +190,21 @@ pub(crate) enum Stored {
     Nothing,
 }
 
+/// The copies the rows of the txid `?1` hold, those that spell it so.
+const COPIES: &str = "\
+    SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND length(raw_tx) > 0";
+
+/// The same, in capitals and in small letters too.
+const COPIES_HOWEVER_SPELLED: &str = "\
+    SELECT raw_tx FROM proven_tx_reqs \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM transactions \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+    UNION ALL SELECT raw_tx FROM proven_txs \
+      WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0";
+
 /// The same read ([`bytes_of_on`]), for a caller that must say why it has none.
 pub(crate) async fn stored_on(
     conn: &mut SqliteConnection,
@@ -144,26 +214,23 @@ pub(crate) async fn stored_on(
     if let Some(read) = read.filter(|raw| hashes_to(raw, txid)) {
         return Ok(Stored::Own(read));
     }
-    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs \
-           WHERE txid IN (?1, lower(?1), upper(?1)) AND length(raw_tx) > 0",
-    )
-    .bind(txid)
-    .fetch_all(&mut *conn)
-    .await?;
+    // By the spelling given, which is nearly every row's; by each one where no
+    // such row holds the right copy.
     let mut others = Stored::Nothing;
-    for raw in copies {
-        if hashes_to(&raw, txid) {
-            return Ok(Stored::Own(raw));
-        }
-        if Transaction::from_binary(&raw).is_ok() {
-            others = Stored::Anothers;
-        } else if matches!(others, Stored::Nothing) {
-            others = Stored::NotOne;
+    for ask in [COPIES, COPIES_HOWEVER_SPELLED] {
+        let copies: Vec<Vec<u8>> = sqlx::query_scalar(ask)
+            .bind(txid)
+            .fetch_all(&mut *conn)
+            .await?;
+        for raw in copies {
+            if hashes_to(&raw, txid) {
+                return Ok(Stored::Own(raw));
+            }
+            if Transaction::from_binary(&raw).is_ok() {
+                others = Stored::Anothers;
+            } else if matches!(others, Stored::Nothing) {
+                others = Stored::NotOne;
+            }
         }
     }
     Ok(others)
@@ -187,9 +254,16 @@ pub(crate) async fn bytes_righted_on(
 }
 
 /// The transaction those bytes are ([`bytes_of_on`]).
-async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Transaction>> {
+pub(crate) async fn copy_of_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<Option<Transaction>> {
     let bytes = bytes_of_on(conn, txid, None).await?;
-    Ok(bytes.and_then(|raw| transaction_of(txid, &raw)))
+    // They hash to the txid: read as they stand, or not at all.
+    Ok(bytes.and_then(|raw| {
+        let tx = Transaction::from_binary(&raw).ok()?;
+        (tx.to_binary() == raw).then_some(tx)
+    }))
 }
 
 /// The transactions noted as unreadable that a row holds whole now.
@@ -288,30 +362,85 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
 /// THE ONE PLACE A WRONG COPY IS WRITTEN OVER: every row of `txid` that holds
 /// other bytes than `raw`, or empty ones, holds `raw`, which hashes to `txid`:
 /// the caller has seen to that. A row that holds none (NULL) is left so.
+///
+/// The next sync carries what was written: its proof's row is stamped, and its
+/// actions that did not fail, whichever row was righted, since an action is sent
+/// with the right copy of any row. Its request's stamp does not move: the
+/// offers and the unfail pass read from it when they last acted.
 pub(crate) async fn right_on(conn: &mut SqliteConnection, txid: &str, raw: &[u8]) -> Result<()> {
-    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
+    right_at(conn, txid, raw, Some(Utc::now())).await
+}
+
+/// [`right_on`], the stamps moved to `stamp`; with none they stay, as where a
+/// chunk brought the bytes: its peer has them, and what the peer writes of the
+/// row next is newer than the stamp the chunk gave it.
+async fn right_at(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    raw: &[u8],
+    stamp: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let mut righted = 0u64;
+    for (table, stamped) in [
+        ("transactions", ""),
+        ("proven_tx_reqs", ""),
+        ("proven_txs", ", updated_at = COALESCE(?3, updated_at)"),
+    ] {
         let store = format!(
-            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1"
+            "UPDATE {table} SET raw_tx = ?1{stamped} \
+             WHERE txid IN (?2, lower(?2), upper(?2)) AND raw_tx <> ?1"
         );
-        sqlx::query(sqlx::AssertSqlSafe(store))
-            .bind(raw)
-            .bind(txid)
-            .execute(&mut *conn)
-            .await?;
+        let mut store = sqlx::query(sqlx::AssertSqlSafe(store)).bind(raw).bind(txid);
+        if !stamped.is_empty() {
+            store = store.bind(stamp);
+        }
+        let done = store.execute(&mut *conn).await?;
+        righted = righted.saturating_add(done.rows_affected());
+    }
+    if let Some(stamp) = stamp.filter(|_| righted > 0) {
+        sqlx::query(
+            "UPDATE transactions SET updated_at = ?1 \
+             WHERE txid IN (?2, lower(?2), upper(?2)) AND status <> 'failed'",
+        )
+        .bind(stamp)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
 
 /// THE BYTES OF A NOTED TRANSACTION ARE HELD: `tx`, which hashes to `txid`. Every
-/// row that held others holds them, what they spend is indexed and is spent
-/// from here on, and what was held for the payment opens.
+/// row that held others holds them, and its actions that stand with no proof
+/// where they held none; what they spend is indexed and is spent from here on,
+/// and what was held for the payment opens.
 pub(crate) async fn read_on(
     conn: &mut SqliteConnection,
     txid: &str,
     tx: Transaction,
 ) -> Result<()> {
+    read_at(conn, txid, tx, Some(Utc::now())).await
+}
+
+/// [`read_on`], the stamps moved as [`right_at`] moves them.
+async fn read_at(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    tx: Transaction,
+    stamp: Option<DateTime<Utc>>,
+) -> Result<()> {
     let raw = tx.to_binary();
-    right_on(conn, txid, &raw).await?;
+    right_at(conn, txid, &raw, stamp).await?;
+    sqlx::query(
+        "UPDATE transactions SET raw_tx = ?1, updated_at = COALESCE(?3, updated_at) \
+         WHERE txid IN (?2, upper(?2)) \
+           AND raw_tx IS NULL AND proven_tx_id IS NULL AND status <> 'failed'",
+    )
+    .bind(&raw)
+    .bind(txid)
+    .bind(stamp)
+    .execute(&mut *conn)
+    .await?;
     record_inputs_on(conn, txid, &raw).await?;
     sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND txid = ?")
         .bind(NO_SOURCE)
@@ -325,7 +454,7 @@ pub(crate) async fn read_on(
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
-    let now = chrono::Utc::now();
+    let now = Utc::now();
     for (user_id, id, txid, status) in rows {
         record_brought_on(conn, user_id, vec![(id, txid, status)], now).await?;
     }
@@ -361,7 +490,7 @@ pub(crate) async fn end_holds_on(conn: &mut SqliteConnection) -> Result<()> {
            AND transaction_id IN (SELECT transaction_id FROM transactions WHERE status <> 'failed') \
          RETURNING output_id",
     )
-    .bind(chrono::Utc::now())
+    .bind(Utc::now())
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
@@ -449,7 +578,7 @@ pub(crate) async fn hold_beside_on(
     .bind(ended)
     .fetch_all(&mut *conn)
     .await?;
-    let now = chrono::Utc::now();
+    let now = Utc::now();
     let mut said: BTreeMap<String, (Vec<i64>, Vec<String>)> = BTreeMap::new();
     for (output, txid, beside) in &held {
         sqlx::query("UPDATE outputs SET spendable = 0, spent_by = NULL WHERE output_id = ?")

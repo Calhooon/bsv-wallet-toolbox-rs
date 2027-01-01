@@ -179,7 +179,7 @@ async fn stored_root_on(
     proven_tx_id: i64,
 ) -> Result<Option<Pair>> {
     let path: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT merkle_path FROM proven_txs WHERE proven_tx_id = ? AND txid = ?",
+        "SELECT merkle_path FROM proven_txs WHERE proven_tx_id = ? AND lower(txid) = lower(?)",
     )
     .bind(proven_tx_id)
     .bind(txid)

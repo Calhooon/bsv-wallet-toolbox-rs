@@ -8,6 +8,7 @@ use super::{
 use crate::storage::sqlx::proof_completion::{complete_stored_on, Completion};
 use crate::storage::sqlx::recovery_records;
 use crate::storage::sqlx::stored_rows::{get, readable, whole};
+use crate::storage::sqlx::unread_bytes::bytes_of_on;
 use bsv_rs::transaction::ChainTracker;
 
 /// The level-0 leaf offset of `txid` inside `bump` (the `proven_txs.idx`
@@ -103,46 +104,35 @@ pub(crate) struct HashingCopy {
     pub heals_proof_row: bool,
 }
 
-/// THE ONE READ of "the copy that hashes", shared by the funnel, the
-/// stored-proof reads, the sync door and the proof pass: of the stored
-/// proof row's own copy, then `caller`'s, then this store's copies in the
-/// insert's order (a transaction row's, then the request's), the first that
-/// hashes to `txid`. `None`: no held copy is this transaction.
+/// "The copy that hashes", shared by the funnel, the stored-proof reads, the
+/// sync door and the proof pass: the stored proof row's own copy, else
+/// `caller`'s, else the one read's (`unread_bytes::bytes_of_on`), whichever way
+/// a row spells the txid. `None`: no held copy is this transaction.
 pub(crate) async fn hashing_copy_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     caller: Option<&[u8]>,
 ) -> Result<Option<HashingCopy>> {
-    let stored: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND raw_tx IS NOT NULL")
-            .bind(txid)
-            .fetch_all(&mut *conn)
-            .await?;
-    if let Some(raw_tx) = stored
-        .iter()
-        .find(|raw| crate::proof_leaf::hashes_to(raw, txid))
-    {
-        return Ok(Some(HashingCopy {
-            raw_tx: raw_tx.clone(),
-            heals_proof_row: false,
-        }));
-    }
-    let held: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM (SELECT raw_tx, 0 AS o FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL \
-         UNION ALL SELECT raw_tx, 1 AS o FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL) ORDER BY o",
+    let stored: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT raw_tx FROM proven_txs \
+         WHERE txid IN (?1, lower(?1), upper(?1)) AND raw_tx IS NOT NULL",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(caller
-        .map(<[u8]>::to_vec)
-        .into_iter()
-        .chain(held)
-        .find(|raw| crate::proof_leaf::hashes_to(raw, txid))
-        .map(|raw_tx| HashingCopy {
+    let heals_proof_row = !stored.is_empty();
+    let own = |raw: &Vec<u8>| crate::proof_leaf::hashes_to(raw, txid);
+    if let Some(raw_tx) = stored.into_iter().find(own) {
+        return Ok(Some(HashingCopy {
             raw_tx,
-            heals_proof_row: !stored.is_empty(),
-        }))
+            heals_proof_row: false,
+        }));
+    }
+    let copy = bytes_of_on(conn, txid, caller.map(<[u8]>::to_vec)).await?;
+    Ok(copy.map(|raw_tx| HashingCopy {
+        raw_tx,
+        heals_proof_row,
+    }))
 }
 
 /// The root of `p` was checked and its block has not aged: no proof row is
@@ -153,11 +143,12 @@ async fn record_deferred_check_on(
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
 ) -> Result<()> {
-    let stored: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM proven_txs WHERE txid = ?)")
-            .bind(p.txid)
-            .fetch_one(&mut *conn)
-            .await?;
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM proven_txs WHERE txid IN (?1, lower(?1), upper(?1)))",
+    )
+    .bind(p.txid)
+    .fetch_one(&mut *conn)
+    .await?;
     let Some(copy) = hashing_copy_on(&mut *conn, p.txid, p.raw_tx).await? else {
         return Ok(());
     };
@@ -229,29 +220,43 @@ pub(crate) async fn store_validated_proof_on(
         return Ok(StoreProofOutcome::ProvesNothing);
     }
     let now = chrono::Utc::now();
-    if let Some(copy) = copy.as_ref().filter(|copy| copy.heals_proof_row) {
-        // The held proof row's own copy is not this transaction's: it takes
-        // the copy that hashes, so this proof and every later one (a
-        // re-anchor included) are judged by the right bytes.
-        sqlx::query("UPDATE proven_txs SET raw_tx = ?, updated_at = ? WHERE txid = ?")
-            .bind(&copy.raw_tx)
-            .bind(now)
-            .bind(p.txid)
-            .execute(&mut *conn)
-            .await?;
-        tracing::warn!(
-            txid = %p.txid,
-            marker = "proof_row_bytes_healed",
-            "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes"
-        );
+    if copy.as_ref().is_none_or(|copy| copy.heals_proof_row) {
+        // The held proof row's own copy, if there is one, is not this
+        // transaction's: it takes the copy that hashes, so this proof and every
+        // later one (a re-anchor included) are judged by the right bytes, and
+        // none where no row has one.
+        let own = copy.as_ref().map_or(&[][..], |copy| &copy.raw_tx);
+        let righted = sqlx::query(
+            "UPDATE proven_txs SET raw_tx = ?1, updated_at = ?2 \
+             WHERE txid IN (?3, lower(?3), upper(?3)) AND raw_tx <> ?1",
+        )
+        .bind(own)
+        .bind(now)
+        .bind(p.txid)
+        .execute(&mut *conn)
+        .await?;
+        if righted.rows_affected() > 0 {
+            tracing::warn!(
+                txid = %p.txid,
+                own = !own.is_empty(),
+                marker = "proof_row_bytes_healed",
+                "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes, or none where none is held"
+            );
+        }
     }
-    let existing = sqlx::query(
-        "SELECT proven_tx_id, block_hash, height, merkle_root, merkle_path FROM proven_txs WHERE txid = ?",
+    // ONE ROW A TXID: the held one, whichever way it spells it. It is found by
+    // small letters from here on, as its bundles are built and its root's check
+    // is read.
+    let txid = p.txid.to_ascii_lowercase();
+    let held = sqlx::query(
+        "SELECT proven_tx_id, block_hash, height, merkle_root, merkle_path, txid <> ?1 AS respelled \
+         FROM proven_txs WHERE txid IN (?1, ?2, upper(?1)) ORDER BY respelled LIMIT 1",
     )
+    .bind(&txid)
     .bind(p.txid)
     .fetch_optional(&mut *conn)
     .await?;
-    let existing = match &existing {
+    let existing = match &held {
         None => None,
         // A height that is none is no height of this proof: the row is
         // replaced.
@@ -264,6 +269,16 @@ pub(crate) async fn store_validated_proof_on(
             get::<Vec<u8>>(row, "merkle_path")?,
         )),
     };
+    if let (Some(row), Some((proven_tx_id, ..))) = (&held, &existing) {
+        if get::<bool>(row, "respelled")? {
+            sqlx::query("UPDATE proven_txs SET txid = ?, updated_at = ? WHERE proven_tx_id = ?")
+                .bind(&txid)
+                .bind(now)
+                .bind(proven_tx_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
     let root_of = |path: &[u8]| {
         let path = MerklePath::from_binary(path).ok()?;
         crate::txid_text::root_text(&path, p.txid)
@@ -341,27 +356,32 @@ pub(crate) async fn store_validated_proof_on(
             (proven_tx_id, Written::InPlace)
         }
         None => {
-            // No row: `OR IGNORE` passes over a NULL in place of the bytes too.
+            // No row: `OR IGNORE` passes over a NULL in place of the bytes too,
+            // where nothing holds any. Bytes that are not its own are none.
             let inserted: Option<(i64,)> = sqlx::query_as(
                 r#"
                 INSERT OR IGNORE INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?,
                     COALESCE(
                         ?,
-                        (SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1),
-                        (SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
+                        (SELECT X'' FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1),
+                        (SELECT X'' FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
                     ),
                     ?, ?)
                 RETURNING proven_tx_id
                 "#,
             )
-            .bind(p.txid)
+            .bind(&txid)
             .bind(i64::from(p.block_height))
             .bind(p.idx)
             .bind(p.block_hash)
             .bind(p.merkle_root)
             .bind(p.merkle_path)
-            .bind(copy.as_ref().map(|copy| &copy.raw_tx[..]).or(p.raw_tx))
+            .bind(
+                copy.as_ref()
+                    .map(|copy| &copy.raw_tx[..])
+                    .or(p.raw_tx.map(|_| &[][..])),
+            )
             .bind(p.txid)
             .bind(p.txid)
             .bind(now)
@@ -388,7 +408,7 @@ pub(crate) async fn store_validated_proof_on(
     // row still reads as unchecked.
     super::proof_root_checks::record_root_checked_on(
         &mut *conn,
-        p.txid,
+        &txid,
         p.block_height,
         p.checked_root,
     )
@@ -456,9 +476,9 @@ impl StorageSqlx {
     ///    `block_height`. With no tracker wired nothing is stored and the
     ///    outcome is [`ProofIngestOutcome::TrackerUnavailable`]: a storage
     ///    that cannot check a root never calls a coin proven.
-    /// 3. `INSERT OR IGNORE INTO proven_txs` (raw_tx sourced from existing
-    ///    transactions / proven_tx_reqs rows), and record that this row's
-    ///    root was checked.
+    /// 3. Keep the proof in the one `proven_txs` row of the txid, with the copy
+    ///    of its bytes that hashes to it from any row, else with none, and
+    ///    record that this row's root was checked.
     /// 4. Mark the proven_tx_req and transaction `completed`.
     ///
     /// Invalid or unverifiable proofs are NEVER stored; the outcome tells the
