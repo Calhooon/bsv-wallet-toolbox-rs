@@ -673,3 +673,164 @@ async fn a_coin_marked_spent_with_nobody_named_is_settled_by_the_proof_of_the_fa
         }
     }
 }
+
+/// The way in which the two proofs of one coin are met.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Order {
+    /// T completes while the block of L is young; then L's proof has aged.
+    TThenL,
+    /// T completes and ends L; then L's proof is met.
+    TThenEndedL,
+    /// L completes; then T's proof is met.
+    LThenT,
+    /// L's proof is kept and its request completed, its row not yet; T completes,
+    /// and then the proof task comes to L's row.
+    LAdoptedLast,
+}
+
+/// No header can be read.
+struct NoHeaders;
+
+#[async_trait::async_trait]
+impl ChainTracker for NoHeaders {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Answered<bool> {
+        Err(ChainTrackerError::NetworkError("no header service".into()))
+    }
+    async fn current_height(&self) -> Answered<u32> {
+        Ok(HEIGHT + 100)
+    }
+}
+
+/// T's word and L's, which never both read `completed` and never both have their
+/// change counted.
+async fn one_of_two(s: &Scene, l: &str, step: &str) -> (String, String) {
+    let words = (word(&s.store, &s.t).await, word(&s.store, l).await);
+    let counted = (s.change_of(&s.t).await, s.change_of(l).await);
+    assert_ne!(
+        (words.0.as_str(), words.1.as_str()),
+        ("completed", "completed"),
+        "{step}"
+    );
+    assert_ne!(counted, ("counted", "counted"), "{step}");
+    words
+}
+
+/// T and L, each with a proof that was checked when it came, met in `order`, the
+/// words read at each step; and the txid of L.
+async fn two_proofs_of_one_coin(order: Order) -> (Scene, String) {
+    let mut s = failed().await;
+    s.pay_later("unproven").await;
+    let l = s.row_of_later().await.2.unwrap();
+    let of_l = mined_net::path(&l, HEIGHT + 9).to_binary().unwrap();
+    let hash = "dd".repeat(32);
+    let proof_of_l = || s.store.ingest_push_proof(&l, &of_l, HEIGHT + 9, &hash);
+    let gate = |height| MonitorStorage::set_max_acceptable_proof_height(&s.store, height);
+    let read = |step: &'static str| one_of_two(&s, &l, step);
+    match order {
+        Order::TThenL => {
+            gate(HEIGHT).await.unwrap();
+            s.named_with_proof(&l, 12_000, HEIGHT + 9).await;
+            push(&s).await;
+            let words = read("T's proof").await;
+            assert_eq!(words, ("completed".into(), "unproven".into()));
+            gate(HEIGHT + 9).await.unwrap();
+            proof_of_l().await.unwrap();
+        }
+        Order::TThenEndedL => {
+            push(&s).await;
+            let words = read("T's proof").await;
+            assert_eq!(words, ("completed".into(), "failed".into()));
+            proof_of_l().await.unwrap();
+        }
+        Order::LThenT => {
+            proof_of_l().await.unwrap();
+            let words = read("L's proof").await;
+            assert_eq!(words, ("failed".into(), "completed".into()));
+            push(&s).await;
+        }
+        Order::LAdoptedLast => {
+            proof_of_l().await.unwrap();
+            let undone = "UPDATE transactions SET status = 'unproven', proven_tx_id = NULL \
+                          WHERE txid = ?";
+            sql(&s.store, undone, &l).await;
+            push(&s).await;
+            let words = read("T's proof").await;
+            assert_eq!(words, ("completed".into(), "unproven".into()));
+            s.store.adopt_unproven_transactions().await.unwrap();
+        }
+    }
+    read("both proofs").await;
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proven_txs WHERE txid IN (?, ?)")
+        .bind(&s.t)
+        .bind(&l)
+        .fetch_one(s.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(kept, 2, "each proof is kept");
+    (s, l)
+}
+
+/// Whatever the order, the first completed stays so until the headers are asked;
+/// then the one they hold is completed, and the other ends as beaten.
+async fn two_payments_of_one_coin_never_both_complete(order: Order) {
+    for t_is_mined in [true, false] {
+        let (s, l) = two_proofs_of_one_coin(order).await;
+        let case = format!("{order:?}, the headers hold T: {t_is_mined}");
+        let words = one_of_two(&s, &l, &case).await;
+
+        // Where no header can be read both wait as they are.
+        s.store.set_services(Arc::new(Mined::default()));
+        s.store.set_chain_tracker(Arc::new(NoHeaders)).await;
+        s.store.synchronize_transaction_statuses().await.unwrap();
+        assert_eq!(one_of_two(&s, &l, &case).await, words, "{case}: no header");
+
+        let (holds, refuted) = match t_is_mined {
+            true => ((s.t.clone(), s.raw.clone(), HEIGHT), &l),
+            false => ((l.clone(), s.bytes_of(&l).await, HEIGHT + 9), &s.t),
+        };
+        let headers = Arc::new(AllBut(refuted.clone()));
+        s.store.set_chain_tracker(headers).await;
+        let net = Arc::new(Mined::with([holds]));
+        s.store.set_services(net.clone());
+        let expected = match t_is_mined {
+            true => ("completed".to_string(), "failed".to_string()),
+            false => ("failed".to_string(), "completed".to_string()),
+        };
+        for pass in 1..=3 {
+            s.store.synchronize_transaction_statuses().await.unwrap();
+            let read = one_of_two(&s, &l, &case).await;
+            assert_eq!(read, expected, "{case}: pass {pass}");
+        }
+        let s = Scene { net, ..s };
+        s.two_days().await;
+        assert_eq!(one_of_two(&s, &l, &case).await, expected, "{case}");
+        let (stands, ended) = match t_is_mined {
+            true => (&s.t, &l),
+            false => (&l, &s.t),
+        };
+        assert_eq!(s.change_of(stands).await, "counted", "{case}");
+        assert_eq!(s.change_of(ended).await, "closed", "{case}");
+        assert_ne!(s.holder(&s.a).await, "free", "{case}");
+        assert!(!offered(&s.store, &s.w, ended).await, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn t_completes_and_then_the_proof_of_a_later_one_has_aged() {
+    two_payments_of_one_coin_never_both_complete(Order::TThenL).await;
+}
+
+#[tokio::test]
+async fn t_completes_and_then_the_proof_of_a_later_one_it_ended_is_met() {
+    two_payments_of_one_coin_never_both_complete(Order::TThenEndedL).await;
+}
+
+#[tokio::test]
+async fn a_later_one_completes_and_then_the_proof_of_t_is_met() {
+    two_payments_of_one_coin_never_both_complete(Order::LThenT).await;
+}
+
+#[tokio::test]
+async fn t_completes_and_then_the_row_of_a_later_one_is_linked_to_its_kept_proof() {
+    two_payments_of_one_coin_never_both_complete(Order::LAdoptedLast).await;
+}
