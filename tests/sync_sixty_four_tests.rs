@@ -445,6 +445,6 @@ async fn another_transactions_64_bytes_do_not_unlink_a_proof() {
     s.process_sync_chunk(args_for(ALICE), chunk).await.unwrap();
     assert_eq!(
         held_rows(&s, &p.txid).await,
-        ("unproven".into(), false, "unmined".into(), false, 1)
+        ("completed".into(), true, "completed".into(), true, 1)
     );
 }

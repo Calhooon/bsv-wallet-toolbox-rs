@@ -45,6 +45,7 @@ mod beaten;
 mod broadcast_seen;
 #[cfg(test)]
 mod broadcaster_hint_tests;
+mod brought_bytes;
 #[cfg(test)]
 mod change_tiebreak_tests;
 #[cfg(test)]
