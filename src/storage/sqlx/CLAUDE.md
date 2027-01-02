@@ -486,7 +486,7 @@ pub async fn process_action_internal(
 
 Note: Immediate broadcast uses `"sending"` status (not `"unproven"`). The wallet layer calls `update_transaction_status_after_broadcast()` AFTER broadcast to finalize status; if that write fails it is logged (`post_broadcast_status_write_failed`) and the call still succeeds, the send-waiting task healing the row.
 
-`process_action_internal` opens its own `write_tx`, runs `process_action_writes(storage, conn, user_id, &args, trimmed)` and commits; `createAction`'s door calls `process_action_writes` on its own transaction instead.
+`process_action_internal` opens its own `write_tx`, runs `process_action_writes(storage, conn, user_id, &args, inputs)` and commits; `createAction`'s door calls `process_action_writes` on its own transaction instead.
 
 ## Internalize Action Implementation
 
