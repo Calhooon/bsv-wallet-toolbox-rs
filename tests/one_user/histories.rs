@@ -309,6 +309,24 @@ enum Makes {
     },
 }
 
+impl History {
+    /// An ended transaction beside a request that waits for its proof, as the
+    /// first record of each act has it: a sample reads it under every act.
+    pub(super) fn meets_an_end(&self) -> bool {
+        let Makes::State {
+            record,
+            word: "failed",
+            request: "unmined",
+            ..
+        } = &self.makes
+        else {
+            return false;
+        };
+        matches!(record, Record::Nothing)
+            || (*record == Record::Proof && self.row.ends_with("refuted at the review"))
+    }
+}
+
 /// From a state: a row for each act, transaction and record; in it a place
 /// for each word of the row and of the request.
 pub(super) fn states() -> Vec<History> {

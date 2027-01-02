@@ -63,7 +63,10 @@
 //!   and the rows are written over with them; where none does nothing of it is
 //!   posted (#977);
 //! - the end of a payment ends the words by which services had it, and leaves
-//!   them while another row of its transaction stands (#1111).
+//!   them while another row of its transaction stands (#1111);
+//! - a received payment that has ended is left as it ended by a broadcaster's
+//!   receipt or a success that names nobody, and a request that waits for a
+//!   proof beside it is settled by the first proof pass (#992).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -72,7 +75,8 @@
 //! there, and those that differ from the kept ones: a change meant to move one
 //! is read there first. The three whole sweeps (22,962 cells) are ignored tests
 //! with a sample beside each, its size set by [`EVERY_DOOR`], [`EVERY_STATE`]
-//! and [`EVERY_PAST`]; `ONE_USER_PART=<i>/<n>` runs a part of a sweep.
+//! and [`EVERY_PAST`], that of the states with an ended transaction under every
+//! act; `ONE_USER_PART=<i>/<n>` runs a part of a sweep.
 //!
 //! The rows no public call can make (a request in a chosen word with chosen
 //! bytes) are written by SQL: every cell but those of the word `none` at the
@@ -1241,7 +1245,8 @@ async fn doors(sample: usize) -> Outcomes {
     gathered(set).await
 }
 
-/// The histories of `all`, or every `sample`th of them.
+/// The histories of `which`, or every `sample`th of them and each that
+/// [`histories::History::meets_an_end`].
 async fn follow(which: Which, sample: usize) -> Outcomes {
     let folder = tempfile::tempdir().unwrap();
     let seeded = Arc::new(seeded(folder.path()).await);
@@ -1255,7 +1260,8 @@ async fn follow(which: Which, sample: usize) -> Outcomes {
     let gate = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
     let (part, of) = part();
-    let turns = all.into_iter().enumerate().step_by(sample);
+    let turns = all.into_iter().enumerate();
+    let turns = turns.filter(|(at, history)| at % sample == 0 || history.meets_an_end());
     for (at, history) in turns.skip(part).step_by(of) {
         let (seeded, gate) = (seeded.clone(), gate.clone());
         let folder = folder.path().to_path_buf();
@@ -1409,6 +1415,8 @@ const NAMED: &[(&str, &str)] = &[
         "the store holds no transaction of the txid",
     ),
     (": a refusal", "the store holds no transaction of the txid"),
+    (": a take", STAYS_ENDED),
+    (": a bare success", STAYS_ENDED),
     (
         ": received proven",
         "a payment the store holds, presented again with its checked proof, is proven by that \
@@ -1423,6 +1431,7 @@ const NAMED: &[(&str, &str)] = &[
         "a payment that reads unfail is completed by its checked proof as one that failed",
     ),
     (" proof found", NODE_WORD),
+    (" proof found", SETTLED),
     ("NamedCreate, ", POSTED),
     ("NamedSign, ", POSTED),
     ("NamedAlone, ", POSTED),
@@ -1443,6 +1452,10 @@ const WORDS_STAY: &str = "an abort writes no word while another row of the trans
 const KEPT_TO_ASK: &str =
     "the purge leaves the request of a failed payment the unfail pass asks about";
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
+const STAYS_ENDED: &str = "a received payment that has ended stays as it ended on a \
+     broadcaster's receipt or a success that names nobody: the word is a note on its request";
+const SETTLED: &str = "a request that waits for a proof beside a received payment that has \
+     ended is settled by the first proof pass: no source has the payment, and the request ends";
 const PROOF_GONE: &str =
     "a payment whose checked proof is taken back keeps that a block held it, a received one reads by it";
 const LAST_COPY: &str =
