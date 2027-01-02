@@ -1048,6 +1048,11 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         auth: &AuthId,
         certificate: TableCertificate,
     ) -> Result<i64> {
+        // The certificate's own columns alone, as a local store inserts it.
+        let certificate = TableCertificate {
+            fields: None,
+            ..certificate
+        };
         self.rpc_call(
             "insertCertificateAuth",
             vec![Self::to_value(auth)?, Self::to_value(&certificate)?],
@@ -1928,6 +1933,7 @@ mod tests {
             signature: "sig".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            fields: None,
         };
         let mut params = vec![
             serde_json::to_value(&auth).unwrap(),

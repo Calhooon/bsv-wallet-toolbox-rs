@@ -93,6 +93,7 @@ impl StorageSqlx {
                 signature: get(row, "signature")?,
                 created_at: get(row, "created_at")?,
                 updated_at: get(row, "updated_at")?,
+                fields: None,
             })
         })
     }

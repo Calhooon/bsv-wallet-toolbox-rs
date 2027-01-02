@@ -63,6 +63,7 @@ impl Fixture {
             signature: "3044".into(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            fields: None,
         }
     }
 

@@ -1618,6 +1618,7 @@ async fn fetch_certificates_for_sync(
             signature: row.try_get("signature")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
+            fields: None,
         })
     })
 }

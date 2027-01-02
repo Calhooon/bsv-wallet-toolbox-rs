@@ -436,6 +436,7 @@ async fn a_found_certificate_is_its_own_columns_whatever_include_fields_says() {
         signature: "signature".into(),
         created_at: written(6),
         updated_at: written(6),
+        fields: None,
     };
     let field = |name: &str| TableCertificateField {
         certificate_field_id: 0,

@@ -126,6 +126,7 @@ pub fn certificate_of(owner: &Owner) -> (TableCertificate, TableCertificateField
         signature: String::new(),
         created_at: now,
         updated_at: now,
+        fields: None,
     };
     let field = TableCertificateField {
         certificate_field_id: 0,

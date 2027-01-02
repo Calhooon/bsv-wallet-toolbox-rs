@@ -307,6 +307,7 @@ fn cert(uid: i64, sn: &str) -> TableCertificate {
         signature: "sig".into(),
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+        fields: None,
     }
 }
 
