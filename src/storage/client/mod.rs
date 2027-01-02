@@ -70,4 +70,8 @@ pub use storage_client::{
     StorageClient, UpdateProvenTxReqWithNewProvenTxArgs, UpdateProvenTxReqWithNewProvenTxResult,
     ValidCreateActionArgs, MAINNET_URL, TESTNET_URL,
 };
-pub use wire::{read_create_action_args, read_list_outputs_args};
+pub use wire::{
+    read_create_action_args, read_find_certificates_args, read_find_output_baskets_args,
+    read_find_outputs_args, read_find_proven_tx_reqs_args, read_find_transactions_args,
+    read_list_outputs_args,
+};

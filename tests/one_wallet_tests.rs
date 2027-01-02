@@ -683,7 +683,6 @@ const ANSWERED_BEFORE: &[&str] = &[
 /// The calls that touch no row (a scope's token, a task's lock, a proof that
 /// is none, a purge or an ask of nothing): a store that has ended answers them.
 const ANSWERED_AFTER: &[&str] = &[
-    "find_transactions",
     "commit_transaction",
     "rollback_transaction",
     "begin_transaction",
