@@ -12,12 +12,21 @@ use bsv_rs::wallet::CreateActionArgs;
 use bsv_rs::Txid;
 use std::collections::HashSet;
 
+/// The request without `knownTxids`, which says what the wallet's caller
+/// holds: of no use to a store whose answer the wallet posts.
+pub(crate) fn without_known_txids(mut args: CreateActionArgs) -> CreateActionArgs {
+    if let Some(options) = args.options.as_mut() {
+        options.known_txids = None;
+    }
+    args
+}
+
 /// The request without the two options that take the sources' bytes out of
 /// the answer (`returnTXIDOnly`, `knownTxids`).
-pub(crate) fn asking_them_whole(mut args: CreateActionArgs) -> CreateActionArgs {
+pub(crate) fn asking_them_whole(args: CreateActionArgs) -> CreateActionArgs {
+    let mut args = without_known_txids(args);
     if let Some(options) = args.options.as_mut() {
         options.return_txid_only = None;
-        options.known_txids = None;
     }
     args
 }

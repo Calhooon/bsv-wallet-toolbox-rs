@@ -535,12 +535,12 @@ async fn bytes_given_to_the_caller() {
     assert_eq!(s.returned().await, BTreeSet::from([named]));
 }
 
-/// An ancestor `knownTxids` names is posted by its txid alone, and what lies
-/// past it not at all: neither is recorded. Under `returnTXIDOnly` the post
-/// carries both.
+/// An ancestor `knownTxids` names is posted whole with what lies past it, and
+/// each is recorded, as under `returnTXIDOnly`: the option is about the
+/// caller's answer alone.
 #[tokio::test]
-async fn an_ancestor_the_caller_knows_is_not_carried() {
-    for (txid_only, own) in [(false, 1), (true, 4)] {
+async fn an_ancestor_the_caller_knows_is_carried_and_recorded() {
+    for txid_only in [false, true] {
         let s = scene().await;
         let grandparent = s.posted_before(None).await;
         let parent = s.posted_before(Some(&grandparent)).await;
@@ -550,7 +550,7 @@ async fn an_ancestor_the_caller_knows_is_not_carried() {
             ..Ask::default()
         };
         s.create_over(&parent, &ask).await;
-        assert_eq!(s.settled(1).await.len(), own, "txid only: {txid_only}");
+        assert_eq!(s.settled(1).await.len(), 4, "txid only: {txid_only}");
     }
 }
 

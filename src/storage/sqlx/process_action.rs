@@ -521,7 +521,7 @@ pub async fn process_action_internal(
             cut_now = Some(cut);
         }
     }
-    let mut results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
+    let mut results = process_action_writes(storage, &mut tx, user_id, &args, inputs).await?;
     results.input_beef = cut_now;
     // `signAction` answers with the signed bytes whatever its options say.
     if let Some(txid) = args.returned_unsent() {
@@ -1222,15 +1222,13 @@ pub(crate) const SIXTY_FOUR_BYTE_ACTION: &str =
 /// `createAction`'s one transaction when it signs and processes in the same
 /// step (bsv-wallet-cli #44). Nothing here begins, commits or awaits anything
 /// but the database. `inputs`: those of the action, which a new signed
-/// transaction spends. `trimmed`: the ancestors the caller's post names by txid
-/// alone (`knownTxids`), where this write knows of them.
+/// transaction spends.
 pub(super) async fn process_action_writes(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &StorageProcessActionArgs,
     inputs: ActionInputs,
-    trimmed: &[String],
 ) -> Result<StorageProcessActionResults> {
     validate_process_action_args(args)?;
 
@@ -1426,7 +1424,7 @@ pub(super) async fn process_action_writes(
     }
 
     let set = (&txids_to_broadcast[..], made);
-    queue_sends(storage, tx, user_id, args, set, trimmed).await
+    queue_sends(storage, tx, user_id, args, set).await
 }
 
 /// The send of each txid of a processed action's set, in call order: its
@@ -1440,7 +1438,6 @@ async fn queue_sends(
     user_id: i64,
     args: &StorageProcessActionArgs,
     (txids_to_broadcast, mut made): (&[String], Option<SendRequest>),
-    trimmed: &[String],
 ) -> Result<StorageProcessActionResults> {
     let mut send_with_results: Vec<SendWithResult> = Vec::new();
     // What the bundle the caller posts once this write commits carries.
@@ -1565,12 +1562,7 @@ async fn queue_sends(
                     TransactionStatus::Sending.as_str(),
                 )
                 .await?;
-                let trimmed = if own == Some(txid.as_str()) {
-                    trimmed
-                } else {
-                    &[]
-                };
-                posted.extend(stored_bundle(txid, raw_tx, input_beef, trimmed));
+                posted.extend(stored_bundle(raw_tx, input_beef));
                 sent.push(txid.to_ascii_lowercase());
                 send_with_results.push(SendWithResult {
                     txid: txid.clone(),
@@ -1616,27 +1608,18 @@ async fn queue_sends(
     })
 }
 
-/// The transactions the wallet's post carries whole for `txid`
+/// The transactions the wallet's post carries whole for `raw_tx`
 /// (`wallet::send_set`): itself and its request's input BEEF, which the
-/// assembly pruned to its ancestors; past an ancestor of `trimmed` the post
-/// carries nothing. None where the request holds no BEEF: the wallet does
-/// not post it.
-fn stored_bundle(
-    txid: &str,
-    raw_tx: Vec<u8>,
-    input_beef: Option<Vec<u8>>,
-    trimmed: &[String],
-) -> Vec<String> {
+/// assembly pruned to its ancestors. No option of the caller's reaches
+/// either: they are about its answer. None where the request holds no BEEF:
+/// the wallet does not post it.
+fn stored_bundle(raw_tx: Vec<u8>, input_beef: Option<Vec<u8>>) -> Vec<String> {
     let input_beef = input_beef.as_deref().unwrap_or_default();
     let Ok(mut beef) = Beef::from_binary(input_beef) else {
         return Vec::new();
     };
     if beef.merge_raw_tx(raw_tx, None).is_err() {
         return Vec::new();
-    }
-    if !trimmed.is_empty() {
-        crate::txid_text::BeefText::make_txids_only(&mut beef, trimmed);
-        crate::wallet::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
     }
     recovery_records::carried_whole(&beef)
 }
