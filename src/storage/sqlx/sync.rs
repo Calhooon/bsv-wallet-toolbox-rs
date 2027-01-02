@@ -2362,6 +2362,10 @@ async fn find_transaction_id_for_sync(
     row.map(|r| get(&r, "transaction_id")).transpose()
 }
 
+/// Writes an output's row by its stamp: a newer one gives its columns, an
+/// older or an equal one none. Its `txid` goes by neither stamp: a row that
+/// names one keeps it, and one that names none takes its transaction's, or,
+/// while that one has none here, the chunk's row's, and keeps its own stamp.
 async fn upsert_output(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -2395,13 +2399,18 @@ async fn upsert_output(
     // `partial: { userId, transactionId, vout }`).
     let existing = sqlx::query(
         r#"
-        SELECT output_id, spent_by, updated_at FROM outputs
-        WHERE user_id = ? AND transaction_id = ? AND vout = ?
+        SELECT output_id, spent_by, updated_at,
+               IIF(txid <> '', NULL, COALESCE(
+                   (SELECT NULLIF(t.txid, '') FROM transactions t WHERE t.transaction_id = ?2),
+                   NULLIF(?4, ''))) AS takes_txid
+        FROM outputs
+        WHERE user_id = ?1 AND transaction_id = ?2 AND vout = ?3
         "#,
     )
     .bind(user_id)
     .bind(tx_id)
     .bind(output.vout)
+    .bind(&output.txid)
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -2415,9 +2424,8 @@ async fn upsert_output(
         // derivation_suffix and sequence_number as stored (#276, #298).
         //
         // A row that carries no script leaves the one held for the same txid
-        // and vout, which the sender may have lost since it sent it (#997). A
-        // row that came before its action was signed names no txid still:
-        // this merge does not write one.
+        // and vout, which the sender may have lost since it sent it (#997); a
+        // row that came before its action was signed names no txid yet.
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
@@ -2467,6 +2475,13 @@ async fn upsert_output(
             super::contested_change::record_displaced_on(conn, holder, local_id, Utc::now())
                 .await?;
         }
+        if let Some(txid) = get::<Option<String>>(&row, "takes_txid")? {
+            sqlx::query("UPDATE outputs SET txid = ? WHERE output_id = ?")
+                .bind(txid)
+                .bind(local_id)
+                .execute(&mut *conn)
+                .await?;
+        }
 
         Ok(UpsertResult {
             local_id,
@@ -2486,7 +2501,11 @@ async fn upsert_output(
                 script_length, script_offset, type, spendable, change, derivation_prefix, derivation_suffix,
                 sender_identity_key, custom_instructions, provided_by, purpose,
                 output_description, spent_by, sequence_number, spending_description, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?1, ?2, ?3,
+                IIF(?4 <> '', ?4, COALESCE(
+                    (SELECT t.txid FROM transactions t WHERE t.transaction_id = ?2), '')),
+                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                ?23, ?24)
             "#,
         )
         .bind(user_id)
