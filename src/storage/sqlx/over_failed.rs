@@ -36,6 +36,7 @@ use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
 use chrono::Utc;
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::beaten::proof_checked;
 use super::create_action::{
     compact_stored_beef, drop_unnamed_paths, parse_input_txids, prune_beef_to_roots,
     stored_bump_refuted,
@@ -160,6 +161,28 @@ async fn failed_of(conn: &mut SqliteConnection, txids: &[String]) -> Result<Vec<
         .bind(serde_json::to_string(txids)?)
         .fetch_all(&mut *conn)
         .await?)
+}
+
+/// Those of `txids`, in lower case, that are over in this wallet, as what is
+/// built on one is: held as `failed` ([`FAILED_SQL`]), and no proof of it was
+/// checked, which outranks that word.
+pub(super) async fn ended_among(
+    conn: &mut SqliteConnection,
+    txids: impl Iterator<Item = &str>,
+) -> Result<HashSet<String>> {
+    let txids: HashSet<String> = txids.map(str::to_ascii_lowercase).collect();
+    if txids.is_empty() {
+        return Ok(txids);
+    }
+    let ended = format!(
+        "WITH failed (txid) AS ({FAILED_SQL}) SELECT txid FROM failed WHERE NOT {}",
+        proof_checked("failed.txid")
+    );
+    let ended = sqlx::query_scalar(sqlx::AssertSqlSafe(ended))
+        .bind(serde_json::to_string(&txids)?)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(ended.into_iter().collect())
 }
 
 /// Those of [`failed_among`] that `roots` stand on, once `beef` is cut. A payment

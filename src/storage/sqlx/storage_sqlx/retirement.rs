@@ -544,7 +544,7 @@ impl StorageSqlx {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Ended> {
         let why = Why {
-            rival: Some(rival),
+            rival: Some(rival.0),
             ..Why::of(EndCause::RivalProven)
         };
         let (free, with) = ("AND spent_by IS NULL", With::All);

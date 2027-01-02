@@ -90,9 +90,9 @@ pub enum SentState {
 pub struct SentEnd {
     /// Why, as recorded when it ended.
     pub cause: SentEndCause,
-    /// The transaction whose checked proof spends a coin of it, and that
-    /// proof's height, as recorded when it ended: one mined since is told by
-    /// [`Self::beaten`] alone.
+    /// The transaction whose checked proof spends a coin of it, or of the
+    /// payment it is built on, and that proof's height, where the proof stood
+    /// when it ended: one mined since is told by [`Self::beaten`] alone.
     pub rival: Option<(String, Option<u32>)>,
     /// The payment it was built on, which ended first.
     pub over: Option<String>,
@@ -105,7 +105,8 @@ pub struct SentEnd {
     pub beaten: bool,
 }
 
-/// Why a payment the wallet made ended.
+/// Why a payment ended: one the wallet made ([`SentEnd`]), or one it received
+/// (`ReceivedEnd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -126,7 +127,15 @@ pub enum SentEndCause {
     RequestInvalid,
     /// It was built on a payment that ended ([`SentEnd::over`]).
     BuiltOnEnded,
-    /// Nothing says why: an earlier version ended it.
+    /// A received payment that no broadcaster and no node took, offered as
+    /// often as the store offers one: the money never arrived. Not answered of
+    /// one the wallet made.
+    NobodyTookIt,
+    /// A received payment whose post failed as it came in. Not answered of one
+    /// the wallet made.
+    PostFailed,
+    /// Nothing says why: an earlier version ended it, another store did, or it
+    /// ended with one row of a transaction that another row of it keeps.
     NotKnown,
 }
 
