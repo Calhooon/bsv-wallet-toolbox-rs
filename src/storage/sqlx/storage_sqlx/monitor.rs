@@ -115,6 +115,9 @@ impl MonitorStorage for StorageSqlx {
         // (bsv-stack-lean #66). Then this wallet's own requests.
         let mut results = self.ask_queued_competitor_proofs().await?;
         results.extend(self.end_beaten_received().await?);
+        if let Err(e) = self.settle_asked_beside_ended_received().await {
+            tracing::warn!(error = %e, "a request that waits beside an ended received payment was not settled; the next pass does");
+        }
         results.extend(self.synchronize_own_reqs().await?);
         Ok(results)
     }

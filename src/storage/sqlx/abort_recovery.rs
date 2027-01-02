@@ -34,12 +34,14 @@
 //!   word and a `takeNotCounted` note names the rows.
 //!
 //! A RECEIVED PAYMENT ALL OF WHOSE ROWS HAVE ENDED ([`EndedRows::received`])
-//! comes back in that write by the same recovery, whatever ended it: its row
-//! `unproven` where the word takes it, else `sending`, held
-//! (`held_receipts.rs`), its outputs open again, its end's record cleared. It
-//! has no locked state, since a coin of the wallet's that it spends stays
-//! spent by it. A take of one that a checked proof has beaten, at whatever
-//! depth, is refused. Beside a row of the wallet's own that comes back it
+//! comes back in that write by the same recovery on A NODE'S WORD alone,
+//! whatever ended it: its row `unproven`, or `sending`, held, in a store that
+//! takes one on its proof (`held_receipts.rs`), its outputs open again, its
+//! end's record cleared. It has no locked state, since a coin of the wallet's
+//! that it spends stays spent by it. One that a checked proof has beaten, at
+//! whatever depth, stays ended. A broadcaster's receipt of it, or a success
+//! that names nobody, brings nothing back: its rows and its request stay as
+//! they ended, with a note. Beside a row of the wallet's own that comes back it
 //! stays ended, so an output is counted once.
 //!
 //! A refusal of the wallet's own run leaves no record on an outgoing row:
