@@ -13,7 +13,9 @@
 //! path calls): it reads the standing of every transaction of the wallet's
 //! in S and refuses the post where one has ended (nothing marked, nothing
 //! sent); otherwise it marks them as leaving. The bytes leave only after it
-//! commits.
+//! commits. A payment kept with `noSend` is a sent payment from that write on:
+//! of each the bundle carries whole whose row and request read `nosend`, they
+//! become `sending` and `unsent` ([`sent_from_here_on`]).
 //! REPORT, one write: the words recorded about every transaction START
 //! marked.
 //! The ABORT is one write that reads, inside it, whether a post of the
@@ -92,9 +94,7 @@
 //! WHAT STAYS CLOSED is such a payment that no solo post tells of the service
 //! again. One `sending` is posted again by the send-waiting pass, while what
 //! it is built on stands. One `unproven` is refused by its status, whatever
-//! its posts reported. One in another word that a host posted itself
-//! (`nosend`) is posted by no pass: naming it in a `sendWith`, or the host's
-//! next post, tells of it. For each the other roads are a proof: its own
+//! its posts reported. For each the other roads are a proof: its own
 //! completes it, and a checked one of another transaction that spends a coin
 //! of it, at the proof gate's depth, opens the abort (`held.rs`).
 //!
@@ -459,6 +459,59 @@ pub(super) async fn hear_on(
     Ok(())
 }
 
+/// The note on the request of a payment kept with `noSend` that the post of
+/// another carried whole.
+const NO_SEND_CARRIED: &str = "noSendCarried";
+
+/// The payment `txid` (lower case), kept with `noSend`, is a sent payment from
+/// the start of this post on: its request reads `unsent` and its rows that read
+/// `nosend` read `sending`, in the caller's write. The note names the payments
+/// the post is made for, `by`, where that is not this one: its own start is
+/// noted by the mark. One whose request reads another word has an owner, and
+/// one with no request has nothing a pass could post: both stay.
+async fn sent_from_here_on(conn: &mut SqliteConnection, txid: &str, by: &[String]) -> Result<()> {
+    let requests: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT proven_tx_req_id, history FROM proven_tx_reqs \
+         WHERE txid IN (?1, upper(?1)) AND status IN ('nosend', 'noSend')",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now();
+    let its_own = by.iter().any(|of| of.eq_ignore_ascii_case(txid));
+    for (id, mut history) in requests {
+        if !its_own {
+            let note = serde_json::json!({
+                "when": now.to_rfc3339(),
+                "what": NO_SEND_CARRIED,
+                "by": by,
+            });
+            history = super::storage_sqlx::append_req_history_note(&history, txid, note);
+        }
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'unsent', history = ?, updated_at = ? \
+             WHERE proven_tx_req_id = ?",
+        )
+        .bind(history)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE transactions SET status = 'sending', updated_at = ?2 \
+         WHERE txid IN (?1, upper(?1)) AND status = 'nosend'",
+    )
+    .bind(txid)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The mark of a start on the request of each of `txids` (lower case), in
 /// the caller's write, which commits before the post.
 async fn started_on(conn: &mut SqliteConnection, txids: &[String], out: &[String]) -> Result<()> {
@@ -670,6 +723,8 @@ struct Standing {
     /// be sent.
     request: bool,
     waits: bool,
+    /// A row of it reads `nosend`, and the store holds no checked proof of it.
+    no_send: bool,
 }
 
 impl Standing {
@@ -710,7 +765,15 @@ pub(super) async fn standings_on(
     carried: &[String],
     posted_for: &[String],
 ) -> Result<Standings> {
-    type Row = (String, Option<i64>, Option<String>, bool, Option<i64>, bool);
+    type Row = (
+        String,
+        Option<i64>,
+        Option<String>,
+        bool,
+        Option<i64>,
+        bool,
+        bool,
+    );
     let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lower(c.value), t.transaction_id, t.status, \
@@ -719,7 +782,8 @@ pub(super) async fn standings_on(
           WHERE r.txid IN (c.value, upper(c.value)) AND r.status != 'completed'), \
          CASE WHEN lower(c.value) IN (SELECT lower(value) FROM json_each(?2)) \
            THEN EXISTS (SELECT 1 FROM proven_tx_reqs r \
-             WHERE r.txid IN (c.value, upper(c.value)) AND r.raw_tx <> t.raw_tx) ELSE 0 END \
+             WHERE r.txid IN (c.value, upper(c.value)) AND r.raw_tx <> t.raw_tx) ELSE 0 END, \
+         CASE WHEN t.status = 'nosend' THEN NOT {proven} ELSE 0 END \
          FROM json_each(?1) c \
          LEFT JOIN transactions t ON t.txid IN (c.value, upper(c.value)) \
          LEFT JOIN action_records a ON a.transaction_id = t.transaction_id"
@@ -729,13 +793,14 @@ pub(super) async fn standings_on(
     .fetch_all(&mut *conn)
     .await?;
     let mut standings = Standings::default();
-    for (txid, id, status, unwritten, request, apart) in rows {
+    for (txid, id, status, unwritten, request, apart, no_send) in rows {
         if apart && !standings.apart.contains(&txid) {
             standings.apart.push(txid.clone());
         }
         let standing = standings.of.entry(txid.clone()).or_default();
         standing.request = request.is_some();
         standing.waits = request == Some(1);
+        standing.no_send |= no_send;
         if let (Some(id), Some(status)) = (id, status) {
             standing.rows = standing.rows.saturating_add(1);
             standing.failed = standing
@@ -787,12 +852,14 @@ impl super::StorageSqlx {
     /// Otherwise the guard the post presents, `own`, is extended to `carried`
     /// (with none, every live guard of it was beside another post:
     /// `PostsInFlight::extend`), the right copy of each of `posted_for` whose
-    /// action's row and request's differ is written over the other, each is written as leaving (`recovery_records::record_posted_on`),
-    /// and the request of each other one an abort could still end is marked
-    /// (`Standing::marked`): one a broadcaster has taken gets no mark and
-    /// no word. The mark on the request of each of `posted_for` is the
-    /// caller's to write: it writes that row in this write anyway
-    /// ([`PostMark::on`]).
+    /// action's row and request's differ is written over the other, each is
+    /// written as leaving (`recovery_records::record_posted_on`), each that is
+    /// kept with `noSend` is a sent payment from here on
+    /// ([`sent_from_here_on`]), and the request of each other one an abort
+    /// could still end is marked (`Standing::marked`): one a broadcaster has
+    /// taken gets no mark and no word. The mark on the request of each of
+    /// `posted_for` is the caller's to write: it writes that row in this
+    /// write anyway ([`PostMark::on`]).
     pub(crate) async fn start_post_on(
         &self,
         conn: &mut SqliteConnection,
@@ -818,6 +885,9 @@ impl super::StorageSqlx {
         let of_it = |txid: &String| posted_for.iter().any(|of| of.eq_ignore_ascii_case(txid));
         let (mut mark, mut others) = (PostMark::default(), Vec::new());
         for (txid, standing) in of {
+            if standing.no_send {
+                sent_from_here_on(conn, &txid, posted_for).await?;
+            }
             if of_it(&txid) {
                 mark.of.push(txid);
             } else if standing.marked() {
