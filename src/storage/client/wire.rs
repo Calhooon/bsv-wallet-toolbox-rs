@@ -4,10 +4,15 @@
 use bsv_rs::wallet::{
     CreateActionArgs, ListOutputsArgs, ListOutputsResult, Outpoint, OutputInclude,
 };
+use bsv_rs::Txid;
 use serde::de::{Deserialize, DeserializeOwned};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
+use crate::storage::traits::{
+    FindCertificatesArgs, FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs,
+    FindTransactionsArgs,
+};
 
 const ENTITY_GROUPS: &[&str] = &[
     "provenTxs",
@@ -72,11 +77,30 @@ fn entity_to_wire(value: &mut Value, kind: &str) {
     }
 }
 
+/// The txid of a row whose transaction has none yet, as an unsigned action
+/// has: where it is empty, null or absent it is read as `none`, which is what
+/// a store of this crate answers in its place.
+fn txid_not_there(row: &mut Value, none: Value) {
+    if let Some(row) = row.as_object_mut() {
+        let txid = row.get("txid");
+        if txid.is_none_or(|txid| txid.is_null() || txid == "") {
+            row.insert("txid".into(), none);
+        }
+    }
+}
+
 fn entity_from_wire(value: &mut Value, kind: &str) {
     // Other entity aliases already live on the shared Rust types.
     match kind {
-        "transactions" | "provenTxReqs" => alias(value, "inputBEEF", "inputBeef"),
-        "outputs" => alias(value, "type", "outputType"),
+        "transactions" => {
+            alias(value, "inputBEEF", "inputBeef");
+            txid_not_there(value, Value::Null);
+        }
+        "provenTxReqs" => alias(value, "inputBEEF", "inputBeef"),
+        "outputs" => {
+            alias(value, "type", "outputType");
+            txid_not_there(value, "".into());
+        }
         _ => {}
     }
 }
@@ -101,7 +125,7 @@ fn sync_entities(chunk: &mut Value, convert: fn(&mut Value, &str)) {
 }
 
 fn partial_filter(args: &mut Value, fields: &[&str]) {
-    let mut partial = serde_json::Map::new();
+    let mut partial = Map::new();
     if let Some(object) = args.as_object_mut() {
         for field in fields {
             if let Some(value) = object.remove(*field) {
@@ -114,23 +138,28 @@ fn partial_filter(args: &mut Value, fields: &[&str]) {
     }
 }
 
+/// The filters of a find call that the wire holds in `partial`.
+fn filters_in_partial(method: &str) -> &'static [&'static str] {
+    match method {
+        "findCertificatesAuth" => &["userId"],
+        "findOutputBaskets" => &["userId", "name"],
+        "findOutputsAuth" => &["userId", "basketId", "txid", "vout"],
+        _ => &[],
+    }
+}
+
 fn find_params(method: &str, params: &mut [Value]) {
-    let (index, fields, optional): (usize, &[&str], &[&str]) = match method {
-        "findCertificatesAuth" => (1, &["userId"], &[]),
-        "findOutputBaskets" => (1, &["userId", "name"], &[]),
-        "findOutputsAuth" => (
-            1,
-            &["userId", "basketId", "txid", "vout"],
-            &["noScript", "txStatus"],
-        ),
-        "findProvenTxReqs" => (0, &[], &["status", "txids"]),
-        "findTransactions" => (0, &[], &["status", "noRawTx"]),
+    let (index, optional): (usize, &[&str]) = match method {
+        "findCertificatesAuth" | "findOutputBaskets" => (1, &[]),
+        "findOutputsAuth" => (1, &["noScript", "txStatus"]),
+        "findProvenTxReqs" => (0, &["status", "txids"]),
+        "findTransactions" => (0, &["status", "noRawTx"]),
         _ => return,
     };
     let Some(args) = params.get_mut(index) else {
         return;
     };
-    partial_filter(args, fields);
+    partial_filter(args, filters_in_partial(method));
     // Preserve omitted query options while keeping the base fields' nulls.
     if let Some(object) = args.as_object_mut() {
         for field in optional {
@@ -246,6 +275,13 @@ pub(super) fn request_params(method: &str, params: &mut [Value]) {
 
 pub(super) fn result<T: DeserializeOwned>(method: &str, mut value: Value) -> serde_json::Result<T> {
     match method {
+        "listActions" => {
+            let none = Value::from(Txid::from_display_bytes([0; 32]).to_string());
+            let actions = value.get_mut("actions").and_then(Value::as_array_mut);
+            for action in actions.into_iter().flatten() {
+                txid_not_there(action, none.clone());
+            }
+        }
         "createAction" => {
             if let Some(inputs) = value.get_mut("inputs").and_then(Value::as_array_mut) {
                 for input in inputs {
@@ -508,4 +544,79 @@ pub fn read_list_outputs_args(mut args: Value) -> Result<ListOutputsArgs> {
         args["include"] = include.as_str().into();
     }
     read("listOutputs", args)
+}
+
+/// Refuses a field of `given` that is set and is not one of `known`.
+fn only(given: &Map<String, Value>, within: &str, known: &[&str], must_be: &str) -> Result<()> {
+    let other =
+        |(name, value): &(&String, &Value)| !value.is_null() && !known.contains(&name.as_str());
+    match given.iter().find(other) {
+        Some((name, _)) => Err(refused(&format!("{within}{name}"), must_be)),
+        None => Ok(()),
+    }
+}
+
+/// Reads the arguments of a find call: the filters `partial` holds beside
+/// `others`, the ones at the root. A filter that the store would not ask by is
+/// refused by its name, since without it the answer is more rows than were
+/// asked for.
+fn read_find<T: DeserializeOwned>(method: &str, mut args: Value, others: &[&str]) -> Result<T> {
+    let filters = filters_in_partial(method);
+    let Some(fields) = args.as_object_mut() else {
+        return Err(refused("args", "an object"));
+    };
+    let partial = match fields.remove("partial") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(partial)) => partial,
+        Some(_) => return Err(refused("partial", "an object")),
+    };
+    for filter in filters {
+        if fields.get(*filter).is_some_and(|value| !value.is_null()) {
+            let must_be = "inside partial; a client before 0.14.0 sends it beside partial and must be upgraded";
+            return Err(refused(filter, must_be));
+        }
+    }
+    let known = [&["since", "paged", "orderDescending"], others].concat();
+    let unknown = "left out: this store does not find by it";
+    only(fields, "", &known, unknown)?;
+    only(&partial, "partial.", filters, unknown)?;
+    fields.extend(partial);
+    read(method, args)
+}
+
+/// Reads the arguments of a `findCertificatesAuth` request, `params[1]`, as a
+/// server over a store of this crate must.
+///
+/// The wire holds some filters of a find call in `partial`. Reading the request
+/// as the store's own type directly drops them, and the answer is then every
+/// row. This and the four readers beside it lift them, and refuse with
+/// [`Error::ValidationError`], by its name, a filter that the store does not
+/// find by and one an earlier client sends outside `partial`.
+pub fn read_find_certificates_args(args: Value) -> Result<FindCertificatesArgs> {
+    let others = ["certifiers", "types", "includeFields"];
+    read_find("findCertificatesAuth", args, &others)
+}
+
+/// Reads the arguments of a `findOutputBaskets` request, `params[1]`, as
+/// [`read_find_certificates_args`] does its own.
+pub fn read_find_output_baskets_args(args: Value) -> Result<FindOutputBasketsArgs> {
+    read_find("findOutputBaskets", args, &[])
+}
+
+/// Reads the arguments of a `findOutputsAuth` request, `params[1]`, as
+/// [`read_find_certificates_args`] does its own.
+pub fn read_find_outputs_args(args: Value) -> Result<FindOutputsArgs> {
+    read_find("findOutputsAuth", args, &["noScript", "txStatus"])
+}
+
+/// Reads the arguments of a `findProvenTxReqs` request, `params[0]`, as
+/// [`read_find_certificates_args`] does its own.
+pub fn read_find_proven_tx_reqs_args(args: Value) -> Result<FindProvenTxReqsArgs> {
+    read_find("findProvenTxReqs", args, &["status", "txids"])
+}
+
+/// Reads the arguments of a `findTransactions` request, `params[0]`, as
+/// [`read_find_certificates_args`] does its own.
+pub fn read_find_transactions_args(args: Value) -> Result<FindTransactionsArgs> {
+    read_find("findTransactions", args, &["status", "noRawTx"])
 }
