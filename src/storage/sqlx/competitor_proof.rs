@@ -659,8 +659,8 @@ enum Against {
     /// built on (`held.rs`). A broadcaster's own take is recorded as ever:
     /// what is held on it ends on the same evidence. Or a node's word of a
     /// received payment that has ended and that a checked proof has beaten at
-    /// any depth: none is taken on a node's word while that proof stands
-    /// (`beaten.rs`).
+    /// any depth, with no `failed` row of the wallet's own beside it: none is
+    /// taken on a node's word while that proof stands (`beaten.rs`).
     Beaten,
     /// A broadcaster's receipt of the bytes, or a success that names nobody,
     /// of a received payment that has ended.
@@ -735,7 +735,11 @@ async fn judge_take_on(
         && (super::held::beaten_at_depth_on(conn, txid).await?
             || super::beaten::is_beaten_at(conn, txid, &check.outpoints).await?)
     {
-        return Ok(TakeJudged::Not(Against::Beaten));
+        if failed.is_empty() {
+            return Ok(TakeJudged::Not(Against::Beaten));
+        }
+        // As above: the proof sets the received rows aside and no more.
+        ended.clear();
     }
     let evidence = failed.iter().filter(|r| r.state == FailedState::Evidence);
     let evidence: Vec<i64> = evidence.map(|r| r.transaction_id).collect();
