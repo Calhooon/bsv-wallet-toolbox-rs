@@ -6,7 +6,8 @@
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::{Transaction, TransactionInput};
-use bsv_rs::wallet::ProtoWallet;
+use bsv_rs::wallet::{DiscoverByIdentityKeyArgs, ProtoWallet, WalletInterface};
+use bsv_wallet_toolbox_rs::managers::DEFAULT_SETTINGS;
 use bsv_wallet_toolbox_rs::storage::client::{
     read_find_certificates_args, read_find_output_baskets_args, read_find_outputs_args,
     read_find_proven_tx_reqs_args, read_find_transactions_args, StorageClient,
@@ -19,7 +20,8 @@ use bsv_wallet_toolbox_rs::storage::{
     FindSincePagedArgs, FindTransactionsArgs, Paged,
 };
 use bsv_wallet_toolbox_rs::{
-    AuthId, Result, StorageSqlx, WalletStorageManager, WalletStorageReader, WalletStorageWriter,
+    AuthId, Chain, Result, Services, StorageSqlx, Wallet, WalletStorageManager,
+    WalletStorageProvider, WalletStorageReader, WalletStorageWriter,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{json, Value};
@@ -139,6 +141,12 @@ async fn answer(store: StorageSqlx, auth: AuthId, body: Value) -> Result<Value> 
     let auth = &auth;
     let params = |at: usize| body["params"][at].clone();
     let found = match body["method"].as_str().unwrap() {
+        "makeAvailable" => serde_json::to_value(store.make_available().await?),
+        "findOrInsertUser" => {
+            let key = params(0);
+            let (user, is_new) = store.find_or_insert_user(key.as_str().unwrap()).await?;
+            Ok(json!({"user": user, "isNew": is_new}))
+        }
         "findCertificatesAuth" => {
             let args = read_find_certificates_args(params(1))?;
             serde_json::to_value(store.find_certificates(auth, args).await?)
@@ -164,11 +172,16 @@ async fn answer(store: StorageSqlx, auth: AuthId, body: Value) -> Result<Value> 
     Ok(found.unwrap())
 }
 
+/// The key of the rows' user.
+fn root() -> PrivateKey {
+    PrivateKey::from_bytes(&[7; 32]).unwrap()
+}
+
 struct Scene {
     store: StorageSqlx,
     auth: AuthId,
     client: StorageClient<ProtoWallet>,
-    _server: mockito::ServerGuard,
+    server: mockito::ServerGuard,
     /// A line a case: the call, the filter, and whether the rows are the same.
     table: Vec<String>,
     wrong: usize,
@@ -177,7 +190,7 @@ struct Scene {
 impl Scene {
     async fn new() -> Self {
         let store = StorageSqlx::in_memory().await.unwrap();
-        let identity = "02".repeat(33);
+        let identity = root().public_key().to_hex();
         store.migrate("find", &identity).await.unwrap();
         store.make_available().await.unwrap();
         let (user, _) = store.find_or_insert_user(&identity).await.unwrap();
@@ -206,13 +219,13 @@ impl Scene {
             })
             .create_async()
             .await;
-        let wallet = ProtoWallet::new(Some(PrivateKey::from_bytes(&[7; 32]).unwrap()));
+        let wallet = ProtoWallet::new(Some(root()));
         let client = StorageClient::new_unauthenticated(wallet, server.url());
         Self {
             store,
             auth,
             client,
-            _server: server,
+            server,
             table: Vec::new(),
             wrong: 0,
         }
@@ -580,28 +593,35 @@ impl tracing::Subscriber for Statements {
 
 const COUNTED: &str = "FIND_CERTIFICATES_COUNTED";
 
+/// The statements of the process, where it runs the test `name` alone. sqlx
+/// runs a statement on a thread of its own, so they are counted in a process
+/// of the test's own: `None` once that one has passed.
+fn counted_alone(name: &str) -> Option<Arc<Mutex<Vec<String>>>> {
+    if std::env::var_os(COUNTED).is_some() {
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::set_global_default(Statements(statements.clone())).unwrap();
+        return Some(statements);
+    }
+    let counted = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(COUNTED, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&counted.stdout);
+    let errors = String::from_utf8_lossy(&counted.stderr);
+    assert!(counted.status.success(), "{said}\n{errors}");
+    assert!(said.contains("COUNTED"), "the process counted: {said}");
+    println!("{said}");
+    None
+}
+
 /// The fields of a page are one statement more, however many certificates it
-/// has, and none where no certificate is found. sqlx runs a statement on a
-/// thread of its own, so they are counted in a process that runs this test
-/// alone.
+/// has, and none where no certificate is found.
 #[tokio::test]
 async fn the_fields_of_a_page_are_read_in_one_statement() {
-    if std::env::var_os(COUNTED).is_none() {
-        let name = "the_fields_of_a_page_are_read_in_one_statement";
-        let counted = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--nocapture"])
-            .env(COUNTED, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&counted.stdout);
-        let errors = String::from_utf8_lossy(&counted.stderr);
-        assert!(counted.status.success(), "{said}\n{errors}");
-        assert!(said.contains("COUNTED"), "the process counted: {said}");
-        println!("{said}");
+    let Some(statements) = counted_alone("the_fields_of_a_page_are_read_in_one_statement") else {
         return;
-    }
-    let statements = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::set_global_default(Statements(statements.clone())).unwrap();
+    };
     let scene = Scene::new().await;
     for serial in 0..20 {
         insert_with_fields(&scene, &format!("counted {serial}"), &["email", "name"]).await;
@@ -630,6 +650,72 @@ async fn the_fields_of_a_page_are_read_in_one_statement() {
     assert_eq!(count(page(1, Some(true))).await, (1, plain + 1));
     assert_eq!(count(page(20, Some(true))).await, (20, plain + 1));
     assert_eq!(count(page(0, Some(true))).await, (0, plain));
+}
+
+/// The serial numbers a wallet over `storage` discovers of its own identity,
+/// with services that have no header service, so no overlay is asked; and the
+/// statements the discovery made.
+async fn discovered<S>(storage: S, statements: &Mutex<Vec<String>>) -> (Vec<String>, Vec<String>)
+where
+    S: WalletStorageProvider + Send + Sync + 'static,
+{
+    let services = Services::new(Chain::Main).unwrap();
+    let wallet = Wallet::new(Some(root()), storage, services).await.unwrap();
+    let args = DiscoverByIdentityKeyArgs {
+        identity_key: root().public_key().to_hex(),
+        limit: None,
+        offset: None,
+        seek_permission: None,
+    };
+    statements.lock().unwrap().clear();
+    let found = wallet.discover_by_identity_key(args, None).await.unwrap();
+    let ran = std::mem::take(&mut *statements.lock().unwrap());
+    let found = found.certificates.into_iter();
+    (found.map(|c| c.certificate.serial_number).collect(), ran)
+}
+
+/// A discovery by identity key, over the store and over the client, makes the
+/// statements of a find that asks for no fields, and finds a certificate one
+/// of whose fields cannot be read.
+#[tokio::test]
+async fn a_discovery_by_identity_key_asks_for_no_fields() {
+    let Some(statements) = counted_alone("a_discovery_by_identity_key_asks_for_no_fields") else {
+        return;
+    };
+    let scene = Scene::new().await;
+    let odd = insert_with_fields(&scene, "serial 6", &["email", "name"]).await;
+    insert_with_fields(&scene, "serial 7", &["name"]).await;
+    let certifier = &DEFAULT_SETTINGS.trust_settings.trusted_certifiers[0];
+    sqlx::query("UPDATE certificates SET certifier = ?, subject = ? WHERE type = 'with fields'")
+        .bind(&certifier.identity_key)
+        .bind(&scene.auth.identity_key)
+        .execute(scene.store.writer())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE certificate_fields SET field_value = x'ff' WHERE certificate_id = ?")
+        .bind(odd)
+        .execute(scene.store.writer())
+        .await
+        .unwrap();
+
+    statements.lock().unwrap().clear();
+    let plain = FindCertificatesArgs::default();
+    let plain = scene.store.find_certificates(&scene.auth, plain).await;
+    assert_eq!(plain.unwrap().len(), 7);
+    let plain = std::mem::take(&mut *statements.lock().unwrap());
+    assert!(!plain.is_empty(), "the find's statements are counted");
+
+    let client =
+        StorageClient::new_unauthenticated(ProtoWallet::new(Some(root())), scene.server.url());
+    client.make_available().await.unwrap();
+    for (over, (found, ran)) in [
+        ("store", discovered(scene.store.clone(), &statements).await),
+        ("client", discovered(client, &statements).await),
+    ] {
+        println!("COUNTED {} statements over the {over}: {ran:?}", ran.len());
+        assert_eq!(found, ["serial 6", "serial 7"], "over the {over}");
+        assert_eq!(ran, plain, "over the {over}");
+    }
 }
 
 #[tokio::test]
