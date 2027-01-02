@@ -1,4 +1,4 @@
-//! AN OPENING OVER A ROW WHOSE `txid` IS NOT TEXT IS REFUSED. The
+//! AN OPENING REFUSED FOR A ROW WHOSE `txid` IS NOT TEXT NAMES THE ROW. The
 //! first opening of a store reads every row of the three tables that hold a
 //! transaction's bytes (`whole_index.rs`). Here one row's `txid` is stored as
 //! bytes, in each of the three, and the store is opened by `make_available`
@@ -91,12 +91,12 @@ async fn held(file: &File) -> BTreeMap<String, Vec<String>> {
     held
 }
 
-/// Both doors refuse the store, at every opening, and the error says that a
-/// column is not text. The first of them brings the tables of this
+/// Both doors refuse the store, at every opening, and the error names the
+/// table and the row's number. The first of them brings the tables of this
 /// version and its own marks, and leaves every row the store held as it was;
 /// the next writes nothing of the file.
 #[tokio::test]
-async fn an_opening_over_a_txid_stored_as_bytes_is_refused() {
+async fn an_opening_refused_for_a_txid_stored_as_bytes_names_the_row() {
     for at in ROWS {
         for bytes in BYTES {
             for by in [By::MakeAvailable, By::Migrate] {
@@ -104,7 +104,8 @@ async fn an_opening_over_a_txid_stored_as_bytes_is_refused() {
                 let file = File::left_as(PROVEN).await;
                 damage(&file, at, bytes).await;
                 let before = held(&file).await;
-                let words = NOT_TEXT;
+                let Row(table, id, row, _) = at;
+                let words = format!("{NOT_TEXT}: the txid of {table} row {row} ({id}) is not text");
 
                 assert_eq!(refused(&file, by).await, words, "{scene}");
                 let after = held(&file).await;
@@ -123,9 +124,11 @@ async fn an_opening_over_a_txid_stored_as_bytes_is_refused() {
     }
 }
 
-/// Where several rows are such, an opening is refused until each is text.
+/// Where several rows are such, the error names the one the opening met, the
+/// first in the order it reads them, and says how many there are. Once that
+/// one is text the next opening names the next.
 #[tokio::test]
-async fn of_several_such_rows_each_refuses_the_opening() {
+async fn of_several_such_rows_the_first_is_named_and_all_are_counted() {
     for by in [By::MakeAvailable, By::Migrate] {
         let file = File::left_as(PROVEN).await;
         let rows = [
@@ -137,8 +140,15 @@ async fn of_several_such_rows_each_refuses_the_opening() {
         for at in rows {
             damage(&file, at, "unhex(txid)").await;
         }
-        for Row(table, id, row, _) in rows {
-            assert_eq!(refused(&file, by).await, NOT_TEXT, "{by:?}");
+        for (met, Row(table, id, row, _)) in rows.into_iter().enumerate() {
+            let mut words = format!("{NOT_TEXT}: the txid of {table} row {row} ({id}) is not text");
+            if met < 3 {
+                let all = 4 - met;
+                words += &format!(
+                    "; {all} rows of transactions, proven_txs and proven_tx_reqs have such a txid"
+                );
+            }
+            assert_eq!(refused(&file, by).await, words, "{by:?}");
             let text = format!("UPDATE {table} SET txid = lower(hex(txid)) WHERE {id} = {row}");
             change(&file, text).await;
         }
