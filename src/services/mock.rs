@@ -170,6 +170,14 @@ impl ChainTracker for MockChainTracker {
 // MockWalletServices
 // =============================================================================
 
+/// What a test runs as a post reaches the broadcaster.
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+pub(crate) type AtPost = std::sync::Arc<
+    dyn Fn(Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// A mock implementation of `WalletServices` for testing.
 ///
 /// All methods return configurable responses. By default, methods return
@@ -188,6 +196,10 @@ pub struct MockWalletServices {
     /// The BEEF of each post_beef call.
     #[cfg(test)]
     posted: Mutex<Vec<Vec<u8>>>,
+
+    /// Run on the BEEF of each post_beef call, ahead of its answer.
+    #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+    at_post: Mutex<Option<AtPost>>,
 
     /// Response for get_raw_tx calls.
     get_raw_tx_response: Mutex<MockResponse<GetRawTxResult>>,
@@ -291,6 +303,12 @@ impl MockWalletServices {
     #[cfg(all(test, feature = "sqlite", feature = "remote"))]
     pub(crate) fn posted(&self) -> Vec<Vec<u8>> {
         self.posted.lock().unwrap().clone()
+    }
+
+    /// `look` runs on the BEEF of each post from here on, ahead of its answer.
+    #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+    pub(crate) fn at_post(&self, look: AtPost) {
+        *self.at_post.lock().unwrap() = Some(look);
     }
 
     /// Set the chain tip header (`get_chain_tip_header`).
@@ -644,6 +662,8 @@ impl MockWalletServicesBuilder {
             post_beef_response: Mutex::new(self.post_beef_response),
             #[cfg(test)]
             posted: Mutex::default(),
+            #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+            at_post: Mutex::default(),
             get_raw_tx_response: Mutex::new(self.get_raw_tx_response),
             get_merkle_path_response: Mutex::new(self.get_merkle_path_response),
             get_utxo_status_response: Mutex::new(self.get_utxo_status_response),
@@ -837,6 +857,13 @@ impl WalletServices for MockWalletServices {
     }
 
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
+        #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+        {
+            let look = self.at_post.lock().unwrap().clone();
+            if let Some(look) = look {
+                look(beef.to_vec()).await;
+            }
+        }
         let call_index = self.get_call_index("post_beef");
         let response = self.post_beef_response.lock().unwrap();
         // A configured success that names no transaction answers for each
