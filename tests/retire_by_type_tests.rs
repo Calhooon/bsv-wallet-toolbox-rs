@@ -14,7 +14,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
-use bsv_wallet_toolbox_rs::Result;
+use bsv_wallet_toolbox_rs::{Error, Result};
 use coins_back::*;
 use sqlx::Row;
 
@@ -148,7 +148,7 @@ async fn each_door(status_source_answers: bool) -> Vec<(Door, String, Vec<String
 }
 
 /// The type of the error for a question nobody could settle.
-const TYPE: &str = "ServiceError";
+const TYPE: &str = "RetireUnsettled";
 
 /// No status source answers: every door says so by the type of its error, and
 /// no row of the store moves.
@@ -180,4 +180,28 @@ async fn every_door_says_by_type_that_no_header_service_answered() {
         };
         assert_eq!(written, noted, "{door:?}");
     }
+}
+
+/// What a host matches on: the variant names the payment, and a fault of the
+/// store is another. A wallet's caller reads a fault of the services.
+#[tokio::test]
+async fn a_host_matches_on_the_type_and_reads_the_payment_from_it() {
+    let s = scene().await;
+    s.net.down(true);
+    let p = s.txid("P");
+    let waits = s.store.retire_undeliverable_txid(&s.net, &p, "invalid");
+    let error = waits.await.unwrap_err();
+    assert!(matches!(&error, Error::RetireUnsettled { txid, .. } if *txid == p));
+    let text = error.to_string();
+    match bsv_rs::Error::from(error) {
+        bsv_rs::Error::WalletFault(fault) => {
+            assert_eq!(fault.family, bsv_rs::WalletFaultFamily::Service);
+            assert_eq!(fault.message, text);
+        }
+        other => panic!("{other:?}"),
+    }
+    s.store.pool().close().await;
+    let fault = s.store.retire_undeliverable_txid(&s.net, &p, "invalid");
+    let fault = fault.await.unwrap_err();
+    assert!(!matches!(fault, Error::RetireUnsettled { .. }), "{fault:?}");
 }

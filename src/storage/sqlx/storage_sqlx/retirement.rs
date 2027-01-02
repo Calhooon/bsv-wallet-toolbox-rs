@@ -403,10 +403,10 @@ impl StorageSqlx {
     /// reqs against the chain, so a false verdict is recoverable.
     ///
     /// Where the alive check could not be settled nothing is written of the
-    /// payment's state and the answer is `ServiceError` (`... nothing retired,
-    /// ask again`): a status source did not answer; or one holds the
-    /// transaction beside a stored one that spends its coin, whose proof no
-    /// header service answered for. Call again later.
+    /// payment's state and the answer is [`crate::Error::RetireUnsettled`]: a
+    /// status source did not answer, or a node holds the transaction as an
+    /// orphan; or a source holds it beside a stored one that spends its coin,
+    /// whose proof no header service answered for. Call again later.
     ///
     /// Returns `Ok(None)` when no proven_tx_req exists for `txid` (nothing was
     /// ever queued for the network under that id); nothing is touched then.
