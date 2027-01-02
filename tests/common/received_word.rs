@@ -21,9 +21,9 @@ use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{PostBeefResult, TakenBy, TxStatusDetail};
 use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset};
 use bsv_wallet_toolbox_rs::{
-    AuthId, GetStatusForTxidsResult, MonitorStorage, ReceivedStanding, ReceivedState, ReceivedTake,
-    ReceivedWord, StorageSqlx, Wallet, WalletOptions, WalletStorageProvider, WalletStorageReader,
-    WalletStorageSync, WalletStorageWriter,
+    AuthId, GetStatusForTxidsResult, Holding, MonitorStorage, ReceivedStanding, ReceivedState,
+    ReceivedTake, ReceivedWord, StorageSqlx, Wallet, WalletOptions, WalletStorageProvider,
+    WalletStorageReader, WalletStorageSync, WalletStorageWriter,
 };
 
 pub const ORIGIN: &str = "test.local";
@@ -38,18 +38,26 @@ pub type MockWallet = Wallet<StorageSqlx, MockWalletServices>;
 pub enum Post {
     /// It cannot be reached.
     Silent,
+    /// Refused, and nothing kept.
+    Refuses,
     /// Taken, on this word.
     Takes(TakenBy),
 }
 
 impl Post {
-    fn words(self, txid: &str) -> Vec<PostBeefResult> {
+    /// The broadcaster's answer to a post of `txid`.
+    pub fn words(self, txid: &str) -> Vec<PostBeefResult> {
         let mut word = accepted(txid);
         match self {
             Self::Silent => {
                 word.status = "error".to_string();
                 word.txid_results.clear();
                 word.error = Some("no answer".to_string());
+            }
+            Self::Refuses => {
+                word.status = "error".to_string();
+                word.txid_results[0].status = "465".to_string();
+                word.txid_results[0].holding = Holding::DoesNotHold;
             }
             Self::Takes(taken_by) => word.txid_results[0].taken_by = taken_by,
         }

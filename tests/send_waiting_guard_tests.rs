@@ -2,7 +2,8 @@
 //! another write set: a request retired after the loop picked it is not
 //! posted and keeps its word; a take moves a row the store ended or proved
 //! only where the take recovers it (`held_answer_abort_take_tests.rs`), it
-//! reopens no ended request, and the caller is told what the row reads.
+//! reopens no ended request but, on a node's word, a received payment's, which
+//! comes back whole; and the caller is told what the row reads.
 //! Real SQLite, mock services; nothing is sent.
 
 #![cfg(feature = "sqlite")]
@@ -19,7 +20,7 @@ use abort_take::{seed, AbortsInFlight, Cause, Fixture, Headers};
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::LockingScript;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
-use bsv_wallet_toolbox_rs::services::TxStatusDetail;
+use bsv_wallet_toolbox_rs::services::{TakenBy, TxStatusDetail};
 use bsv_wallet_toolbox_rs::{
     GetStatusForTxidsResult, MonitorStorage, PostBeefResult, StorageSqlx, WalletStorageProvider,
     WalletStorageWriter,
@@ -28,15 +29,17 @@ use bsv_wallet_toolbox_rs::{
 /// The road a take reaches the loop by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Road {
-    /// The post accepted by name.
+    /// The post accepted by name, on a node's word.
     Accepted,
+    /// The same on a broadcaster's receipt of the bytes.
+    Receipt,
     /// An orphan word, and a status source that holds the transaction.
     Orphan,
     /// A refusal, and a status source that holds the transaction.
     Refused,
 }
 
-const ROADS: [Road; 3] = [Road::Accepted, Road::Orphan, Road::Refused];
+const ROADS: [Road; 4] = [Road::Accepted, Road::Receipt, Road::Orphan, Road::Refused];
 
 fn answer(road: Road, txids: &[String]) -> PostBeefResult {
     let mut result = common::accepted(&txids[0]);
@@ -45,7 +48,11 @@ fn answer(road: Road, txids: &[String]) -> PostBeefResult {
         .iter()
         .map(|t| common::accepted(t).txid_results.remove(0))
         .collect();
-    if road != Road::Accepted {
+    if road == Road::Receipt {
+        for entry in &mut result.txid_results {
+            entry.taken_by = TakenBy::Broadcaster;
+        }
+    } else if road != Road::Accepted {
         result.status = "error".to_string();
         for entry in &mut result.txid_results {
             entry.status = if road == Road::Refused {
@@ -192,7 +199,9 @@ async fn a_take_beside_an_ended_or_proved_row_leaves_it_and_says_so() {
 }
 
 /// (b) The same row ended during the post, its request with it: the take
-/// reopens no ended request.
+/// reopens no ended request, a received payment's on a broadcaster's receipt
+/// among them; on a node's word that one comes back with its row, as no checked
+/// proof has beaten it.
 #[tokio::test]
 async fn a_take_reopens_no_request_ended_during_the_post() {
     for road in ROADS {
@@ -211,12 +220,16 @@ async fn a_take_reopens_no_request_ended_during_the_post() {
                 set(&landing, Some(row), request).await;
             }));
             let heard = pass(&f.store).await;
+            let (row, request) = match row {
+                ("failed", false) if road != Road::Receipt => ("unproven", "unmined"),
+                (word, _) => (word, request),
+            };
             assert_eq!(
                 words(&f).await,
-                (row.0.to_string(), request.to_string()),
+                (row.to_string(), request.to_string()),
                 "{cell}"
             );
-            assert_eq!(heard, vec![(f.txid.clone(), row.0.to_string())], "{cell}");
+            assert_eq!(heard, vec![(f.txid.clone(), row.to_string())], "{cell}");
         }
     }
 }

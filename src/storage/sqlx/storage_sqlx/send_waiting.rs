@@ -325,6 +325,17 @@ impl StorageSqlx {
     }
 }
 
+/// The SQL condition "the request `r` reads one of `words`, and its txid has
+/// rows, every one of them `failed`".
+fn beside_ended(words: &str) -> String {
+    format!(
+        "r.status IN ({words}) \
+         AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid) \
+         AND NOT EXISTS (SELECT 1 FROM transactions t \
+                         WHERE t.txid = r.txid AND t.status <> 'failed')"
+    )
+}
+
 impl StorageSqlx {
     /// A REQUEST THAT WAITS BESIDE AN ENDED TRANSACTION, as a sync or an older
     /// store leaves it: every row of its txid is `failed`, so nothing sends it
@@ -332,50 +343,92 @@ impl StorageSqlx {
     /// Answers their txids. Asked by a pass with something to do: one with
     /// nothing due pays nothing.
     async fn end_waiting_beside_ended(&self) -> Result<Vec<String>> {
-        const BESIDE_ENDED: &str = "status IN ('unsent', 'sending') \
-             AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid) \
-             AND NOT EXISTS (SELECT 1 FROM transactions t \
-                             WHERE t.txid = r.txid AND t.status <> 'failed')";
-        let read = format!("SELECT r.txid FROM proven_tx_reqs r WHERE {BESIDE_ENDED}");
-        let beside: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(read))
-            .fetch_all(self.pool())
-            .await?;
+        let beside = beside_ended("'unsent', 'sending'");
         let mut ended = Vec::new();
-        let again =
-            format!("SELECT history FROM proven_tx_reqs r WHERE r.txid = ? AND {BESIDE_ENDED}");
-        for txid in beside {
-            let mut tx = self.write_tx().await?;
-            // Read again in this write: a take may have raised it meanwhile.
-            let history: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(again.as_str()))
-                .bind(&txid)
-                .fetch_optional(&mut *tx)
-                .await?;
-            let Some(history) = history else {
-                continue;
-            };
-            let now = chrono::Utc::now();
-            let note = serde_json::json!({
-                "when": now.to_rfc3339(),
-                "what": NOTE_ENDED_WITH_ITS_TRANSACTION,
-            });
-            sqlx::query(
-                "UPDATE proven_tx_reqs SET status = 'invalid', history = ?, updated_at = ? \
-                 WHERE txid = ?",
-            )
-            .bind(append_req_history_note(&history, &txid, note))
-            .bind(now)
-            .bind(&txid)
-            .execute(&mut *tx)
-            .await?;
-            commit(tx).await?;
-            tracing::warn!(
-                txid = %txid,
-                marker = "request_ended_with_its_transaction",
-                "send_waiting: a request that waited beside an ended transaction is ended"
-            );
-            ended.push(txid);
+        for txid in self.requests_where(&beside).await? {
+            if self.end_request_where(&txid, &beside).await? {
+                ended.push(txid);
+            }
         }
         Ok(ended)
+    }
+
+    /// The same of a request that waits for the proof of a received payment
+    /// that has ended, which the proof pass would read at every block: the
+    /// status sources are asked about it once. One that holds it brings the
+    /// payment back whole (`abort_recovery`); else its request ends, and the
+    /// unfail task asks about it as about any that ended.
+    pub(super) async fn settle_asked_beside_ended_received(&self) -> Result<()> {
+        let beside = format!(
+            "{} AND NOT EXISTS (SELECT 1 FROM transactions t \
+                 WHERE t.txid = r.txid AND t.is_outgoing = 1)",
+            beside_ended("'unmined', 'unknown', 'callback', 'unconfirmed'")
+        );
+        let waiting = self.requests_where(&beside).await?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let services = self.get_services()?;
+        // One that cannot be settled stops no other.
+        let mut fault = None;
+        for txid in waiting {
+            let heard = self
+                .promote_if_alive(&*services, &txid, TakeRows::Held)
+                .await;
+            let settled = match heard {
+                Ok(_) => self.end_request_where(&txid, &beside).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = settled {
+                fault.get_or_insert(e);
+            }
+        }
+        fault.map_or(Ok(()), Err)
+    }
+
+    /// The txids of the requests `r` that `condition` holds for.
+    async fn requests_where(&self, condition: &str) -> Result<Vec<String>> {
+        let read = format!("SELECT r.txid FROM proven_tx_reqs r WHERE {condition}");
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(read))
+            .fetch_all(self.pool())
+            .await?)
+    }
+
+    /// Ends `txid`'s request, `invalid` with its note, where `condition` holds
+    /// for it still: a take may have raised it meanwhile. Answers whether it
+    /// did.
+    async fn end_request_where(&self, txid: &str, condition: &str) -> Result<bool> {
+        let again =
+            format!("SELECT history FROM proven_tx_reqs r WHERE r.txid = ? AND {condition}");
+        let mut tx = self.write_tx().await?;
+        let history: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(again))
+            .bind(txid)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(history) = history else {
+            return Ok(false);
+        };
+        let now = chrono::Utc::now();
+        let note = serde_json::json!({
+            "when": now.to_rfc3339(),
+            "what": NOTE_ENDED_WITH_ITS_TRANSACTION,
+        });
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'invalid', history = ?, updated_at = ? \
+             WHERE txid = ?",
+        )
+        .bind(append_req_history_note(&history, txid, note))
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *tx)
+        .await?;
+        commit(tx).await?;
+        tracing::warn!(
+            txid = %txid,
+            marker = "request_ended_with_its_transaction",
+            "a request that waited beside an ended transaction is ended"
+        );
+        Ok(true)
     }
 
     /// `req` waits and is not offered, `ancestor` having ended: said on its

@@ -23,8 +23,8 @@ use bsv_rs::wallet::{AbortActionArgs, ListActionsArgs};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, TxStatusDetail,
-    UtxoVerdict, WalletServices,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, TakenBy,
+    TxStatusDetail, UtxoVerdict, WalletServices,
 };
 use bsv_wallet_toolbox_rs::{
     AuthId, BroadcastOutcome, GetStatusForTxidsResult, MonitorStorage, Result, StorageSqlx, Wallet,
@@ -60,7 +60,11 @@ pub enum Act {
     SendWaiting,
     Retire,
     Unfail,
+    /// The wallet's own post, answered by a node's word.
     OwnPost,
+    /// The same, answered by a broadcaster's receipt of the bytes: a matrix that
+    /// reads it names it, beside [`ACTS`].
+    OwnReceipt,
 }
 
 pub const ACTS: [Act; 4] = [Act::SendWaiting, Act::Retire, Act::Unfail, Act::OwnPost];
@@ -661,7 +665,7 @@ pub async fn act_on(
                 .await;
         }
         Act::Unfail => store.un_fail().await.unwrap(),
-        Act::OwnPost => {
+        Act::OwnPost | Act::OwnReceipt => {
             let _ = store
                 .update_transaction_status_after_post(
                     &txid,
@@ -707,6 +711,9 @@ pub async fn cell_over(
     let txid = parts.txid.clone();
     let mut taken = common::accepted(&txid);
     taken.name = "arcade".to_string();
+    if act == Act::OwnReceipt {
+        taken.txid_results[0].taken_by = TakenBy::Broadcaster;
+    }
     let inner = MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![taken.clone()]))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
