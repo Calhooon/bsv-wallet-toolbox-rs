@@ -40,13 +40,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use sqlx::SqliteConnection;
+use sqlx::{Row, SqliteConnection};
 
 use super::recovery_records::{input_rows, write_inputs_on, InputRow};
 use super::spends::{who_spends, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use super::unread_bytes::{read_written_on, WRITTEN};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The tables that hold a transaction's bytes, each with its row number.
 /// `transactions` is first: a copy it holds is not read again from another.
@@ -534,6 +534,30 @@ async fn not_indexed_on(
     Ok(missing)
 }
 
+/// The error `e` of reading the txid of a row of `table`, naming the row and,
+/// where there are several such, how many.
+async fn not_text_on(
+    conn: &mut SqliteConnection,
+    e: sqlx::Error,
+    table: &str,
+    id: &str,
+    row: i64,
+) -> Error {
+    let tables = HOLDERS.map(|(table, _)| table);
+    let such = tables.map(|t| format!("(SELECT COUNT(*) FROM {t} WHERE typeof(txid) = 'blob')"));
+    let all: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {}", such.join(" + "))))
+        .fetch_one(conn)
+        .await
+        // The row is named without it.
+        .unwrap_or(0);
+    let mut words = format!("{e}: the txid of {table} row {row} ({id}) is not text");
+    if all > 1 {
+        let [first, second, third] = tables;
+        words += &format!("; {all} rows of {first}, {second} and {third} have such a txid");
+    }
+    Error::SqlxError(words)
+}
+
 /// Reads the next batch of `table` into the index and moves its mark: how
 /// many rows it read and the last one's number, `None` with none left.
 async fn index_on(
@@ -542,7 +566,7 @@ async fn index_on(
     id: &str,
 ) -> Result<Option<(u64, i64)>> {
     let sql = next_sql(table, id);
-    let mut rows = sqlx::query_as::<_, (i64, String, Option<Vec<u8>>)>(sqlx::AssertSqlSafe(sql))
+    let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(BATCH)
         .fetch(&mut *conn);
     let (mut read, mut to) = (0u64, 0);
@@ -550,11 +574,19 @@ async fn index_on(
     let mut inputs: BTreeSet<InputRow> = BTreeSet::new();
     let (mut unread, mut confiscations) = (BTreeSet::new(), BTreeSet::new());
     while inputs.len() < BATCH_INPUTS {
-        let Some((row, txid, raw)) = rows.try_next().await? else {
+        let Some(held) = rows.try_next().await? else {
             break;
         };
+        let row: i64 = held.try_get(0)?;
+        let txid = match held.try_get::<String, _>(1) {
+            Ok(txid) => txid.to_ascii_lowercase(),
+            Err(e) => {
+                drop(rows);
+                return Err(not_text_on(conn, e, table, id, row).await);
+            }
+        };
+        let raw: Option<Vec<u8>> = held.try_get(2)?;
         (read, to) = (read.saturating_add(1), row);
-        let txid = txid.to_ascii_lowercase();
         let Some(raw) = raw.filter(|raw| !raw.is_empty() && !txid.is_empty()) else {
             continue;
         };
