@@ -1,6 +1,7 @@
 //! A transaction that has no txid yet, as an unsigned action has none, over
 //! the storage client: whether its txid comes as this crate's store writes it,
-//! empty, null or absent, the client answers what the store itself answers.
+//! empty, null or absent, the client answers what the store itself answers. Of
+//! a transaction's own row an empty txid stays an empty text, and a sync stores it.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
 use bsv_rs::primitives::PrivateKey;
@@ -255,9 +256,9 @@ async fn the_rows_of_outputs_are_the_stores_own_in_each_form() {
 }
 
 #[tokio::test]
-async fn a_sync_chunk_is_the_stores_own_in_each_form() {
+async fn a_sync_chunk_is_the_stores_own_but_for_a_transactions_empty_txid() {
     let scene = Scene::new().await;
-    let local = scene.store.get_sync_chunk(scene.sync_args()).await.unwrap();
+    let mut local = scene.store.get_sync_chunk(scene.sync_args()).await.unwrap();
     let of = |chunk: &SyncChunk| {
         let actions = chunk.transactions.iter().flatten();
         let outputs = chunk.outputs.iter().flatten();
@@ -270,10 +271,43 @@ async fn a_sync_chunk_is_the_stores_own_in_each_form() {
     assert_eq!(actions, [None, Some(named.clone()), None]);
     assert_eq!(outputs, [String::new(), named, String::new()]);
     let mut wrong = Vec::new();
-    for form in [Own, Empty, Null, Absent] {
+    for form in [Own, Null, Absent, Empty] {
+        if form == Empty {
+            // A transaction's empty txid stays the empty text it is.
+            for action in local.transactions.iter_mut().flatten() {
+                action.txid.get_or_insert_default();
+            }
+        }
         let (_server, client) = scene.client(form).await;
         let far = client.get_sync_chunk(scene.sync_args()).await;
         wrong.extend(differs(format!("{form:?}"), &local, far));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_synced_transaction_whose_txid_is_empty_is_stored_with_the_empty_text() {
+    let scene = Scene::new().await;
+    let (_server, client) = scene.client(Empty).await;
+    let chunk = client.get_sync_chunk(scene.sync_args()).await.unwrap();
+
+    let store = StorageSqlx::in_memory().await.unwrap();
+    store.migrate("synced", &"03".repeat(33)).await.unwrap();
+    store.make_available().await.unwrap();
+    let identity = &scene.auth.identity_key;
+    store.find_or_insert_user(identity).await.unwrap();
+    let synced = store.process_sync_chunk(scene.sync_args(), chunk).await;
+    synced.unwrap();
+
+    let held: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT reference, txid FROM transactions ORDER BY reference")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    let row = |reference: &str, txid: &str| (reference.to_string(), Some(txid.to_string()));
+    let named = format!("{:064}", 7);
+    assert_eq!(
+        held,
+        [row("ref-1", ""), row("ref-2", &named), row("ref-3", "")]
+    );
 }

@@ -300,11 +300,15 @@ async fn transactions_accept_reference_beef_and_keep_legacy_name() {
 }
 
 #[tokio::test]
-async fn a_transaction_that_names_no_txid_has_none() {
-    for row in [json!({"txid": ""}), json!({"txid": null}), json!({})] {
+async fn a_transactions_empty_txid_stays_empty_and_a_null_or_absent_one_is_none() {
+    for (row, txid) in [
+        (json!({"txid": ""}), Some("")),
+        (json!({"txid": null}), None),
+        (json!({}), None),
+    ] {
         let (_server, mock, client) = reply(json!([row])).await;
         let found = client.find_transactions(FindTransactionsArgs::default());
-        assert_eq!(found.await.unwrap()[0].txid, None, "{row}");
+        assert_eq!(found.await.unwrap()[0].txid.as_deref(), txid, "{row}");
         mock.assert_async().await;
     }
 }

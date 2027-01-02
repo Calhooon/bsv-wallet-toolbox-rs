@@ -11,7 +11,7 @@
     client is answered the rows a local store answers for the same call.
   - Refused with `ValidationError`, by its name: a filter the store does not
     find by, and a filter that an earlier client of this crate sends outside
-    `partial`. Without it the answer would be more rows than were asked for.
+    `partial`.
   - Hosts: read `params[1]` of `findCertificatesAuth`, `findOutputBaskets` and
     `findOutputsAuth`, and `params[0]` of `findProvenTxReqs` and
     `findTransactions`, with them. The form of the wire does not change.

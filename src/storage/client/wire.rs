@@ -77,9 +77,10 @@ fn entity_to_wire(value: &mut Value, kind: &str) {
     }
 }
 
-/// The txid of a row whose transaction has none yet, as an unsigned action
-/// has: where it is empty, null or absent it is read as `none`, which is what
-/// a store of this crate answers in its place.
+/// The txid of a listed action or of an output whose transaction has none yet,
+/// as an unsigned one has: where it is empty, null or absent it is read as
+/// `none`, which is what a store of this crate answers in its place. A
+/// transaction's own row is not read by this: a sync stores its txid as it came.
 fn txid_not_there(row: &mut Value, none: Value) {
     if let Some(row) = row.as_object_mut() {
         let txid = row.get("txid");
@@ -92,11 +93,7 @@ fn txid_not_there(row: &mut Value, none: Value) {
 fn entity_from_wire(value: &mut Value, kind: &str) {
     // Other entity aliases already live on the shared Rust types.
     match kind {
-        "transactions" => {
-            alias(value, "inputBEEF", "inputBeef");
-            txid_not_there(value, Value::Null);
-        }
-        "provenTxReqs" => alias(value, "inputBEEF", "inputBeef"),
+        "transactions" | "provenTxReqs" => alias(value, "inputBEEF", "inputBeef"),
         "outputs" => {
             alias(value, "type", "outputType");
             txid_not_there(value, "".into());

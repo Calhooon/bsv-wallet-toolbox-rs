@@ -99,10 +99,11 @@ older storage wire and need an upgrade`. These are whole answers: one without
 outputs (no such basket, no such tag, a balance or another sum), and a
 locking script of no bytes.
 An action with no txid yet, an unsigned one, is no such lack. Where its txid is
-empty, null or absent the client reads 64 zeros in `listActions`, an empty text in
-an output's row (`findOutputsAuth`, `getSyncChunk`) and none in a transaction's row
-(`findTransactions`, `getSyncChunk`): what a store of this crate answers there, and
-the form it sends. `tests/list_actions_no_txid_tests.rs`.
+empty, null or absent the client reads 64 zeros in `listActions` and an empty text in
+an output's row (`findOutputsAuth`, `getSyncChunk`): what a store of this crate
+answers there, and the form it sends. In a transaction's row (`findTransactions`,
+`getSyncChunk`) null and absent are none and an empty text stays an empty text,
+which a sync stores as it came. `tests/list_actions_no_txid_tests.rs`.
 A store of this crate answers a locking script whole, whatever its length: one
 longer than its `max_output_script` (10,000 bytes by default) is not kept in the
 output's row and is read back from the transaction's bytes. Where those bytes do
