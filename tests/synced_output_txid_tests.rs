@@ -2,8 +2,8 @@
 //! it was signed answers each of its outputs, once it is, as the first store
 //! does: the row's `txid`, `listOutputs` alone, with locking scripts and with
 //! entire transactions; and made the active store it spends them. A row with no
-//! `txid` beside a transaction that has one is read with the transaction's, and
-//! takes it at the next sync.
+//! `txid` beside a transaction that has one takes the transaction's at the next
+//! sync that brings either, and, once a store, at its opening.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -173,6 +173,44 @@ async fn unname(store: &StorageSqlx, txid: &str, held: Option<&str>) {
     assert_eq!(rows.rows_affected(), 3);
 }
 
+/// The `monitor_state` key of the mark an opening leaves once it looked at every
+/// output.
+const MARK: &str = "outputs_named";
+
+async fn marked(store: &StorageSqlx) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?)")
+        .bind(MARK)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+/// The store opened as one that no opening has marked; marked after it.
+async fn first_opening(store: &StorageSqlx) {
+    sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+        .bind(MARK)
+        .execute(store.writer())
+        .await
+        .unwrap();
+    store.make_available().await.unwrap();
+    assert!(marked(store).await);
+}
+
+/// Every output's row whole, but for its `txid`.
+async fn beside_the_txid(store: &StorageSqlx) -> Vec<String> {
+    let columns = "SELECT group_concat('quote(' || name || ')', ' || '' '' || ') \
+                   FROM pragma_table_info('outputs') WHERE name <> 'txid'";
+    let columns: String = sqlx::query_scalar(columns)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let rows = format!("SELECT {columns} FROM outputs ORDER BY output_id");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
+}
+
 /// The `txid` of each output's row of the action `txid`, an absent one empty.
 async fn txids_of_rows(store: &StorageSqlx, txid: &str) -> Vec<String> {
     sqlx::query_scalar(
@@ -328,14 +366,104 @@ async fn an_action_signed_between_two_chunks_is_answered_alike() {
     }
 }
 
-/// (c) before a sync: a backup that holds the rows with no txid answers the
-/// outpoint by their transaction.
+/// (c) before a sync: a store that holds the rows with no txid names them at its
+/// first opening, and nothing else of any row changes.
 #[tokio::test]
-async fn a_held_row_with_no_txid_is_read_with_its_transactions() {
+async fn a_held_row_with_no_txid_takes_it_at_the_first_opening() {
     for held in [Some(""), None] {
         let (pair, txid) = Pair::holding(held).await;
-        let differ = pair.listings(&txid).await;
+        let before = beside_the_txid(&pair.backup).await;
+        first_opening(&pair.backup).await;
+        let differ = pair.differ(&txid).await;
         assert_eq!(differ, Vec::<String>::new(), "{held:?}");
+        assert_eq!(beside_the_txid(&pair.backup).await, before);
+    }
+}
+
+/// An opening writes no row that names a txid, whichever it names, nor one
+/// whose transaction has none.
+#[tokio::test]
+async fn an_opening_names_no_other_row() {
+    let pair = Pair::new().await;
+    let signed = pair.made().await;
+    let txid = pair.signed(signed).await;
+    pair.made().await;
+    let store = &pair.first;
+    let another = "ab".repeat(32);
+    let set = "UPDATE outputs SET txid = CASE vout WHEN 0 THEN ? WHEN 1 THEN '' ELSE txid END \
+               WHERE txid = ?";
+    let set = sqlx::query(set).bind(&another).bind(&txid);
+    assert_eq!(
+        set.execute(store.writer()).await.unwrap().rows_affected(),
+        3
+    );
+    first_opening(store).await;
+    let rows = txids_of_rows(store, &txid).await;
+    assert_eq!(rows, [another, txid.clone(), txid]);
+    let unsigned = "SELECT COUNT(*) FROM outputs o JOIN transactions t USING (transaction_id) \
+                    WHERE t.txid IS NULL AND o.txid IS NULL";
+    let unsigned = sqlx::query_scalar::<_, i64>(unsigned).fetch_one(store.pool());
+    assert_eq!(unsigned.await.unwrap(), 3);
+}
+
+/// The outputs are looked at once a store: an opening after the mark leaves
+/// such a row, and `index_inputs_again` looks at all of them again.
+#[tokio::test]
+async fn a_marked_store_is_not_looked_at_again_until_it_is_asked_to_be() {
+    let (pair, txid) = Pair::holding(Some("")).await;
+    first_opening(&pair.backup).await;
+    unname(&pair.backup, &txid, Some("")).await;
+    pair.backup.make_available().await.unwrap();
+    assert_eq!(txids_of_rows(&pair.backup, &txid).await, [""; 3]);
+    pair.backup.index_inputs_again().await.unwrap();
+    assert_eq!(pair.differ(&txid).await, Vec::<String>::new());
+}
+
+/// Beside another process that holds the write lock: where every output is
+/// named the store opens at once and writes nothing, and the next opening
+/// marks it; where one is not, the opening waits for the writer and names it.
+#[tokio::test]
+async fn an_opening_beside_a_held_write_lock_waits_only_where_a_row_is_to_be_named() {
+    let folder = tempfile::tempdir().unwrap();
+    let (pair, txid) = Pair::holding(None).await;
+    for (from, unnamed) in [(&pair.first, false), (&pair.backup, true)] {
+        let path = folder.path().join(format!("{unnamed}.sqlite"));
+        let path = path.to_str().unwrap();
+        sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+            .bind(MARK)
+            .execute(from.writer())
+            .await
+            .unwrap();
+        // `mode`: else the copy of a store in memory is in memory too.
+        sqlx::query("VACUUM INTO ?")
+            .bind(format!("file:{path}?mode=rwc"))
+            .execute(from.writer())
+            .await
+            .unwrap();
+        let store = StorageSqlx::open(path).await.unwrap();
+        let url = format!("sqlite:{path}");
+        let other = sqlx::SqlitePool::connect(&url);
+        let mut other = other.await.unwrap().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let held = std::time::Duration::from_millis(1500);
+        let began = std::time::Instant::now();
+        let let_go = async {
+            tokio::time::sleep(held).await;
+            sqlx::query("ROLLBACK").execute(&mut *other).await.unwrap();
+        };
+        let opening = async {
+            store.make_available().await.unwrap();
+            began.elapsed()
+        };
+        let ((), took) = tokio::join!(let_go, opening);
+        assert_eq!(took >= held, unnamed, "{took:?}");
+        assert_eq!(marked(&store).await, unnamed);
+        store.make_available().await.unwrap();
+        assert!(marked(&store).await);
+        assert_eq!(txids_of_rows(&store, &txid).await, vec![txid.clone(); 3]);
     }
 }
 
@@ -413,9 +541,9 @@ async fn a_backup_made_active_spends_the_coins_of_an_action_signed_after_it_was_
 }
 
 /// (d) The same of one that was made the active store holding such rows, which
-/// no sync has brought anything since.
+/// no sync has brought anything since, once it is opened.
 #[tokio::test]
-async fn an_active_store_that_holds_rows_with_no_txid_spends_their_coins() {
+async fn an_active_store_that_held_rows_with_no_txid_spends_their_coins_once_opened() {
     for held in [Some(""), None] {
         let (pair, txid) = Pair::holding(None).await;
         pair.manager.set_active(&"2".repeat(64)).await.unwrap();
@@ -428,15 +556,18 @@ async fn an_active_store_that_holds_rows_with_no_txid_spends_their_coins() {
         .execute(pair.backup.writer())
         .await
         .unwrap();
+        first_opening(&pair.backup).await;
         spends(pair, &txid).await;
     }
 }
 
-/// The other calls that name such a coin by its outpoint find it.
+/// The other calls that name such a coin by its outpoint find it after the first
+/// opening.
 #[tokio::test]
-async fn a_held_row_with_no_txid_is_found_by_its_outpoint() {
+async fn a_held_row_with_no_txid_is_found_by_its_outpoint_once_opened() {
     let (pair, txid) = Pair::holding(Some("")).await;
     let store = &pair.backup;
+    first_opening(store).await;
     let (user, _) = store.find_or_insert_user(&pair.identity()).await.unwrap();
     let auth = bsv_wallet_toolbox_rs::AuthId::with_user_id(pair.identity(), user.user_id);
 
@@ -465,14 +596,9 @@ async fn a_held_row_with_no_txid_is_found_by_its_outpoint() {
     assert_eq!(store.relinquish_output(&auth, args).await.unwrap(), 1);
 }
 
-/// Whichever row is the newer, a row that names a txid keeps it; and one a
-/// chunk brings with none is stored with its transaction's.
-#[tokio::test]
-async fn a_rows_txid_goes_by_neither_stamp() {
-    let pair = Pair::new().await;
-    let reference = pair.made().await;
-    let txid = pair.signed(reference).await;
-    let args = RequestSyncChunkArgs {
+/// What asks for everything in one chunk.
+fn whole_chunk(pair: &Pair) -> RequestSyncChunkArgs {
+    RequestSyncChunkArgs {
         from_storage_identity_key: pair.first.storage_identity_key().to_string(),
         to_storage_identity_key: pair.backup.storage_identity_key().to_string(),
         identity_key: pair.identity(),
@@ -486,7 +612,57 @@ async fn a_rows_txid_goes_by_neither_stamp() {
                 offset: 0,
             })
             .collect(),
-    };
+    }
+}
+
+/// A chunk that brings the signed transaction without its outputs names the
+/// rows that are here, and one that brings the outputs without it names them
+/// too.
+#[tokio::test]
+async fn either_of_an_action_and_its_outputs_names_the_rows_that_are_here() {
+    for outputs_come in [false, true] {
+        let pair = Pair::new().await;
+        let reference = pair.made().await;
+        pair.sync().await;
+        let txid = pair.signed(reference).await;
+        if outputs_come {
+            pair.sync().await;
+            unname(&pair.backup, &txid, None).await;
+        }
+        let args = whole_chunk(&pair);
+        let mut chunk = pair.first.get_sync_chunk(args.clone()).await.unwrap();
+        if outputs_come {
+            chunk.transactions = None;
+        } else {
+            chunk.outputs = None;
+        }
+        let done = pair.backup.process_sync_chunk(args, chunk).await;
+        done.unwrap();
+        let rows = txids_of_rows(&pair.backup, &txid).await;
+        assert_eq!(rows, vec![txid; 3], "the outputs come: {outputs_come}");
+    }
+}
+
+/// An output whose row names no txid in the store that sends it, and whose
+/// transaction came a chunk before, is stored with its transaction's.
+#[tokio::test]
+async fn a_new_row_sent_with_no_txid_is_stored_with_its_transactions() {
+    let pair = Pair::new().await;
+    let reference = pair.made().await;
+    let txid = pair.signed(reference).await;
+    unname(&pair.first, &txid, None).await;
+    row_by_row(&pair, None).await;
+    assert_eq!(txids_of_rows(&pair.backup, &txid).await, vec![txid; 3]);
+}
+
+/// Whichever row is the newer, a row that names a txid keeps it; and one a
+/// chunk brings with none is stored with its transaction's.
+#[tokio::test]
+async fn a_rows_txid_goes_by_neither_stamp() {
+    let pair = Pair::new().await;
+    let reference = pair.made().await;
+    let txid = pair.signed(reference).await;
+    let args = whole_chunk(&pair);
     let want = vec![txid.clone(); 3];
     let another = "ab".repeat(32);
     for (brought, older) in [
