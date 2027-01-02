@@ -636,9 +636,9 @@ async fn a_payment_another_is_built_on() {
     let silent = says("ArcadeV2", &c, "503", Holding::NotKnown);
     post(&s.store, vec![silent]).await;
     let row = "beside a child posted with no answer";
-    s.reads(row, &p, "unclear", SentMay::Wait, built_on()).await;
-    let held = held_by(&["Arcade"]);
-    s.reads("the child", &c, "unclear", SentMay::Wait, held)
+    let held = || held_by(&["Arcade"]);
+    s.reads(row, &p, "unclear", SentMay::Wait, held()).await;
+    s.reads("the child", &c, "unclear", SentMay::Wait, held())
         .await;
 
     let (s, p, c, _) = parent_and_child(QUEUED).await;
