@@ -15,7 +15,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `storage_sqlx/mod.rs` | StorageSqlx, shared pools and settings, pragmas, writer discipline |
 | `storage_sqlx/reader.rs`, `storage_sqlx/writer.rs`, `storage_sqlx/monitor.rs` | One implementation per storage trait, delegating to the entity modules |
 | `storage_sqlx/users.rs`, `storage_sqlx/settings.rs`, `storage_sqlx/sync_state.rs` | User records, storage configuration, and synchronization state. `users.rs`' `user_id_of(auth)` is the one place an `AuthId`'s number is read: every door that takes an `AuthId` calls it, never `auth.user_id` (witness `tests/auth_number_tests.rs`, one case a door) |
-| `storage_sqlx/outputs.rs`, `storage_sqlx/output_selection.rs`, `storage_sqlx/list_outputs.rs` | Output queries, allocation, and wallet output listing. AN OUTPUT'S TXID is read by `output_txid!` (`stored_rows.rs`): its row's, or its transaction's where the row has none (#1001); `listOutputs` asks it (`txid_of_output`) for such a row alone, so no other pays. A new read of an outpoint asks it, never `o.txid`. Witness `tests/synced_output_txid_tests.rs` |
+| `storage_sqlx/outputs.rs`, `storage_sqlx/output_selection.rs`, `storage_sqlx/list_outputs.rs` | Output queries, allocation, and wallet output listing |
 | `storage_sqlx/baskets.rs`, `storage_sqlx/labels.rs`, `storage_sqlx/tags.rs` | Output baskets and transaction/output labels |
 | `storage_sqlx/transactions.rs` | Wallet action listing, `find_transactions`, raw transaction reads, and abandoned actions |
 | `storage_sqlx/certificates.rs` | Certificate queries, fields, atomic insertion, and relinquishing |
@@ -581,9 +581,7 @@ write the reference `mergeExisting` columns (`output_description`, `spent_by`,
 `spending_description` among them) and no others: `transaction_id` (the match
 key), `satoshis`, `derivation_prefix`, `derivation_suffix` and `sequence_number`
 stay as stored (#276, #298); an incoming null clears a written value. Equal or older rows keep the existing
-values. `txid` goes by neither stamp (#1001, `upsert_output`): a row that names
-one keeps it, and one that names none, as a row synced before its action was
-signed, takes its transaction's, else the chunk's row's, its stamp unmoved. `spent_by`, like the parent transaction,
+values. `spent_by`, like the parent transaction,
 uses the session's transaction ID map, including transactions from earlier
 chunks; an unmapped spender becomes null, matching the reference merge.
 The witness module is `sync_output_tests.rs`; the complete wire column list and

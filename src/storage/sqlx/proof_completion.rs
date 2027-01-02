@@ -322,13 +322,11 @@ pub(crate) async fn losers_of(conn: &mut SqliteConnection, txid: &str) -> Result
     };
     let mut losers: Vec<String> = Vec::new();
     for (source_txid, vout) in super::internalize_action::extract_input_outpoints(&tx) {
-        let found: Vec<String> = sqlx::query_scalar(concat!(
+        let found: Vec<String> = sqlx::query_scalar(
             "SELECT t.txid FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by \
-                 WHERE lower(",
-            super::stored_rows::output_txid!(),
-            ") = lower(?) AND o.vout = ? AND t.txid <> ? \
-                   AND t.status NOT IN ('failed', 'completed')"
-        ))
+             WHERE lower(o.txid) = lower(?) AND o.vout = ? AND t.txid <> ? \
+               AND t.status NOT IN ('failed', 'completed')",
+        )
         .bind(&source_txid)
         .bind(i64::from(vout))
         .bind(txid)

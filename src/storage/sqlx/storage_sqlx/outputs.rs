@@ -5,9 +5,7 @@ use super::{
 };
 use crate::storage::sqlx::amounts::{NotAmounts, IS_COIN};
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows::{
-    counted, flag, output_txid, read_row, readable, script_figure, OUTPUT_TXID,
-};
+use crate::storage::sqlx::stored_rows::{counted, flag, read_row, readable, script_figure};
 use crate::storage::sqlx::sync::entity_names;
 
 impl StorageSqlx {
@@ -29,10 +27,7 @@ impl StorageSqlx {
         );
         for (given, condition) in [
             (args.basket_id.is_some(), " AND o.basket_id = ?"),
-            (
-                args.txid.is_some(),
-                concat!(" AND ", output_txid!(), " = ?"),
-            ),
+            (args.txid.is_some(), " AND o.txid = ?"),
             (args.vout.is_some(), " AND o.vout = ?"),
             (args.base.since.is_some(), " AND o.updated_at > ?"),
         ] {
@@ -70,7 +65,7 @@ impl StorageSqlx {
         };
         let mut sql = format!(
             r#"
-            SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, {OUTPUT_TXID} AS txid, o.vout,
+            SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, o.txid, o.vout,
                    o.satoshis, o.locking_script, o.script_length, o.script_offset,
                    o.type, o.provided_by, o.purpose, o.output_description, o.spent_by,
                    o.sequence_number, o.spending_description, o.spendable, o.change,
@@ -132,21 +127,6 @@ impl StorageSqlx {
         Ok(Some(output))
     }
 
-    /// The txid of the output, by [`output_txid!`]; `None` while neither its
-    /// row nor its transaction's names one.
-    pub(super) async fn txid_of_output(&self, output_id: i64) -> Result<Option<String>> {
-        let txid: Option<String> = sqlx::query_scalar(concat!(
-            "SELECT NULLIF(",
-            output_txid!(),
-            ", '') FROM outputs o WHERE o.output_id = ?"
-        ))
-        .bind(output_id)
-        .fetch_optional(&self.reader)
-        .await?
-        .flatten();
-        Ok(txid)
-    }
-
     /// Keep nullable columns intact for stored-input validation before mapping.
     pub(crate) async fn find_output_row_by_outpoint(
         &self,
@@ -154,17 +134,17 @@ impl StorageSqlx {
         txid: &str,
         vout: u32,
     ) -> Result<Option<sqlx::sqlite::SqliteRow>> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let row = sqlx::query(
             r#"
-            SELECT output_id, user_id, transaction_id, basket_id, {OUTPUT_TXID} AS txid, vout,
+            SELECT output_id, user_id, transaction_id, basket_id, txid, vout,
                    satoshis, locking_script, script_length, script_offset,
                    type, provided_by, purpose, output_description, spent_by, sequence_number,
                    spending_description, spendable, change, derivation_prefix, derivation_suffix,
                    sender_identity_key, custom_instructions, created_at, updated_at
-            FROM outputs o
-            WHERE user_id = ? AND {OUTPUT_TXID} = ? AND vout = ?
+            FROM outputs
+            WHERE user_id = ? AND txid = ? AND vout = ?
             "#,
-        )))
+        )
         .bind(user_id)
         .bind(txid)
         .bind(i64::from(vout))
@@ -190,13 +170,13 @@ impl StorageSqlx {
         let vout = i64::from(args.output.vout);
 
         // Remove from basket by setting basket_id to NULL
-        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let result = sqlx::query(
             r#"
-            UPDATE outputs AS o
+            UPDATE outputs
             SET basket_id = NULL, updated_at = ?
-            WHERE user_id = ? AND {OUTPUT_TXID} = ? AND vout = ?
+            WHERE user_id = ? AND txid = ? AND vout = ?
             "#,
-        )))
+        )
         .bind(now)
         .bind(user_id)
         .bind(&txid)

@@ -19,7 +19,7 @@ use super::kept_script::{KeptScript, KeptScripts};
 use super::left_out;
 use super::recovery_records::record_posted_of_proof_on;
 use super::storage_sqlx::output_from_row;
-use super::stored_rows::{self, get, read_row, read_rows, whole, OUTPUT_TXID};
+use super::stored_rows::{self, get, read_row, read_rows, whole};
 use super::unread_bytes::{bytes_of_on, bytes_of_row_on};
 use super::StorageSqlx;
 
@@ -1425,7 +1425,7 @@ async fn fetch_outputs_for_sync(
     let mut sql = format!(
         r#"
         SELECT output_id, user_id, transaction_id,
-               IIF({basket}, basket_id, NULL) AS basket_id, {OUTPUT_TXID} AS txid, vout,
+               IIF({basket}, basket_id, NULL) AS basket_id, txid, vout,
                satoshis, locking_script, script_length, script_offset, type, provided_by, purpose, spendable, change,
                derivation_prefix, derivation_suffix, sender_identity_key, custom_instructions,
                output_description,

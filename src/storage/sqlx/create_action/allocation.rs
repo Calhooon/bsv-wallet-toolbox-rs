@@ -14,7 +14,7 @@ use crate::storage::sqlx::contested_change::{
 };
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
-use crate::storage::sqlx::stored_rows::{self, fits, get, output_txid};
+use crate::storage::sqlx::stored_rows::{self, fits, get};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
@@ -501,12 +501,8 @@ pub(super) async fn allocate_change_input_by(
 }
 
 /// What [`take_coin`] reads of a coin `o`, beside whether it is `received`.
-pub(super) const COIN_COLUMNS: &str = concat!(
-    "o.output_id, o.satoshis, ",
-    output_txid!(),
-    " AS txid, o.vout, o.locking_script, \
-     o.derivation_prefix, o.derivation_suffix, o.sender_identity_key"
-);
+pub(super) const COIN_COLUMNS: &str = "o.output_id, o.satoshis, o.txid, o.vout, o.locking_script, \
+     o.derivation_prefix, o.derivation_suffix, o.sender_identity_key";
 
 /// The coins of the user and the basket bound first that the action's rule
 /// offers and nothing spends.

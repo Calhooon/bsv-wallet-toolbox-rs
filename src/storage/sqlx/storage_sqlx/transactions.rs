@@ -10,9 +10,7 @@ use crate::storage::sqlx::internalize_action::{
 };
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
-use crate::storage::sqlx::stored_rows::{
-    counted, flag, get, output_txid, readable, whole, Unreadable,
-};
+use crate::storage::sqlx::stored_rows::{counted, flag, get, readable, whole, Unreadable};
 use crate::storage::sqlx::unread_bytes::{bytes_of_on, bytes_of_row_on};
 use crate::storage::traits::Paged;
 use crate::wallet::internalize_args::validate_label;
@@ -488,12 +486,13 @@ impl StorageSqlx {
                 // Inputs are outputs from other transactions spent by this
                 // transaction, in the unpaged finder's order (:73-76): no
                 // ORDER BY there, so the rows come by output id.
-                let inputs_sql = concat!(
-                    "SELECT o.output_id, ",
-                    output_txid!(),
-                    " AS txid, o.vout, o.satoshis, o.locking_script, o.output_description \
-                     FROM outputs o WHERE o.spent_by = ? ORDER BY o.output_id ASC"
-                );
+                let inputs_sql = r#"
+                    SELECT o.output_id, o.txid, o.vout, o.satoshis, o.locking_script,
+                           o.output_description
+                    FROM outputs o
+                    WHERE o.spent_by = ?
+                    ORDER BY o.output_id ASC
+                "#;
                 let input_rows = sqlx::query(inputs_sql)
                     .bind(transaction_id)
                     .fetch_all(&self.reader)

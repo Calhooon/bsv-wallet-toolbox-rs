@@ -73,7 +73,7 @@ use super::spends::{who_spends, Line, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use super::word_scope::{word_evidence_on, WordEvidence};
 use crate::error::{Error, Result};
-use crate::storage::sqlx::stored_rows::{fits, get, output_txid, vout, Unreadable};
+use crate::storage::sqlx::stored_rows::{fits, get, vout, Unreadable};
 
 /// A transaction this store holds that spends the outpoint, read from its
 /// bytes.
@@ -179,13 +179,12 @@ pub(crate) async fn stored_spenders_of_output(
 
     // A spender recorded on any row of the outpoint (another user's row of
     // it included), standing and not already read from its bytes.
-    let recorded = sqlx::query(concat!(
+    let recorded = sqlx::query(
         "SELECT DISTINCT t.transaction_id, t.txid, t.status FROM outputs o \
-             JOIN transactions t ON t.transaction_id = o.spent_by \
-             WHERE ",
-        output_txid!(),
-        " = ? AND o.vout = ? ORDER BY t.transaction_id"
-    ))
+         JOIN transactions t ON t.transaction_id = o.spent_by \
+         WHERE o.txid = ? AND o.vout = ? \
+         ORDER BY t.transaction_id",
+    )
     .bind(txid)
     .bind(i64::from(vout))
     .fetch_all(&mut *conn)
@@ -613,12 +612,8 @@ pub(crate) async fn record_withheld_of(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let closed: Vec<i64> = sqlx::query_scalar(
-        concat!(
-            "SELECT o.output_id FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
-             WHERE ",
-            output_txid!(),
-            " = ? AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed'"
-        ),
+        "SELECT o.output_id FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.txid = ? AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed'",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
@@ -633,16 +628,12 @@ async fn record_withheld_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     sqlx::query(
-        concat!(
-            "INSERT INTO monitor_events (event, details, created_at, updated_at) \
-             SELECT ?1, says, ?2, ?2 FROM (SELECT o.output_id, \
-                 'outputId=' || o.output_id || ' ' || COALESCE(",
-            output_txid!(),
-            ", '') || '.' || o.vout AS says \
-               FROM outputs o WHERE o.output_id IN (SELECT value FROM json_each(?3))) \
-             WHERE NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event = ?1 AND e.details = says) \
-             ORDER BY output_id"
-        ),
+        "INSERT INTO monitor_events (event, details, created_at, updated_at) \
+         SELECT ?1, 'outputId=' || o.output_id || ' ' || COALESCE(o.txid, '') || '.' || o.vout, ?2, ?2 \
+         FROM outputs o WHERE o.output_id IN (SELECT value FROM json_each(?3)) \
+           AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event = ?1 \
+                           AND e.details = 'outputId=' || o.output_id || ' ' || COALESCE(o.txid, '') || '.' || o.vout) \
+         ORDER BY o.output_id",
     )
     .bind(WITHHELD_EVENT)
     .bind(now)

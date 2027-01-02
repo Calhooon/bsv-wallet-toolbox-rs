@@ -6,7 +6,7 @@ use super::StorageSqlx;
 use crate::error::Result;
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::storage_sqlx::RAW_TX_REQ_STATUSES;
-use crate::storage::sqlx::stored_rows::{get, output_txid};
+use crate::storage::sqlx::stored_rows::get;
 use crate::storage::sqlx::unread_bytes::bytes_of_on;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, BeefTx, MerklePath};
@@ -32,12 +32,8 @@ impl PreparedReviews {
         let mut conn = storage.pool().acquire().await?;
         for input in inputs {
             let competing: Option<String> = sqlx::query_scalar(
-                concat!(
-                    "SELECT t.txid FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by \
-                     WHERE o.user_id = ? AND ",
-                    output_txid!(),
-                    " = ? AND o.vout = ? AND t.txid <> ''"
-                ),
+                "SELECT t.txid FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by
+                 WHERE o.user_id = ? AND o.txid = ? AND o.vout = ? AND t.txid <> ''",
             )
             .bind(user_id)
             .bind(input.outpoint.txid.to_string())
