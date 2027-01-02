@@ -44,7 +44,7 @@ impl Blocks {
     }
 
     /// `blocks` new blocks, the task run at each: how often each block read
-    /// the status of each of `txids`.
+    /// the status of each of `txids`. None of them posts anything.
     pub async fn reads<const N: usize>(
         &mut self,
         blocks: usize,
@@ -61,6 +61,7 @@ impl Blocks {
             let ran = self.task.run().await.unwrap();
             assert!(ran.errors.is_empty(), "{:?}", ran.errors);
             let calls = self.services.call_history();
+            assert!(calls.iter().all(|c| c.method != "post_beef"), "a post");
             for (txid, read) in txids.iter().zip(&mut reads) {
                 let asked = calls
                     .iter()

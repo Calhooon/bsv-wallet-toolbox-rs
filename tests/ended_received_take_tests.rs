@@ -1,7 +1,10 @@
 //! A TAKE HEARD OF A RECEIVED PAYMENT THAT HAS ENDED (#992, one row of
 //! #1008): a payment ended three ways, and the words that say it was taken
-//! after all, each told of each; what the store then holds of it, and how
-//! often the Monitor's proof task reads its status over twelve blocks.
+//! after all, each told of each. A node's word brings it back whole; a
+//! broadcaster's receipt, or a success that names nobody, changes nothing; nor
+//! does any word where a checked proof has beaten it. What the store then holds
+//! of it, how often the Monitor's proof task reads its status over twelve
+//! blocks, and what is posted.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_word.rs"]
@@ -11,7 +14,10 @@ mod proof_blocks;
 #[path = "common/received_rival.rs"]
 mod rival;
 
+use std::sync::Arc;
+
 use bsv_rs::wallet::WalletInterface;
+use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::{
@@ -44,13 +50,19 @@ enum Word {
     Of(TakenBy),
     /// A broadcaster pushes that a node has it.
     Pushed,
+    /// A status source has it, asked by the unfail pass.
+    Unfail,
+    /// A status source has it, asked ahead of a host's retire.
+    Retire,
 }
 
-const WORDS: [Word; 4] = [
-    Word::OfNobody,
-    Word::Of(TakenBy::Broadcaster),
+/// Short of a node's word.
+const SHORT: [Word; 2] = [Word::OfNobody, Word::Of(TakenBy::Broadcaster)];
+const OF_A_NODE: [Word; 4] = [
     Word::Of(TakenBy::Node),
     Word::Pushed,
+    Word::Unfail,
+    Word::Retire,
 ];
 
 /// A received payment that ended by `end`: its row `failed`, its request
@@ -100,6 +112,14 @@ async fn ended_asking(end: End, least: ReceivedTake) -> World {
     w
 }
 
+/// From here on the status sources say `status` of the payment, and a
+/// broadcaster refuses it.
+fn sources_say(w: &World, status: &str) -> Arc<MockWalletServices> {
+    let said = Arc::new(services(&w.paid, &[Post::Refuses], &[status]));
+    w.store().set_services(said.clone());
+    said
+}
+
 impl Word {
     async fn told(self, w: &World) {
         let (store, txid) = (w.store(), w.paid.txid.as_str());
@@ -118,6 +138,16 @@ impl Word {
                 let told = store.mark_transaction_seen_on_network_by(txid, "a service");
                 told.await.unwrap();
             }
+            Self::Unfail => {
+                sources_say(w, "known");
+                w.after(10_000).await;
+                store.un_fail().await.unwrap();
+            }
+            Self::Retire => {
+                let known = services(&w.paid, &[Post::Refuses], &["known"]);
+                let told = store.retire_undeliverable_txid(&known, txid, "invalid");
+                told.await.unwrap();
+            }
         }
     }
 }
@@ -130,10 +160,12 @@ async fn standing(w: &World) -> String {
     format!("{row} {request}; {state:?} on {word:?}, balance {balance}, listed {listed}")
 }
 
-/// What the store holds of a payment ended by `end` once it heard `word`, and
-/// the status reads of it at each of twelve blocks, where a source knows it.
+/// What the store holds of a payment ended by `end` once it heard `word`, the
+/// status reads of it at each of twelve blocks, where a source knows it, and
+/// the posts of it then and at a send pass a week later.
 async fn heard(end: End, word: Word) -> String {
     let w = ended(end).await;
+    let before = w.posts();
     word.told(&w).await;
     let stands = standing(&w).await;
     let txid = &w.paid.txid;
@@ -141,7 +173,11 @@ async fn heard(end: End, word: Word) -> String {
         .reads(12, [txid])
         .await;
     let reads: String = reads.iter().map(usize::to_string).collect();
-    format!("{end:?}, {word:?}: {stands}; read {reads}")
+    let later = sources_say(&w, "unknown");
+    w.after(10_000).await;
+    w.pass().await;
+    let posts = w.posts() - before + later.call_count("post_beef");
+    format!("{end:?}, {word:?}: {stands}; read {reads}, posted {posts}")
 }
 
 /// Each end by each word.
@@ -149,30 +185,36 @@ async fn heard(end: End, word: Word) -> String {
 async fn what_a_take_heard_after_the_end_of_a_received_payment_leaves() {
     let mut told = Vec::new();
     for end in ENDS {
-        for word in WORDS {
+        for word in SHORT.into_iter().chain(OF_A_NODE) {
             told.push(heard(end, word).await);
         }
     }
     assert_eq!(told, TOLD, "{told:#?}");
 }
 
-/// Taken on a node's word, held on any other, and off the schedule where a
-/// proof has beaten it; the balance there is the rival's. A held one is taken
-/// at the first block, by the source that knows it, and read at six more; one
-/// whose broadcaster pushes is read at none.
-const TOLD: [&str; 12] = [
-    "ByTheCount, OfNobody: sending unsent; Held on NoBroadcaster, balance 0, listed 0; read 111111100000",
-    "ByTheCount, Of(Broadcaster): sending unsent; Held on Broadcaster, balance 0, listed 0; read 111111100000",
-    "ByTheCount, Of(Node): unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000",
-    "ByTheCount, Pushed: unproven unmined; Taken on Node, balance 4500, listed 1; read 000000000000",
-    "PostFailed, OfNobody: sending unsent; Held on NoBroadcaster, balance 0, listed 0; read 111111100000",
-    "PostFailed, Of(Broadcaster): sending unsent; Held on Broadcaster, balance 0, listed 0; read 111111100000",
-    "PostFailed, Of(Node): unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000",
-    "PostFailed, Pushed: unproven unmined; Taken on Node, balance 4500, listed 1; read 000000000000",
-    "Beaten, OfNobody: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
-    "Beaten, Of(Broadcaster): failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
-    "Beaten, Of(Node): failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
-    "Beaten, Pushed: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000",
+/// Back whole on a node's word, and ended as it was on any other or where a
+/// proof has beaten it: read at no block there, and posted in no case. The
+/// balance beside a beaten one is the rival's. One whose broadcaster pushes is
+/// read at no block.
+const TOLD: [&str; 18] = [
+    "ByTheCount, OfNobody: failed invalid; Ended on NoBroadcaster, balance 0, listed 0; read 000000000000, posted 0",
+    "ByTheCount, Of(Broadcaster): failed invalid; Ended on NoBroadcaster, balance 0, listed 0; read 000000000000, posted 0",
+    "ByTheCount, Of(Node): unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000, posted 0",
+    "ByTheCount, Pushed: unproven unmined; Taken on Node, balance 4500, listed 1; read 000000000000, posted 0",
+    "ByTheCount, Unfail: unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000, posted 0",
+    "ByTheCount, Retire: unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000, posted 0",
+    "PostFailed, OfNobody: failed invalid; Ended on NoBroadcaster, balance 0, listed 0; read 000000000000, posted 0",
+    "PostFailed, Of(Broadcaster): failed invalid; Ended on NoBroadcaster, balance 0, listed 0; read 000000000000, posted 0",
+    "PostFailed, Of(Node): unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000, posted 0",
+    "PostFailed, Pushed: unproven unmined; Taken on Node, balance 4500, listed 1; read 000000000000, posted 0",
+    "PostFailed, Unfail: unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000, posted 0",
+    "PostFailed, Retire: unproven unmined; Taken on Node, balance 4500, listed 1; read 111111000000, posted 0",
+    "Beaten, OfNobody: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000, posted 0",
+    "Beaten, Of(Broadcaster): failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000, posted 0",
+    "Beaten, Of(Node): failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000, posted 0",
+    "Beaten, Pushed: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000, posted 0",
+    "Beaten, Unfail: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000, posted 0",
+    "Beaten, Retire: failed doubleSpend; Ended on NoBroadcaster, balance 500, listed 1; read 000000000000, posted 0",
 ];
 
 async fn sql(w: &World, statement: &'static str) {
@@ -243,12 +285,12 @@ async fn what_a_take_leaves_of_a_payment_held_in_both_directions() {
     assert_eq!(told, IN_BOTH, "{told:#?}");
 }
 
-/// The wallet's own row comes back where no coin is still spent by it, else the
-/// received one: the output is counted once.
+/// The wallet's own row comes back on any take where no coin is still spent by
+/// it, else the received one on a node's word: the output is counted once.
 const IN_BOTH: [&str; 4] = [
     "locked false, OfNobody: own unproven, received failed, unmined; balance 4500, listed 1",
     "locked false, Pushed: own unproven, received failed, unmined; balance 4500, listed 1",
-    "locked true, OfNobody: own failed, received sending, unsent; balance 0, listed 0",
+    "locked true, OfNobody: own failed, received failed, invalid; balance 0, listed 0",
     "locked true, Pushed: own failed, received unproven, unmined; balance 4500, listed 1",
 ];
 
@@ -275,13 +317,13 @@ async fn whole(w: &World) -> String {
 }
 
 /// At each least word a store takes a payment on: one that ended and then
-/// heard `word` stands as the same payment that heard it while it was first
-/// held, and its end is off the record.
+/// heard a node's word stands as the same payment that heard it while it was
+/// first held, and its end is off the record.
 #[tokio::test]
-async fn an_ended_payment_stands_on_a_word_as_one_first_presented_with_it() {
+async fn an_ended_payment_stands_on_a_nodes_word_as_one_first_presented_with_it() {
     use ReceivedTake::{CheckedProof, Node, NodeCounted};
     for least in [Node, NodeCounted, CheckedProof] {
-        for word in WORDS {
+        for word in [Word::Of(TakenBy::Node), Word::Pushed] {
             let first = World::asking(&[Post::Refuses], &["unknown"], least).await;
             first.presented().await;
             word.told(&first).await;
@@ -324,23 +366,46 @@ async fn last_note(w: &World) -> String {
     read.fetch_one(w.store().pool()).await.unwrap()
 }
 
+/// Short of a node's word nothing changes, whatever word the store takes a
+/// payment on: the word is a note on the request.
+#[tokio::test]
+async fn a_word_short_of_a_nodes_is_a_note_on_an_ended_payment() {
+    use ReceivedTake::{CheckedProof, Node, NodeCounted};
+    for least in [Node, NodeCounted, CheckedProof] {
+        for end in [End::ByTheCount, End::PostFailed] {
+            for word in SHORT {
+                let w = ended_asking(end, least).await;
+                let before = rows(&w).await;
+                word.told(&w).await;
+                assert_eq!(rows(&w).await, before, "{least:?} {end:?} {word:?}");
+                assert_eq!(last_note(&w).await, "takeNotCounted", "{least:?} {end:?}");
+            }
+        }
+    }
+}
+
+/// An ended payment, and then the checked proof of another that spends its
+/// coin, not as deep yet as the store asks.
+async fn ended_then_beaten_above_the_depth() -> World {
+    let w = ended(End::ByTheCount).await;
+    let q = other_of(&w);
+    headers_of(&w, &q).await;
+    let gate = w.store().set_max_acceptable_proof_height(Q_HEIGHT - 1);
+    gate.await.unwrap();
+    let answer = w.wallet.internalize_action(q.mined, Some(ORIGIN)).await;
+    assert_eq!(common::answer_word(answer, "the rival"), "accepted");
+    w
+}
+
 /// A checked proof of another that spends its coin stands, as deep as the
 /// store asks or not yet: a word is a note on the payment's request.
 #[tokio::test]
 async fn a_take_of_an_ended_payment_a_checked_proof_has_beaten_is_a_note() {
     for deep in [true, false] {
-        for word in WORDS {
-            let w = if deep {
-                ended(End::Beaten).await
-            } else {
-                let w = ended(End::ByTheCount).await;
-                let q = other_of(&w);
-                headers_of(&w, &q).await;
-                let gate = w.store().set_max_acceptable_proof_height(Q_HEIGHT - 1);
-                gate.await.unwrap();
-                let answer = w.wallet.internalize_action(q.mined, Some(ORIGIN)).await;
-                assert_eq!(common::answer_word(answer, "the rival"), "accepted");
-                w
+        for word in [SHORT[0], SHORT[1], Word::Of(TakenBy::Node), Word::Pushed] {
+            let w = match deep {
+                true => ended(End::Beaten).await,
+                false => ended_then_beaten_above_the_depth().await,
             };
             let before = rows(&w).await;
             word.told(&w).await;
@@ -352,6 +417,19 @@ async fn a_take_of_an_ended_payment_a_checked_proof_has_beaten_is_a_note() {
             );
         }
     }
+}
+
+/// So is a status source's, asked by the unfail pass, where the proof is not as
+/// deep yet: the payment is in no balance, and the pass asks again in its turn.
+#[tokio::test]
+async fn unfail_leaves_a_payment_beaten_above_the_depth_ended() {
+    let w = ended_then_beaten_above_the_depth().await;
+    Word::Unfail.told(&w).await;
+    assert_eq!(
+        standing(&w).await,
+        format!("failed invalid; Ended on NoBroadcaster, balance {Q_WORTH}, listed 1")
+    );
+    assert_eq!(last_note(&w).await, "takeNotCounted");
 }
 
 /// Another payment to the wallet spends the same coin, and a node was heard to
@@ -381,31 +459,6 @@ async fn an_ended_payment_that_comes_back_beside_another_of_its_coin_is_not_coun
     );
 }
 
-/// Held again on a word that no node stands behind, a payment whose eight
-/// offers were made is offered no more: it ends again where every source says
-/// it is absent, and is taken where one has it.
-#[tokio::test]
-async fn one_held_again_is_posted_no_more_and_ends_or_is_taken() {
-    for known in [false, true] {
-        let w = ended(End::ByTheCount).await;
-        let posts = w.posts();
-        Word::OfNobody.told(&w).await;
-        let status = if known { "known" } else { "unknown" };
-        let answers = std::sync::Arc::new(services(&w.paid, &[Post::Refuses], &[status]));
-        w.store().set_services(answers.clone());
-        w.after(10_000).await;
-        w.pass().await;
-        let words = w.words().await;
-        let expected = if known {
-            ("unproven", "unmined")
-        } else {
-            ("failed", "invalid")
-        };
-        assert_eq!((words.0.as_str(), words.1.as_str()), expected);
-        assert_eq!((w.posts(), answers.call_count("post_beef")), (posts, 0));
-    }
-}
-
 /// A push brings it back also where its request is gone, as a purge may leave
 /// it, or already waits beside the ended row, as an earlier version left it.
 #[tokio::test]
@@ -423,6 +476,51 @@ async fn a_push_brings_an_ended_payment_back_whatever_its_request() {
             format!("unproven unmined; Taken on Node, balance {WORTH}, listed 1"),
             "{left}"
         );
+    }
+}
+
+/// A request that waits for a proof beside the ended row, as an earlier version
+/// left it on each kind of word: the first proof pass asks the status sources
+/// once, and the payment comes back where one has it, else the request ends and
+/// is read no more.
+#[tokio::test]
+async fn a_request_left_waiting_beside_the_ended_row_is_settled_by_the_first_proof_pass() {
+    for left in [None, Some("accepted"), Some("seen")] {
+        for status in ["known", "unknown", "no answer"] {
+            let w = ended(End::ByTheCount).await;
+            sql(
+                &w,
+                "UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?",
+            )
+            .await;
+            if let Some(word) = left {
+                let heard = "INSERT OR REPLACE INTO broadcast_seen (txid, provider, status) \
+                             VALUES (?, 'a service', ?)";
+                let heard = sqlx::query(heard).bind(&w.paid.txid).bind(word);
+                heard.execute(w.store().writer()).await.unwrap();
+            }
+            let said = sources_say(&w, status);
+            w.store().synchronize_transaction_statuses().await.unwrap();
+            let cell = format!("{left:?}, {status}");
+            assert_eq!(said.call_count("post_beef"), 0, "{cell}");
+            if status == "known" {
+                let stands = format!("unproven unmined; Taken on Node, balance {WORTH}, listed 1");
+                assert_eq!(standing(&w).await, stands, "{cell}");
+                continue;
+            }
+            assert_eq!(said.call_count("get_status_for_txids"), 1, "{cell}");
+            assert_eq!(
+                w.words().await,
+                ("failed".into(), "invalid".into()),
+                "{cell}"
+            );
+            assert_eq!(last_note(&w).await, "endedWithItsTransaction", "{cell}");
+            let txid = &w.paid.txid;
+            let [reads] = Blocks::over(w.store(), Q_HEIGHT, &[txid])
+                .reads(12, [txid])
+                .await;
+            assert_eq!(reads, [0; 12], "{cell}");
+        }
     }
 }
 

@@ -12,12 +12,14 @@
 //! the request's history (`takenAfterAbort`); an input another action
 //! spent meanwhile stays with that action. A `failed` that is not a
 //! release on no evidence (a competitor's checked proof, the retire path's
-//! `failed` with its inputs locked) is not recovered by a take. A received
-//! payment that has ended comes back on a take with its request
-//! (`ended_received_take_tests.rs`).
+//! `failed` with its inputs locked) is not recovered by a take. Nor is a
+//! received transaction by a broadcaster's receipt of its bytes, which leaves
+//! its request `invalid`; a node's word, a status source's among them, brings
+//! it back with its request (`ended_received_take_tests.rs`).
 //!
 //! The matrix: the take's writer (send-waiting with the abort landing during its post, the
-//! retire path's status source, the unfail task, the wallet's own post) by
+//! retire path's status source, the unfail task, the wallet's own post, answered
+//! by a node's word and by a broadcaster's receipt) by
 //! the row's cause and its inputs (the abort with every input free, with
 //! one spent meanwhile by another action, with one spent by an action
 //! that is itself proven; a `failed` on a competitor's checked proof; the
@@ -93,9 +95,10 @@ fn judge(act: Act, cause: Cause, got: &Reading) -> Option<String> {
                 && !got.taken_after_abort
         }
         // Ended, it is not posted by the send-waiting pass, which so hears no
-        // take of it; each other writer's take brings it back.
+        // take of it; a broadcaster's receipt brings nothing back; a node's
+        // word, by each other writer, does.
         Cause::Received => {
-            let lifted = act != Act::SendWaiting;
+            let lifted = !matches!(act, Act::SendWaiting | Act::OwnReceipt);
             let request = if lifted { "unmined" } else { "invalid" };
             got.row.as_deref() == Some(if lifted { "unproven" } else { "failed" })
                 && got.request.as_deref() == Some(request)
@@ -150,6 +153,11 @@ async fn a_take_heard_by_unfail_after_the_hosts_abort_recovers_it() {
 #[tokio::test]
 async fn a_take_of_the_wallets_own_post_after_the_hosts_abort_recovers_it() {
     matrix(Act::OwnPost).await;
+}
+
+#[tokio::test]
+async fn a_receipt_of_the_wallets_own_post_after_the_hosts_abort_recovers_it() {
+    matrix(Act::OwnReceipt).await;
 }
 
 /// The recovered action reads `unproven` to the host, and a second take
