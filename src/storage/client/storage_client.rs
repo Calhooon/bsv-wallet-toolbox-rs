@@ -751,11 +751,10 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         auth: &AuthId,
         args: FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
-        self.rpc_call(
-            "findCertificatesAuth",
-            vec![Self::to_value(auth)?, Self::to_value(&args)?],
-        )
-        .await
+        let params = vec![Self::to_value(auth)?, Self::to_value(&args)?];
+        let answer: Value = self.rpc_call("findCertificatesAuth", params).await?;
+        super::wire::found_certificates(answer, args.include_fields == Some(true))
+            .map_err(|e| Error::StorageError(format!("Failed to deserialize result: {}", e)))
     }
 
     async fn find_output_baskets(
