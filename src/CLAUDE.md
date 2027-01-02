@@ -240,7 +240,7 @@ The `Error` enum in `error.rs` organizes errors by category:
 |----------|----------|-------------|
 | Storage | `StorageNotAvailable`, `StorageError`, `DatabaseError`, `MigrationError`, `NotFound`, `Duplicate` | Database and storage operations |
 | Authentication | `AuthenticationRequired`, `InvalidIdentityKey`, `UserNotFound`, `AccessDenied` | User authentication |
-| Service | `ServiceError`, `NetworkError`, `BroadcastFailed`, `NoServicesAvailable` | External service calls |
+| Service | `ServiceError`, `RetireUnsettled` (a retire whose alive check was not settled: ask again), `NetworkError`, `BroadcastFailed`, `NoServicesAvailable` | External service calls |
 | Transaction | `TransactionError`, `InvalidTransactionStatus`, `InsufficientFunds` | Transaction processing |
 | Validation | `ValidationError`, `TransactionRefused`, `InvalidArgument`, `InvalidOperation` | Input validation and operation errors |
 | Sync | `SyncError`, `SyncConflict`, `SharedStore` (a store holds one wallet), `LockTimeout` | Multi-storage synchronization and lock acquisition |

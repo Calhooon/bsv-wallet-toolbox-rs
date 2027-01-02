@@ -493,6 +493,10 @@ impl StorageSqlx {
     /// answer (the root's alive check still runs, and whether the source's
     /// word could be applied is judged, so a dry run never proposes retiring
     /// a live transaction, nor calls one alive that a real run would leave).
+    /// Where no status source answers for the root, or a node holds it as an
+    /// orphan, nothing is retired and the answer is
+    /// [`crate::Error::RetireUnsettled`]; where one holds it and no header
+    /// service answers for a stored competitor, [`PoisonOutcome::Held`].
     pub async fn retire_poisoned_chain(
         &self,
         services: &dyn WalletServices,
@@ -531,7 +535,8 @@ impl StorageSqlx {
     /// checked proof stands against it, or could not be read against the
     /// chain, or the store holds no bytes of one given up); no word is
     /// recorded then, and the request's history says why. Retires nothing,
-    /// whatever the answer (#1027); an error where the source could not look.
+    /// whatever the answer (#1027); [`crate::Error::RetireUnsettled`] where the
+    /// source could not look.
     pub async fn raise_if_held(&self, services: &dyn WalletServices, txid: &str) -> Result<bool> {
         Ok(self.held_by_a_source(services, txid, true).await? == SourceWord::Holds)
     }
