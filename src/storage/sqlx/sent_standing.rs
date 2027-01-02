@@ -206,7 +206,11 @@ async fn ended_on(
         None => (None, None, None),
     };
     let ended = SentEnd {
-        cause: shown_cause(cause),
+        cause: match cause {
+            // These are of a received payment.
+            EndCause::NobodyTookIt | EndCause::PostFailed => SentEndCause::NotKnown,
+            cause => shown_cause(cause),
+        },
         rival,
         over,
         at,
@@ -215,7 +219,8 @@ async fn ended_on(
     Ok((SentState::Ended(ended), may, because))
 }
 
-fn shown_cause(cause: EndCause) -> SentEndCause {
+/// The cause as a host reads it.
+pub(super) fn shown_cause(cause: EndCause) -> SentEndCause {
     match cause {
         EndCause::AbortedByUser => SentEndCause::AbortedByUser,
         EndCause::AgedOut => SentEndCause::AgedOut,
@@ -225,10 +230,9 @@ fn shown_cause(cause: EndCause) -> SentEndCause {
         EndCause::Refused => SentEndCause::Refused,
         EndCause::RequestInvalid => SentEndCause::RequestInvalid,
         EndCause::BuiltOnEnded => SentEndCause::BuiltOnEnded,
-        // The first two are of a received payment.
-        EndCause::NobodyTookIt | EndCause::PostFailed | EndCause::NotKnown => {
-            SentEndCause::NotKnown
-        }
+        EndCause::NobodyTookIt => SentEndCause::NobodyTookIt,
+        EndCause::PostFailed => SentEndCause::PostFailed,
+        EndCause::NotKnown => SentEndCause::NotKnown,
     }
 }
 

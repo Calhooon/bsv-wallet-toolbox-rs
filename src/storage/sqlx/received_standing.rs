@@ -3,7 +3,8 @@
 //! `received_rule.rs`' answer, asked in the same statement. The change the
 //! store withholds (`contested_change.rs`) is read ahead of it, as a listing
 //! has it. Beside each payment is the wallet's own change that waits for it, by
-//! the walk the rule itself makes. They read only.
+//! the walk the rule itself makes. They read only. Of one that ended,
+//! `end_record.rs`' record says why: a further statement, made for no other.
 //!
 //! The bound values are written `+?`: SQLite plans `= ?` by the value bound
 //! and compiles the statement again at every call, which here costs more than
@@ -19,13 +20,16 @@ use super::held_receipts::{checked_proof_condition, node_condition, take_of, REC
 use super::received_rule::{
     keeps_change_waiting, own_change_built_on_received, spend_columns, spends_of, waits_on,
 };
+use super::recovery_reads::{end_of, EndRecord};
+use super::sent_standing::shown_cause;
 use super::storage_sqlx::{listed_coin, Withheld};
 use super::stored_rows::{fits, get, Unreadable};
 use crate::storage::{
-    ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait, ReceivedWord,
-    WaitingChange,
+    ReceivedEnd, ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait,
+    ReceivedWord, WaitingChange,
 };
 use crate::Result;
+use bsv_rs::transaction::Txid;
 
 /// What [`standing_of`] reads of a received row `t`; `withheld` are the
 /// transactions the store holds back.
@@ -101,7 +105,20 @@ fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
         plain,
         named,
         sending: get::<&str>(row, "status")? == "sending",
+        end: None,
     })
+}
+
+/// How it ended, as a host reads it.
+fn end_shown(end: &EndRecord) -> ReceivedEnd {
+    let txid = |text: &String| Txid::from_hex(text).ok();
+    let rival = end.rival.as_ref();
+    ReceivedEnd {
+        cause: shown_cause(end.cause),
+        rival: rival.and_then(|(by, height)| Some((txid(by)?, *height))),
+        over: end.over.as_ref().and_then(txid),
+        at: end.at,
+    }
 }
 
 /// Where the user's received payment `txid` stands; `None` where the user
@@ -118,12 +135,25 @@ pub(super) async fn standing_on(
          ORDER BY t.status = 'failed', t.transaction_id DESC LIMIT 1",
         columns(&withheld.makers)
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .bind(txid)
-        .fetch_optional(&mut *conn)
-        .await?;
-    row.as_ref().map(standing_of).transpose()
+    loop {
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(user_id)
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut standing = standing_of(&row)?;
+        if standing.state == ReceivedState::Ended {
+            let Some(end) = end_of(conn, get(&row, "transaction_id")?).await? else {
+                // Brought back between the two statements: where it stands now.
+                continue;
+            };
+            standing.end = Some(end_shown(&end));
+        }
+        return Ok(Some(standing));
+    }
 }
 
 /// The user's received payments that have not ended, the oldest first. The
