@@ -233,7 +233,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `is_available()` | Check if storage is initialized |
 | `get_settings()` | Get cached settings (OnceLock fallback to default) |
 | `get_services()` | Get WalletServices instance (error if not set) |
-| `find_certificates()` | Query certificates by certifier/type |
+| `find_certificates()` | Query certificates by certifier/type; with `include_fields` true each has its fields, one more statement for the page, and one with a field that cannot be read is left out whole |
 | `find_output_baskets()` | Query output baskets by name |
 | `find_outputs()` | Query outputs with filters |
 | `find_proven_tx_reqs()` | Query proof requests by status, the stored word read and bound through the one map (`request_words.rs`, shared with the sync's read and write) |

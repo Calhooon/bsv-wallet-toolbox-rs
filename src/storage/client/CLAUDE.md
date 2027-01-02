@@ -229,7 +229,7 @@ The client calls these remote methods via `rpc_call()`:
 | `migrate` | Writer | Run database migrations |
 | `destroy` | Writer | Delete all user data |
 | `findOrInsertUser` | Writer | Find/create user by identity key |
-| `findCertificatesAuth` | Reader | Query certificates |
+| `findCertificatesAuth` | Reader | Query certificates, each with the `fields` the answer carries |
 | `findOutputBaskets` | Reader | Query output baskets |
 | `findOutputsAuth` | Reader | Query transaction outputs |
 | `findProvenTxReqs` | Reader | Query proven tx requests |
