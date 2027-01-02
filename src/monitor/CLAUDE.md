@@ -411,7 +411,7 @@ Polls for new blockchain block headers.
 
 #### CheckNoSendsTask
 
-Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be mined externally).
+Retrieves proofs for 'nosend' transactions (carried by no post of this wallet, but may be mined externally; one a post carried whole reads `sending` and is the send-waiting pass's).
 
 | Property | Value |
 |----------|-------|
