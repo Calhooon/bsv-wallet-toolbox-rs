@@ -11,16 +11,19 @@ use bsv_wallet_toolbox_rs::storage::client::{
     read_find_certificates_args, read_find_output_baskets_args, read_find_outputs_args,
     read_find_proven_tx_reqs_args, read_find_transactions_args, StorageClient,
 };
-use bsv_wallet_toolbox_rs::storage::entities::{ProvenTxReqStatus, TransactionStatus};
+use bsv_wallet_toolbox_rs::storage::entities::{
+    ProvenTxReqStatus, TableCertificate, TableCertificateField, TransactionStatus,
+};
 use bsv_wallet_toolbox_rs::storage::{
     FindCertificatesArgs, FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs,
     FindSincePagedArgs, FindTransactionsArgs, Paged,
 };
 use bsv_wallet_toolbox_rs::{
-    AuthId, Result, StorageSqlx, WalletStorageReader, WalletStorageWriter,
+    AuthId, Result, StorageSqlx, WalletStorageManager, WalletStorageReader, WalletStorageWriter,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// The transactions' statuses, by id from 1.
 const STATUSES: [TransactionStatus; 9] = [
@@ -412,6 +415,98 @@ async fn certificates_are_the_ones_the_filter_asks_for() {
         );
     }
     scene.over();
+}
+
+/// A certificate with two fields, by `include_fields` true, false and absent,
+/// over the store, a manager over it and the client: each answers the
+/// certificate's own columns. `TableCertificate` has no place for a field;
+/// the store's `find_certificate_fields` reads them.
+#[tokio::test]
+async fn a_found_certificate_is_its_own_columns_whatever_include_fields_says() {
+    let scene = Scene::new().await;
+    let certificate = TableCertificate {
+        certificate_id: 0,
+        user_id: 1,
+        cert_type: "with fields".into(),
+        serial_number: "serial 6".into(),
+        certifier: "certifier".into(),
+        subject: "subject".into(),
+        verifier: None,
+        revocation_outpoint: "outpoint".into(),
+        signature: "signature".into(),
+        created_at: written(6),
+        updated_at: written(6),
+    };
+    let field = |name: &str| TableCertificateField {
+        certificate_field_id: 0,
+        certificate_id: 0,
+        user_id: 1,
+        field_name: name.into(),
+        field_value: format!("value of {name}"),
+        master_key: format!("key of {name}"),
+        created_at: written(6),
+        updated_at: written(6),
+    };
+    let fields = vec![field("email"), field("name")];
+    let id = scene
+        .store
+        .insert_certificate_with_fields(&scene.auth, certificate, fields)
+        .await
+        .unwrap();
+    let held = scene.store.find_certificate_fields(id).await.unwrap();
+    let held: Vec<_> = held
+        .iter()
+        .map(|f| (&*f.field_name, &*f.field_value, &*f.master_key))
+        .collect();
+    let email = ("email", "value of email", "key of email");
+    let name = ("name", "value of name", "key of name");
+    assert_eq!(held, [email, name], "the fields the store holds");
+
+    let active = Arc::new(scene.store.clone());
+    let manager = WalletStorageManager::new(scene.auth.identity_key.clone(), Some(active), None);
+    manager.make_available().await.unwrap();
+
+    let mut columns = [
+        "certificateId",
+        "userId",
+        "certType",
+        "serialNumber",
+        "certifier",
+        "subject",
+        "verifier",
+        "revocationOutpoint",
+        "signature",
+        "createdAt",
+        "updatedAt",
+    ];
+    columns.sort_unstable();
+    for include_fields in [Some(true), Some(false), None] {
+        let args = FindCertificatesArgs {
+            types: Some(vec!["with fields".into()]),
+            include_fields,
+            ..Default::default()
+        };
+        let auth = &scene.auth;
+        let local = scene.store.find_certificates(auth, args.clone()).await;
+        let managed = manager.find_certificates(auth, args.clone()).await;
+        let far = scene.client.find_certificates(auth, args).await;
+        let local = serde_json::to_value(local.unwrap()).unwrap();
+        println!("includeFields {include_fields:?}: {local}");
+        assert_eq!(local.as_array().unwrap().len(), 1, "{include_fields:?}");
+        assert_eq!(local[0]["certificateId"], id, "{include_fields:?}");
+        let mut answered: Vec<&str> = local[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        answered.sort_unstable();
+        assert_eq!(answered, columns, "{include_fields:?}");
+        for (over, found) in [("the manager", managed), ("the client", far)] {
+            let found = serde_json::to_value(found.unwrap()).unwrap();
+            assert_eq!(found, local, "{include_fields:?} over {over}");
+        }
+    }
 }
 
 #[tokio::test]
