@@ -4,7 +4,7 @@ use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{record_received_rule, MANAGED_CHANGE_CLAUSE};
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::received_rule::{Named, ReceivedRule, RECEIVED_BELOW_PROOF};
-use crate::storage::sqlx::stored_rows::get;
+use crate::storage::sqlx::stored_rows::{get, OUTPUT_TXID};
 
 /// The public allocator's signature names no received rule (R1 (d)), so it
 /// is read as the create door reads an action that names none (#304).
@@ -59,7 +59,7 @@ impl StorageSqlx {
             let (received, received_last) = (rule.offered_clause(), rule.received_last());
             let base_query = format!(
                 r#"
-            SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, o.txid, o.vout,
+            SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, {OUTPUT_TXID} AS txid, o.vout,
                    o.satoshis, o.locking_script, o.script_length, o.script_offset,
                    o.type, o.provided_by, o.purpose, o.output_description, o.sequence_number,
                    o.spending_description, o.change, o.derivation_prefix, o.derivation_suffix,

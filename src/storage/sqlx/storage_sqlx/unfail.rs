@@ -7,7 +7,9 @@ use crate::error::Error;
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::services::GetMerklePathResult;
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt, readable, Unreadable};
+use crate::storage::sqlx::stored_rows::{
+    self, get, one_more_attempt, output_txid, readable, Unreadable,
+};
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -332,11 +334,13 @@ impl StorageSqlx {
                 self.drop_withheld(*event_id).await?;
                 continue;
             };
-            let row = sqlx::query(
-                "SELECT o.output_id, o.txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
+            let row = sqlx::query(concat!(
+                "SELECT o.output_id, ",
+                output_txid!(),
+                " AS txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
                  FROM outputs o LEFT JOIN transactions t ON t.transaction_id = o.transaction_id \
-                 WHERE o.output_id = ?",
-            )
+                 WHERE o.output_id = ?"
+            ))
             .bind(output_id)
             .fetch_optional(self.pool())
             .await?;

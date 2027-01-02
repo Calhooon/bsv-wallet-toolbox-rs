@@ -12,7 +12,7 @@ use crate::storage::sqlx::contested_change::{WithheldOnce, WITHHELD};
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::received_rule::ReceivedRule;
-use crate::storage::sqlx::stored_rows::{self, get};
+use crate::storage::sqlx::stored_rows::{self, get, OUTPUT_TXID};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 
@@ -100,7 +100,7 @@ impl NamedCoin<'_> {
         let received = rule.offered_clause();
         format!(
             r"
-            SELECT o.output_id, o.transaction_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
+            SELECT o.output_id, o.transaction_id, o.user_id, o.satoshis, {OUTPUT_TXID} AS txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
                    t.is_outgoing = 0 AS received,
