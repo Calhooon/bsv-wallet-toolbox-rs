@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 /// The input a request names.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Named {
+pub(super) enum Named {
     Nothing,
     /// A coin the store holds, whose source is unproven.
     Stored,
@@ -33,7 +33,7 @@ enum Named {
 
 /// What the caller says it knows.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Known {
+pub(super) enum Known {
     Nothing,
     Foreign,
     Proven,
@@ -43,7 +43,7 @@ enum Known {
 
 /// Who answers the wallet.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Over {
+pub(super) enum Over {
     /// This crate's store in the process.
     Own,
     /// A server of this crate.
@@ -57,13 +57,13 @@ enum Over {
 const SERVERS: [Over; 3] = [Over::ThisCrate, Over::Reference, Over::NoAncestry];
 
 #[derive(Clone, Copy, Debug)]
-struct Ask {
-    named: Named,
-    known: Known,
-    txid_only: bool,
-    now: bool,
-    no_send: bool,
-    with: bool,
+pub(super) struct Ask {
+    pub(super) named: Named,
+    pub(super) known: Known,
+    pub(super) txid_only: bool,
+    pub(super) now: bool,
+    pub(super) no_send: bool,
+    pub(super) with: bool,
 }
 
 /// Every combination of the options, `named` given.
@@ -107,7 +107,7 @@ fn only_what_is_needed(draft: &mut Value) {
     draft["inputBeef"] = json!(beef.to_binary().unwrap());
 }
 
-async fn scene(over: Over) -> Remote {
+pub(super) async fn scene(over: Over) -> Remote {
     let root = PrivateKey::from_bytes(&[7; 32]).unwrap();
     let scene = named_input_scene_of(wallet_of(root, Some([5; 32])).await).await;
     let services = MockWalletServices::builder().post_beef_success().build();
@@ -120,7 +120,7 @@ async fn scene(over: Over) -> Remote {
     remote
 }
 
-async fn request(remote: &Remote, ask: Ask) -> CreateActionArgs {
+pub(super) async fn request(remote: &Remote, ask: Ask) -> CreateActionArgs {
     let mut args = payment(150_000);
     let pool = remote.scene.wallet.storage().pool();
     let source = remote.scene.input.source_txid.clone();
@@ -168,15 +168,15 @@ async fn request(remote: &Remote, ask: Ask) -> CreateActionArgs {
 }
 
 /// What a caller is answered and what the broadcaster is given.
-struct Made {
+pub(super) struct Made {
     /// Every field of the answers of both steps, or the refusal.
-    answers: Vec<Value>,
+    pub(super) answers: Vec<Value>,
     /// The action's txid, where it was signed.
-    txid: Option<Txid>,
-    posts: Vec<Vec<u8>>,
+    pub(super) txid: Option<Txid>,
+    pub(super) posts: Vec<Vec<u8>>,
 }
 
-async fn made_by<S>(
+pub(super) async fn made_by<S>(
     remote: &Remote,
     wallet: &Wallet<S, MockWalletServices>,
     args: CreateActionArgs,
@@ -242,7 +242,7 @@ async fn made(over: Over, ask: Ask) -> Made {
 
 /// The ancestors of `txid` that a BEEF needs, up to the proven ones, and
 /// does not hold whole.
-fn lacks(beef: &Beef, txid: Txid) -> Vec<Txid> {
+pub(super) fn lacks(beef: &Beef, txid: Txid) -> Vec<Txid> {
     let (mut lacking, mut next, mut seen) = (Vec::new(), vec![txid], Vec::new());
     while let Some(txid) = next.pop() {
         if seen.contains(&txid) {
@@ -335,14 +335,11 @@ fn differ(far: &Made, own: &Made) -> String {
 
 /// Under every option and over every server the action is posted whole and
 /// the caller is answered what this crate's own store answers, field for
-/// field and byte for byte. That store's own deferred action is posted whole
-/// too, whatever its caller asked back.
+/// field and byte for byte.
 async fn whole_and_as_over_the_own_store(named: Named) {
     for ask in asks(named) {
         let own = made(Over::Own, ask).await;
-        if !ask.now || named == Named::Later {
-            posted_whole(&own, Over::Own, ask);
-        }
+        posted_whole(&own, Over::Own, ask);
         for over in SERVERS {
             let far = made(over, ask).await;
             posted_whole(&far, over, ask);
