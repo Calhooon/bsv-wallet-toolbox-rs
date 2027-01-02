@@ -108,8 +108,8 @@ pub struct ReceivedEnd {
     /// record.
     pub cause: SentEndCause,
     /// The transaction whose checked proof spends a coin of it, or of the
-    /// payment it is built on, and that proof's height: the money went
-    /// elsewhere.
+    /// payment it is built on, and that proof's height, where the proof stood
+    /// when it ended: the money went elsewhere.
     #[serde(with = "rival_text")]
     pub rival: Option<(Txid, Option<u32>)>,
     /// The payment it was built on, which ended first.

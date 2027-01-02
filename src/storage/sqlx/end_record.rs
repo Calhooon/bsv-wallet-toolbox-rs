@@ -14,6 +14,10 @@
 //!   what a sync carries, but for an abort's mark ([`name_aborts_on`]): the
 //!   cause is else what this store knows at that write ([`name_by_store_on`]).
 //!
+//! WHAT IS NAMED IS TRUE AT THAT WRITE: a rival, only where its proof is checked
+//! and stands (`standing_rival`); a payment another is built on, only where it is
+//! over (`over_failed::ended_among`), no row of it and no proof keeping it.
+//!
 //! WRITTEN in the write that ends the payment, for each row that write turns
 //! `failed` (`ended_line::end_rows_on`, and a sync's, which writes the status
 //! it carries); CLEARED in each write that brings one back
@@ -343,7 +347,7 @@ async fn rival_at(conn: &mut SqliteConnection, output_id: i64, not: i64) -> Resu
 }
 
 /// Writes `ends`, each with the services' last words of it, and with its rival
-/// and the height of that one's proof while the proof stands ([`standing`]):
+/// and the height of that one's proof while the proof stands ([`standing_rival`]):
 /// the one it names, else the one on record that beat it (`beaten`).
 async fn write_on(conn: &mut SqliteConnection, ends: &[End<'_>], now: DateTime<Utc>) -> Result<()> {
     if ends.is_empty() {
@@ -386,11 +390,11 @@ async fn write_on(conn: &mut SqliteConnection, ends: &[End<'_>], now: DateTime<U
 /// The rival `txid_expr` where its proof was checked and stands at this write
 /// (`beaten::proof_checked`), else none: no end is recorded as lost to a
 /// transaction whose block has left the chain.
-fn standing(txid_expr: &str) -> String {
+fn standing_rival(txid_expr: &str) -> String {
     format!("iif({}, {txid_expr}, NULL)", proof_checked(txid_expr))
 }
 
-/// The height at which the proof of `rival`, one that stands ([`standing`]),
+/// The height at which the proof of `rival`, one that stands ([`standing_rival`]),
 /// was checked.
 const CHECKED_HEIGHT: &str = "(SELECT c.height FROM proof_root_checks c WHERE c.txid = rival \
     AND typeof(c.height) = 'integer' AND c.height BETWEEN 0 AND 4294967295)";
@@ -414,7 +418,7 @@ fn write_sql() -> String {
           ended = 1, ended_from = excluded.ended_from, end_cause = excluded.end_cause, \
           end_detail = excluded.end_detail, ended_by_txid = excluded.ended_by_txid, \
           ended_height = excluded.ended_height, ended_at = excluded.ended_at",
-        standing("value ->> 4"),
+        standing_rival("value ->> 4"),
         proof_checked("b.other_txid")
     )
 }
@@ -585,8 +589,8 @@ pub(super) async fn name_by_store_on(
                  FROM (SELECT COALESCE({}, {}) AS rival)), \
                end_detail = json_patch(end_detail, json_object('over', ?4, 'because', ?5)) \
              WHERE transaction_id = ?1",
-            standing("?3"),
-            standing("ended_by_txid")
+            standing_rival("?3"),
+            standing_rival("ended_by_txid")
         )))
         .bind(id)
         .bind(cause.word())
