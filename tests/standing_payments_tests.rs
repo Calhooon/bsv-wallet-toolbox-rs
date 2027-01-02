@@ -12,6 +12,8 @@
 
 #[path = "common/received_spend.rs"]
 mod common;
+#[path = "common/proof_blocks.rs"]
+mod proof_blocks;
 #[path = "common/standing.rs"]
 mod standing;
 
@@ -22,14 +24,13 @@ use std::time::Duration;
 use bsv_rs::primitives::{to_base64, PrivateKey};
 use bsv_rs::transaction::Transaction;
 use bsv_rs::wallet::*;
-use bsv_wallet_toolbox_rs::monitor::tasks::CheckForProofsTask;
-use bsv_wallet_toolbox_rs::monitor::MonitorTask;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::{
     MonitorStorage, StorageSqlx, WalletServices, WalletStorageProvider, WalletStorageWriter,
 };
+use proof_blocks::Blocks;
 use standing::*;
 
 // ---- no date decides
@@ -897,70 +898,13 @@ async fn a_success_reported_for_an_ended_payment_a_block_has_beaten_changes_noth
     assert_eq!(spent_by(&store, &next).await, [change]);
 }
 
-/// The Monitor's proof task over services that know every one of `held` and
-/// have a proof of none; every status read by txid is on their record.
-struct Blocks {
-    store: StorageSqlx,
-    services: Arc<MockWalletServices>,
-    task: CheckForProofsTask<StorageSqlx, MockWalletServices>,
-    height: u32,
-}
-
-impl Blocks {
-    fn over(store: &StorageSqlx, held: &[&String]) -> Self {
-        let mut answer = status_of(held[0], "known");
-        let details = held.iter().map(|t| TxStatusDetail::new(*t, "known", None));
-        answer.results = details.collect();
-        let services = Arc::new(
-            MockWalletServices::builder()
-                .get_status_for_txids_response(MockResponse::Success(answer))
-                .build(),
-        );
-        store.set_services(services.clone() as Arc<dyn WalletServices>);
-        Self {
-            store: store.clone(),
-            task: CheckForProofsTask::new(Arc::new(store.clone()), services.clone()),
-            services,
-            height: HEIGHT,
-        }
-    }
-
-    /// `blocks` new blocks, the task run at each: how often each block read
-    /// the status of each of `txids`.
-    async fn reads<const N: usize>(
-        &mut self,
-        blocks: usize,
-        txids: [&String; N],
-    ) -> [Vec<usize>; N] {
-        let mut reads = txids.map(|_| Vec::new());
-        for _ in 0..blocks {
-            self.height += 1;
-            MonitorStorage::set_max_acceptable_proof_height(&self.store, self.height)
-                .await
-                .unwrap();
-            self.services.reset_history();
-            self.task.trigger();
-            let ran = self.task.run().await.unwrap();
-            assert!(ran.errors.is_empty(), "{:?}", ran.errors);
-            let calls = self.services.call_history();
-            for (txid, read) in txids.iter().zip(&mut reads) {
-                let asked = calls
-                    .iter()
-                    .filter(|c| c.method == "get_status_for_txids" && c.args[0].contains(*txid));
-                read.push(asked.count());
-            }
-        }
-        reads
-    }
-}
-
 /// Twelve blocks after the report that changed nothing: no status read of X.
 /// The coin it was made on, which waits for its own proof, is read.
 #[tokio::test]
 async fn an_ended_payment_a_success_did_not_bring_back_is_asked_about_at_no_block() {
     let (store, _w, fund, x, y) = beaten_in_a_block().await;
     reported(&store, &x).await;
-    let mut blocks = Blocks::over(&store, &[&fund, &x, &y]);
+    let mut blocks = Blocks::over(&store, HEIGHT, &[&fund, &x, &y]);
     let [of_x, of_fund] = blocks.reads(12, [&x, &fund]).await;
     assert_eq!(of_x, [0; 12]);
     assert!(of_fund.iter().sum::<usize>() > 0, "the task asked nothing");
@@ -983,7 +927,7 @@ async fn a_payment_a_success_brought_back_is_asked_about_as_any_taken_one_until_
             assert_eq!(word(&store, txid).await, "unproven");
             assert_eq!(request(&store, txid).await.as_deref(), Some("unmined"));
         }
-        let mut blocks = Blocks::over(&store, &[&x, &taken]);
+        let mut blocks = Blocks::over(&store, HEIGHT, &[&x, &taken]);
         let first = proven_at.unwrap_or(12);
         let [of_x, of_taken] = blocks.reads(first, [&x, &taken]).await;
         assert_eq!(of_x, of_taken, "{proven_at:?}");

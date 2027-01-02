@@ -36,7 +36,7 @@ use sqlx::{Pool, Sqlite, SqliteConnection};
 use super::beaten::beaten_condition;
 use super::stored_rows::get;
 use crate::confiscation::is_one;
-use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
+use crate::services::broadcast_memory::{BROADCAST_STATUS_MINED, BROADCAST_STATUS_SEEN};
 use crate::storage::{ReceivedTake, ReceivedWord};
 use crate::Result;
 use bsv_rs::transaction::Transaction;
@@ -44,6 +44,11 @@ use bsv_rs::transaction::Transaction;
 /// The `broadcast_seen` words that follow a node's own validation: a node
 /// holds it, or a block does.
 const NODE_WORDS: &str = "'seen', 'mined'";
+
+/// Whether `word`, as a take gives it, is one of [`NODE_WORDS`].
+pub(super) fn is_a_nodes_word(word: &str) -> bool {
+    [BROADCAST_STATUS_SEEN, BROADCAST_STATUS_MINED].contains(&word)
+}
 
 /// The `broadcast_seen` words that say a service has the transaction
 /// (`BroadcastStatus::says_it_is_held`): [`NODE_WORDS`], and a broadcaster's
