@@ -93,6 +93,7 @@ async fn store(wallet: &TestWallet, master: &MasterCertificate) {
         signature: hex::encode(certificate.signature.clone().unwrap()),
         created_at: now,
         updated_at: now,
+        fields: None,
     };
     wallet
         .storage()

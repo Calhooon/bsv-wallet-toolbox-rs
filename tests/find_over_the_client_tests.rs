@@ -11,16 +11,19 @@ use bsv_wallet_toolbox_rs::storage::client::{
     read_find_certificates_args, read_find_output_baskets_args, read_find_outputs_args,
     read_find_proven_tx_reqs_args, read_find_transactions_args, StorageClient,
 };
-use bsv_wallet_toolbox_rs::storage::entities::{ProvenTxReqStatus, TransactionStatus};
+use bsv_wallet_toolbox_rs::storage::entities::{
+    ProvenTxReqStatus, TableCertificate, TableCertificateField, TransactionStatus,
+};
 use bsv_wallet_toolbox_rs::storage::{
     FindCertificatesArgs, FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs,
     FindSincePagedArgs, FindTransactionsArgs, Paged,
 };
 use bsv_wallet_toolbox_rs::{
-    AuthId, Result, StorageSqlx, WalletStorageReader, WalletStorageWriter,
+    AuthId, Result, StorageSqlx, WalletStorageManager, WalletStorageReader, WalletStorageWriter,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 
 /// The transactions' statuses, by id from 1.
 const STATUSES: [TransactionStatus; 9] = [
@@ -412,6 +415,221 @@ async fn certificates_are_the_ones_the_filter_asks_for() {
         );
     }
     scene.over();
+}
+
+/// Certificate `serial`, of type `with fields`, stored with a field of each of
+/// `names`. Its id.
+async fn insert_with_fields(scene: &Scene, serial: &str, names: &[&str]) -> i64 {
+    let certificate = TableCertificate {
+        certificate_id: 0,
+        user_id: 1,
+        cert_type: "with fields".into(),
+        serial_number: serial.into(),
+        certifier: "certifier".into(),
+        subject: "subject".into(),
+        verifier: None,
+        revocation_outpoint: "outpoint".into(),
+        signature: "signature".into(),
+        created_at: written(6),
+        updated_at: written(6),
+        fields: None,
+    };
+    let fields = names.iter().map(|name| TableCertificateField {
+        certificate_field_id: 0,
+        certificate_id: 0,
+        user_id: 1,
+        field_name: (*name).into(),
+        field_value: format!("value of {name}"),
+        master_key: format!("key of {name}"),
+        created_at: written(6),
+        updated_at: written(6),
+    });
+    let (store, auth) = (&scene.store, &scene.auth);
+    let inserted = store.insert_certificate_with_fields(auth, certificate, fields.collect());
+    inserted.await.unwrap()
+}
+
+fn with_fields(include_fields: Option<bool>) -> FindCertificatesArgs {
+    FindCertificatesArgs {
+        types: Some(vec!["with fields".into()]),
+        include_fields,
+        ..Default::default()
+    }
+}
+
+/// Two certificates with fields and one with none, by `include_fields` true,
+/// false and absent, over the store, a manager over it and the client: true
+/// answers each certificate its own fields, by name, and an empty collection
+/// where it has none; false and absent answer the columns alone.
+#[tokio::test]
+async fn a_found_certificate_has_its_fields_where_they_are_asked_for() {
+    let scene = Scene::new().await;
+    let mut ids = Vec::new();
+    for (serial, names) in [
+        ("serial 6", &["name", "email"][..]),
+        ("serial 7", &[]),
+        ("serial 8", &["name"]),
+    ] {
+        ids.push(insert_with_fields(&scene, serial, names).await);
+    }
+
+    let active = Arc::new(scene.store.clone());
+    let manager = WalletStorageManager::new(scene.auth.identity_key.clone(), Some(active), None);
+    manager.make_available().await.unwrap();
+
+    for include_fields in [Some(true), Some(false), None] {
+        let (auth, args) = (&scene.auth, with_fields(include_fields));
+        let local = scene.store.find_certificates(auth, args.clone()).await;
+        let managed = manager.find_certificates(auth, args.clone()).await;
+        let far = scene.client.find_certificates(auth, args).await;
+        let local = local.unwrap();
+        let found: Vec<_> = local.iter().map(|c| c.certificate_id).collect();
+        assert_eq!(found, ids, "{include_fields:?}");
+        for certificate in &local {
+            let id = certificate.certificate_id;
+            let held = scene.store.find_certificate_fields(id).await.unwrap();
+            let asked = (include_fields == Some(true)).then_some(held);
+            assert_eq!(
+                serde_json::to_value(&certificate.fields).unwrap(),
+                serde_json::to_value(&asked).unwrap(),
+                "{include_fields:?}: the fields of certificate {id}"
+            );
+        }
+        let local = serde_json::to_value(local).unwrap();
+        println!("includeFields {include_fields:?}: {local}");
+        let names: Vec<Option<Vec<&str>>> = local
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|certificate| {
+                let fields = certificate.get("fields")?.as_array().unwrap();
+                Some(
+                    fields
+                        .iter()
+                        .map(|f| f["fieldName"].as_str().unwrap())
+                        .collect(),
+                )
+            })
+            .collect();
+        let asked = match include_fields {
+            Some(true) => vec![
+                Some(vec!["email", "name"]),
+                Some(vec![]),
+                Some(vec!["name"]),
+            ],
+            _ => vec![None; 3],
+        };
+        assert_eq!(names, asked, "{include_fields:?}: the JSON");
+        for (over, found) in [("the manager", managed), ("the client", far)] {
+            let found = serde_json::to_value(found.unwrap()).unwrap();
+            assert_eq!(found, local, "{include_fields:?} over {over}");
+        }
+    }
+}
+
+/// A certificate one of whose fields cannot be read is left out whole where
+/// the fields are asked for, and the others are answered; its columns are
+/// answered where they are not.
+#[tokio::test]
+async fn a_certificate_with_a_field_that_cannot_be_read_is_left_out_whole() {
+    let scene = Scene::new().await;
+    let odd = insert_with_fields(&scene, "serial 6", &["email", "name"]).await;
+    let whole = insert_with_fields(&scene, "serial 7", &["name"]).await;
+    let to = "UPDATE certificate_fields SET field_value = x'ff' WHERE certificate_id = ? AND field_name = 'name'";
+    let to = sqlx::query(to).bind(odd).execute(scene.store.writer());
+    assert_eq!(to.await.unwrap().rows_affected(), 1);
+    for (include_fields, asked) in [(Some(true), vec![whole]), (None, vec![odd, whole])] {
+        let found = scene
+            .store
+            .find_certificates(&scene.auth, with_fields(include_fields))
+            .await
+            .unwrap();
+        let found: Vec<_> = found.iter().map(|c| c.certificate_id).collect();
+        assert_eq!(found, asked, "{include_fields:?}");
+    }
+}
+
+/// Every statement of the process, as sqlx logs it.
+struct Statements(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Statements {
+    fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+        of.target() == "sqlx::query"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Said(String);
+        impl tracing::field::Visit for Said {
+            fn record_debug(&mut self, of: &tracing::field::Field, said: &dyn std::fmt::Debug) {
+                if of.name() == "summary" {
+                    self.0 = format!("{said:?}");
+                }
+            }
+        }
+        let mut said = Said(String::new());
+        event.record(&mut said);
+        self.0.lock().unwrap().push(said.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+const COUNTED: &str = "FIND_CERTIFICATES_COUNTED";
+
+/// The fields of a page are one statement more, however many certificates it
+/// has, and none where no certificate is found. sqlx runs a statement on a
+/// thread of its own, so they are counted in a process that runs this test
+/// alone.
+#[tokio::test]
+async fn the_fields_of_a_page_are_read_in_one_statement() {
+    if std::env::var_os(COUNTED).is_none() {
+        let name = "the_fields_of_a_page_are_read_in_one_statement";
+        let counted = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env(COUNTED, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&counted.stdout);
+        let errors = String::from_utf8_lossy(&counted.stderr);
+        assert!(counted.status.success(), "{said}\n{errors}");
+        assert!(said.contains("COUNTED"), "the process counted: {said}");
+        println!("{said}");
+        return;
+    }
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::set_global_default(Statements(statements.clone())).unwrap();
+    let scene = Scene::new().await;
+    for serial in 0..20 {
+        insert_with_fields(&scene, &format!("counted {serial}"), &["email", "name"]).await;
+    }
+    let count = async |args: FindCertificatesArgs| {
+        statements.lock().unwrap().clear();
+        let found = scene.store.find_certificates(&scene.auth, args).await;
+        let ran = std::mem::take(&mut *statements.lock().unwrap());
+        println!("COUNTED {} statements: {ran:?}", ran.len());
+        (found.unwrap().len(), ran.len())
+    };
+    let page = |limit, include_fields| {
+        let mut args = with_fields(include_fields);
+        args.base.paged = Some(Paged {
+            limit: Some(limit),
+            offset: None,
+        });
+        args
+    };
+    let (found, plain) = count(page(20, None)).await;
+    assert!(
+        found == 20 && plain > 0,
+        "{found} found, {plain} statements"
+    );
+    assert_eq!(count(page(20, Some(false))).await, (20, plain));
+    assert_eq!(count(page(1, Some(true))).await, (1, plain + 1));
+    assert_eq!(count(page(20, Some(true))).await, (20, plain + 1));
+    assert_eq!(count(page(0, Some(true))).await, (0, plain));
 }
 
 #[tokio::test]

@@ -1029,6 +1029,7 @@ where
         signature: signature.clone(),
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+        fields: None,
     };
 
     // The certificate and its fields in one write. This is after the

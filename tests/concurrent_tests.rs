@@ -715,6 +715,7 @@ mod concurrent {
                     signature: format!("fifo-sig-{}", idx),
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
+                    fields: None,
                 };
                 s.insert_certificate(&a, cert).await
             });
@@ -776,6 +777,7 @@ mod concurrent {
             signature: "sig-001".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            fields: None,
         };
 
         let cert_id = storage.insert_certificate(&auth, cert).await.unwrap();
@@ -800,6 +802,7 @@ mod concurrent {
                 signature: "sig-002".to_string(),
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
+                fields: None,
             };
             s_insert.insert_certificate(&a_insert, cert2).await
         });
@@ -1091,6 +1094,7 @@ mod concurrent {
                         signature: format!("sig-{}", i),
                         created_at: Utc::now(),
                         updated_at: Utc::now(),
+                        fields: None,
                     };
                     let result = s.insert_certificate(&a, cert).await;
                     assert!(result.is_ok(), "Writer {} should succeed", i);
