@@ -265,6 +265,7 @@ pub async fn plain_write(doubles: &[Arc<Double>], mgr: &WalletStorageManager) ->
         signature: "sig".into(),
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+        fields: None,
     };
     WalletStorageWriter::insert_certificate(mgr, &auth, cert)
         .await

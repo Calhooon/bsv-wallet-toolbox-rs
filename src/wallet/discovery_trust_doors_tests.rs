@@ -88,6 +88,7 @@ async fn insert(wallet: &TestWallet, certifier: &str, serial: &str) {
         signature: SIGNATURE.into(),
         created_at: now,
         updated_at: now,
+        fields: None,
     };
     wallet
         .storage

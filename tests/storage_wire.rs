@@ -201,12 +201,7 @@ where
     call(StorageClient::new_unauthenticated(wallet, server.url())).await;
     mock.assert_async().await;
     let actual = captured.lock().unwrap().take().unwrap();
-    let file = format!(
-        "{}/tests/fixtures/data/storage-wire/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let expected: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(actual, expected, "wire fixture: {name}");
+    assert_eq!(actual, recorded(name), "wire fixture: {name}");
 }
 
 macro_rules! wire {
@@ -288,6 +283,149 @@ wire!(
         .await
     }
 );
+/// A client whose every call is answered `answer`.
+async fn answering(answer: Value) -> (mockito::ServerGuard, StorageClient<ProtoWallet>) {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/")
+        .with_body_from_request(move |request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let id = &body["id"];
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": answer})).unwrap()
+        })
+        .create_async()
+        .await;
+    let wallet = ProtoWallet::new(Some(PrivateKey::from_bytes(&[7; 32]).unwrap()));
+    let client = StorageClient::new_unauthenticated(wallet, server.url());
+    (server, client)
+}
+
+/// What `find_certificates` with `include_fields` reads of `answer`.
+async fn found(answer: Value, include_fields: Option<bool>) -> Value {
+    let (_server, client) = answering(answer).await;
+    let args = FindCertificatesArgs {
+        include_fields,
+        ..Default::default()
+    };
+    json!(client.find_certificates(&auth(), args).await.unwrap())
+}
+
+/// The certificate of the recorded answer, its `fields` `fields`, or with no
+/// such key.
+fn answered_with(fields: Option<Value>) -> Value {
+    let mut answer = recorded("findCertificatesAuth_answer")["result"].clone();
+    let certificate = answer[0].as_object_mut().unwrap();
+    certificate.remove("fields");
+    certificate.extend(fields.map(|fields| ("fields".to_owned(), fields)));
+    answer
+}
+
+fn recorded(name: &str) -> Value {
+    let file = format!(
+        "{}/tests/fixtures/data/storage-wire/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+}
+
+/// The answer of `findCertificatesAuth` with `includeFields` true: each
+/// certificate with its `fields`, which the client reads back whole. An empty
+/// collection is read as one; null, or no such key, as none. The witness is
+/// this crate's own recorded certificate, the one that
+/// `insertCertificateAuth_with_fields.json` records the client sending; it is
+/// not a capture from another server.
+#[tokio::test]
+async fn a_found_certificate_s_fields_are_read_from_the_answer() {
+    let witness = recorded("findCertificatesAuth_answer")["result"].clone();
+    let sent = recorded("insertCertificateAuth_with_fields")["params"][1].clone();
+    assert_eq!(witness, json!([sent]), "the certificate as it is sent");
+
+    // The wire holds no id of a field's own.
+    let field = TableCertificateField {
+        certificate_field_id: 0,
+        ..certificate_field()
+    };
+    for (answer, fields) in [
+        (witness, Some(vec![field])),
+        (answered_with(Some(json!([]))), Some(vec![])),
+        (answered_with(Some(Value::Null)), None),
+        (answered_with(None), None),
+    ] {
+        let asked = TableCertificate {
+            fields,
+            ..certificate()
+        };
+        let said = answer.to_string();
+        assert_eq!(found(answer, Some(true)).await, json!([asked]), "{said}");
+    }
+}
+
+/// Forms of a certificate's `fields`, the last two of no type of this crate.
+fn forms_of_fields() -> [Value; 5] {
+    [
+        json!([certificate_field()]),
+        json!([]),
+        Value::Null,
+        json!([{"fieldName": 1}]),
+        json!("no collection"),
+    ]
+}
+
+/// Where the call did not ask for fields, its certificates have none,
+/// whatever the answer carries under `fields`: it is not read.
+#[tokio::test]
+async fn fields_that_were_not_asked_for_are_dropped_unread() {
+    for include_fields in [Some(false), None] {
+        for fields in forms_of_fields() {
+            let said = format!("{include_fields:?}: {fields}");
+            let found = found(answered_with(Some(fields)), include_fields).await;
+            assert_eq!(found, json!([certificate()]), "{said}");
+        }
+    }
+}
+
+/// A chunk carries the fields of its certificates in `certificateFields`
+/// alone. A certificate of a chunk that holds `fields` is sent without them,
+/// the recorded request of `processSyncChunk`.
+#[tokio::test]
+async fn a_chunk_s_certificate_is_sent_without_its_fields() {
+    witness("processSyncChunk", |client| async move {
+        let mut chunk = sync_chunk();
+        for certificate in chunk.certificates.iter_mut().flatten() {
+            certificate.fields = Some(vec![certificate_field()]);
+        }
+        let _ = client.process_sync_chunk(sync_args(), chunk).await;
+    })
+    .await;
+}
+
+/// A certificate of a chunk a server answers is read without `fields`,
+/// whatever it carries there, and the rest of the chunk as it came.
+#[tokio::test]
+async fn a_chunk_s_certificate_is_read_without_its_fields() {
+    for fields in forms_of_fields() {
+        let said = fields.to_string();
+        let mut answer = json!(sync_chunk());
+        answer["certificates"][0]["fields"] = fields;
+        let (_server, client) = answering(answer).await;
+        let chunk = client.get_sync_chunk(sync_args()).await.unwrap();
+        assert_eq!(json!(chunk), json!(sync_chunk()), "{said}");
+    }
+}
+
+/// A certificate that holds its fields is sent by `insert_certificate` as its
+/// own columns alone, the recorded request of `insertCertificateAuth`.
+#[tokio::test]
+async fn insert_certificate_sends_the_certificate_s_own_columns() {
+    witness("insertCertificateAuth", |client| async move {
+        let with_fields = TableCertificate {
+            fields: Some(vec![certificate_field()]),
+            ..certificate()
+        };
+        let _ = client.insert_certificate(&auth(), with_fields).await;
+    })
+    .await;
+}
 wire!(
     find_output_baskets,
     "findOutputBaskets",

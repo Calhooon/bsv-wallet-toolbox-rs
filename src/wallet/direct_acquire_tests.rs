@@ -701,6 +701,7 @@ async fn reverify_counts_stored_certificates_that_do_not_verify() {
         signature: "300602010a02010b".to_string(),
         created_at: now,
         updated_at: now,
+        fields: None,
     };
     wallet
         .storage()

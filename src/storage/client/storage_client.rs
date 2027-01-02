@@ -751,11 +751,10 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         auth: &AuthId,
         args: FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
-        self.rpc_call(
-            "findCertificatesAuth",
-            vec![Self::to_value(auth)?, Self::to_value(&args)?],
-        )
-        .await
+        let params = vec![Self::to_value(auth)?, Self::to_value(&args)?];
+        let answer: Value = self.rpc_call("findCertificatesAuth", params).await?;
+        super::wire::found_certificates(answer, args.include_fields == Some(true))
+            .map_err(|e| Error::StorageError(format!("Failed to deserialize result: {}", e)))
     }
 
     async fn find_output_baskets(
@@ -1048,6 +1047,11 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         auth: &AuthId,
         certificate: TableCertificate,
     ) -> Result<i64> {
+        // The certificate's own columns alone, as a local store inserts it.
+        let certificate = TableCertificate {
+            fields: None,
+            ..certificate
+        };
         self.rpc_call(
             "insertCertificateAuth",
             vec![Self::to_value(auth)?, Self::to_value(&certificate)?],
@@ -1928,6 +1932,7 @@ mod tests {
             signature: "sig".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            fields: None,
         };
         let mut params = vec![
             serde_json::to_value(&auth).unwrap(),

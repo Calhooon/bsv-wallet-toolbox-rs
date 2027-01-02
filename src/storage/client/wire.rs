@@ -9,6 +9,7 @@ use serde::de::{Deserialize, DeserializeOwned};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
+use crate::storage::entities::TableCertificate;
 use crate::storage::traits::{
     FindCertificatesArgs, FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs,
     FindTransactionsArgs,
@@ -110,12 +111,36 @@ fn each_entity(value: &mut Value, kind: &str, convert: fn(&mut Value, &str)) {
     }
 }
 
+fn without_fields(certificate: &mut Value, _kind: &str) {
+    if let Some(certificate) = certificate.as_object_mut() {
+        certificate.remove("fields");
+    }
+}
+
+/// The certificates a find answered. Where the call did not ask for their
+/// `fields`, that key is dropped unread.
+pub(super) fn found_certificates(
+    mut answer: Value,
+    fields_asked_for: bool,
+) -> serde_json::Result<Vec<TableCertificate>> {
+    if !fields_asked_for {
+        each_entity(&mut answer, "certificates", without_fields);
+    }
+    serde_json::from_value(answer)
+}
+
+/// Each row of a chunk, sent or read, by `convert`. A chunk carries the fields
+/// of its certificates in `certificateFields` alone, so a certificate's own
+/// `fields` are dropped unread.
 fn sync_entities(chunk: &mut Value, convert: fn(&mut Value, &str)) {
     if let Some(user) = chunk.get_mut("user") {
         convert(user, "user");
     }
     for kind in ENTITY_GROUPS {
         if let Some(rows) = chunk.get_mut(kind) {
+            if *kind == "certificates" {
+                each_entity(rows, kind, without_fields);
+            }
             each_entity(rows, kind, convert);
         }
     }
