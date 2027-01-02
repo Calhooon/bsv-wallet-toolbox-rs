@@ -91,6 +91,14 @@ pub struct Net {
     says: Arc<Mutex<Says>>,
     mock: Arc<MockWalletServices>,
     roots: Arc<Roots>,
+    posting: Arc<Mutex<Posting>>,
+}
+
+/// Who answers a post: the one broadcaster of [`Says`], or `ladder`.
+#[derive(Default)]
+struct Posting {
+    ladder: Option<Arc<dyn WalletServices>>,
+    memory: Option<Arc<dyn BroadcastMemory>>,
 }
 
 /// The header service, as the store asks it of a root.
@@ -148,6 +156,7 @@ impl Net {
             roots: Arc::new(Roots(says.clone())),
             mock: Arc::new(MockWalletServices::new()),
             says,
+            posting: Arc::default(),
         }
     }
 
@@ -190,6 +199,20 @@ impl Net {
     /// What the broadcaster answers a post of any other.
     pub fn answers_any(&self, word: Word) {
         self.says().any_post = word;
+    }
+
+    /// Every post from here on is made through `ladder`, over the store's
+    /// own broadcast memory.
+    pub fn posts_through(&self, ladder: Arc<dyn WalletServices>) {
+        let mut posting = self.posting.lock().unwrap();
+        if let Some(memory) = &posting.memory {
+            ladder.set_broadcast_memory(memory.clone());
+        }
+        posting.ladder = Some(ladder);
+    }
+
+    fn ladder(&self) -> Option<Arc<dyn WalletServices>> {
+        self.posting.lock().unwrap().ladder.clone()
     }
 
     /// What the header service answers of the root of `txid`'s block.
@@ -276,7 +299,23 @@ impl WalletServices for Net {
             notes,
         })
     }
-    async fn post_beef(&self, _: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
+    fn set_broadcast_memory(&self, memory: Arc<dyn BroadcastMemory>) {
+        let mut posting = self.posting.lock().unwrap();
+        if let Some(ladder) = &posting.ladder {
+            ladder.set_broadcast_memory(memory.clone());
+        }
+        posting.memory = Some(memory);
+    }
+    fn post_instances(&self) -> Option<Vec<PostInstance>> {
+        self.ladder()?.post_instances()
+    }
+    async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
+        if let Some(ladder) = self.ladder() {
+            for txid in txids {
+                self.heard("post", txid);
+            }
+            return ladder.post_beef(beef, txids).await;
+        }
         let mut answers: Vec<PostBeefResult> = Vec::new();
         for txid in txids {
             self.heard("post", txid);
@@ -519,32 +558,48 @@ impl Scene {
         source: &str,
         satoshis: u64,
     ) -> std::result::Result<(), String> {
+        self.act_on_output(name, (source, 0), &[satoshis], Made::Posted)
+            .await
+    }
+
+    /// [`Self::act_on`] of output `vout` of `source`, made as `made`, keeping
+    /// an output for each of `satoshis`, in that order from output 0.
+    pub async fn act_on_output(
+        &mut self,
+        name: &str,
+        (source, vout): (&str, u32),
+        satoshis: &[u64],
+        made_as: Made,
+    ) -> std::result::Result<(), String> {
+        let kept = |satoshis: &u64| CreateActionOutput {
+            locking_script: anyone_lock().to_binary(),
+            satoshis: *satoshis,
+            output_description: "a kept output".into(),
+            basket: Some(KEPT.into()),
+            custom_instructions: None,
+            tags: None,
+        };
         let args = CreateActionArgs {
             description: "an action".into(),
             input_beef: None,
             inputs: Some(vec![CreateActionInput {
                 outpoint: Outpoint {
                     txid: self.txid(source).parse().unwrap(),
-                    vout: 0,
+                    vout,
                 },
                 input_description: "the kept coin".into(),
                 unlocking_script: None,
                 unlocking_script_length: Some(1),
                 sequence_number: None,
             }]),
-            outputs: Some(vec![CreateActionOutput {
-                locking_script: anyone_lock().to_binary(),
-                satoshis,
-                output_description: "a kept output".into(),
-                basket: Some(KEPT.into()),
-                custom_instructions: None,
-                tags: None,
-            }]),
+            outputs: Some(satoshis.iter().map(kept).collect()),
             lock_time: None,
             version: None,
             labels: None,
             options: Some(CreateActionOptions {
-                accept_delayed_broadcast: Some(false),
+                accept_delayed_broadcast: Some(made_as != Made::Posted),
+                no_send: Some(made_as == Made::NoSend),
+                randomize_outputs: Some(false),
                 ..Default::default()
             }),
         };
@@ -559,6 +614,8 @@ impl Scene {
             reference: to_base64(&made.signable_transaction.unwrap().reference),
             options: None,
         };
+        let reference = sign.reference.clone();
+        self.references.insert(name.to_string(), reference);
         let signed = self.w.sign_action(sign, APP).await;
         let row = self.newest().await;
         self.rows.insert(row, name.to_string());
