@@ -771,10 +771,11 @@ async fn what_ends_after_the_rivals_block_left_names_no_rival() {
 
 /// C is built on a transaction the store holds in two rows, one that ended and
 /// one that stands or is mined: whichever way C ends, it is not on record as
-/// built on an ended payment.
+/// built on an ended payment, and the cause is not known. What is built on C,
+/// which is over, is built on an ended payment.
 #[tokio::test]
 async fn an_end_names_no_payment_that_another_row_of_it_keeps() {
-    let mut wrong = Vec::new();
+    let (mut wrong, mut kept) = (Vec::new(), 0);
     for other in ["sending", "unproven", "completed"] {
         for road in ROADS {
             let mut line = line("sending", "unsent").await;
@@ -787,32 +788,50 @@ async fn an_end_names_no_payment_that_another_row_of_it_keeps() {
             let rows = rows_and_request(store, p).await;
             let end = end_of(store, c).await;
             let case = format!("{road:?} beside {other}: {done:?} {rows:?} C {end:?}");
-            println!("{case}");
-            let kept = rows[..2].iter().any(|word| word != "failed");
-            if kept && (end.cause() == "builtOnEnded" || end.detail("over") != Value::Null) {
-                wrong.push(case);
+            let stands = rows[..2].iter().any(|word| word != "failed");
+            if !stands || end.ended.is_none() {
+                continue;
+            }
+            kept += 1;
+            let of_u = self::end(store, line.u).await;
+            let named = [end.detail("over"), end.detail("because")] != [Value::Null, Value::Null];
+            if end.cause() != "notKnown"
+                || named
+                || end.ended_by_txid.is_some()
+                || (of_u.cause(), of_u.detail("over")) != ("builtOnEnded", json!(c))
+            {
+                wrong.push(format!("{case} U {of_u:?}"));
             }
         }
     }
+    assert_eq!(kept, 14, "the ends of C beside a row of P that stands");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The same where a sync brings the end of P's own row and of C.
+/// The same where a sync brings the end of P's own row and of C; and where the
+/// proof of P was checked here, whatever its one row reads.
 #[tokio::test]
 async fn a_sync_names_no_payment_that_another_row_of_it_keeps() {
-    for other in ["sending", "completed"] {
+    for other in ["sending", "completed", "none, its proof checked"] {
         let line = line("sending", "unsent").await;
         let (from, p, c) = (&line.store, &line.p, &line.c);
         let identity = line.root.public_key().to_hex();
         let (to, _) = open(&line.root, "2").await;
         sync(from, &to, &identity).await;
-        received_beside(&to, p).await;
-        let set = "UPDATE transactions SET status = ? WHERE reference = 'received'";
-        sql(&to, set, other).await;
+        if other == "none, its proof checked" {
+            // As one above the depth the store asks is: no row of it yet.
+            let checked = "INSERT INTO proof_root_checks (txid, height, merkle_root, checked_at) \
+                           VALUES (?, 7, 'aa', CURRENT_TIMESTAMP)";
+            sql(&to, checked, p).await;
+        } else {
+            received_beside(&to, p).await;
+            let set = "UPDATE transactions SET status = ? WHERE reference = 'received'";
+            sql(&to, set, other).await;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
         line.take(Road::Internalized).await.unwrap();
         sync(from, &to, &identity).await;
-        assert_eq!(rows_and_request(&to, p).await[..2], ["failed", other]);
+        assert_eq!(word(&to, p).await, "failed", "beside {other}");
         let end = end_of(&to, c).await;
         assert_eq!(end.cause(), "notKnown", "beside {other}: {end:?}");
         assert_eq!(end.detail("over"), Value::Null, "beside {other}: {end:?}");

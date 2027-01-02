@@ -33,6 +33,7 @@ use sqlx::SqliteConnection;
 use super::amounts::IS_INDEX;
 use super::beaten::{proof_checked, BEATEN_BY};
 use super::broadcast_seen::latest_words_on;
+use super::over_failed::ended_among;
 use super::spends::{Line, Outpoint};
 use crate::error::Result;
 
@@ -150,8 +151,10 @@ struct End<'a> {
 
 /// Records why each of `turned`, the rows this write turned `failed`, ended:
 /// one of `roots` as `why` says, one of `built`, the nearest first, by the one
-/// it is built on. `line` holds them as they read before; `lost` names, by the
-/// row that spent it, a coin another transaction's checked proof spends.
+/// it is built on that is over (`over_failed::ended_among`), and for a cause
+/// not known where none is. `line` holds them as they read before; `lost`
+/// names, by the row that spent it, a coin another transaction's checked proof
+/// spends.
 pub(super) async fn record_ends_on(
     conn: &mut SqliteConnection,
     line: &Line,
@@ -208,6 +211,21 @@ pub(super) async fn record_ends_on(
         for (maker, _, by) in &line.spends {
             makers.entry(*by).or_default().push(*maker);
         }
+        // A transaction that another row of it keeps is no ended payment.
+        let of_line = makers
+            .values()
+            .flatten()
+            .filter_map(|id| txid_of(line, *id));
+        let ended = ended_among(conn, of_line.chain(why.root)).await?;
+        let is_over = |id: &i64| txid_of(line, *id).is_none_or(|txid| ended.contains(&lower(txid)));
+        for built_on in makers.values_mut() {
+            built_on.retain(is_over);
+        }
+        let root = match why.root {
+            Some(root) if !ended.contains(&lower(root)) && is_held(conn, root).await? => None,
+            // Or the store holds no row of it: the road's word is all there is.
+            root => root,
+        };
         // The nearest first, so the one it is built on has its story by then.
         let walked = line.walk(roots).into_iter().map(|(id, _)| id);
         for id in walked.chain(built.iter().copied()) {
@@ -223,7 +241,7 @@ pub(super) async fn record_ends_on(
                     // one that ended before has the story on record of that one.
                     let failed = |id: &i64| line.members.get(id).map(|m| m.status == "failed");
                     over = of().find(|maker| failed(maker) == Some(true));
-                    let before = match (over, why.root) {
+                    let before = match (over, root) {
                         (None, Some(root)) => ended_row_of(conn, root).await?,
                         _ => over,
                     };
@@ -231,7 +249,7 @@ pub(super) async fn record_ends_on(
                         Some(before) => story_of(conn, before).await?,
                         None => NO_STORY,
                     };
-                    if story == NO_STORY {
+                    if story == NO_STORY && (over.is_some() || root.is_some()) {
                         (why.cause, why.rival.map(str::to_string))
                     } else {
                         story
@@ -239,17 +257,21 @@ pub(super) async fn record_ends_on(
                 }
             };
             if let Some(txid) = by_id.get(&id) {
-                let named = over.and_then(|over| line.members.get(&over)?.txid.as_deref());
                 let mut detail = Map::new();
-                if let Some(over) = named.or(why.root) {
-                    detail.insert("over".into(), json!(over.to_ascii_lowercase()));
+                if let Some(over) = over.and_then(|over| txid_of(line, over)).or(root) {
+                    detail.insert("over".into(), json!(lower(over)));
                 }
-                detail.insert("because".into(), json!(story.0.word()));
+                let cause = if over.is_some() || root.is_some() {
+                    detail.insert("because".into(), json!(story.0.word()));
+                    EndCause::BuiltOnEnded
+                } else {
+                    EndCause::NotKnown
+                };
                 ends.push(End {
                     id,
                     txid: *txid,
                     from: from_of(line, id),
-                    cause: EndCause::BuiltOnEnded,
+                    cause,
                     rival: story.1.clone(),
                     detail,
                 });
@@ -258,6 +280,16 @@ pub(super) async fn record_ends_on(
         }
     }
     write_on(conn, &ends, now).await
+}
+
+fn lower(txid: &str) -> String {
+    txid.to_ascii_lowercase()
+}
+
+/// The txid of the row `id` of `line`; none of one that has none.
+fn txid_of(line: &Line, id: i64) -> Option<&str> {
+    let txid = line.members.get(&id)?.txid.as_deref();
+    txid.filter(|txid| !txid.is_empty())
 }
 
 fn from_of(line: &Line, id: i64) -> Option<&str> {
@@ -282,6 +314,12 @@ async fn ended_row_of(conn: &mut SqliteConnection, txid: &str) -> Result<Option<
     .bind(txid)
     .fetch_optional(conn)
     .await?)
+}
+
+/// Whether the store holds a row of `txid`.
+async fn is_held(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    let held = "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid IN (?1, lower(?1)))";
+    Ok(sqlx::query_scalar(held).bind(txid).fetch_one(conn).await?)
 }
 
 /// The transaction whose checked proof spends the coin `output_id`, but the one
@@ -561,9 +599,9 @@ pub(super) async fn name_by_store_on(
     Ok(())
 }
 
-/// A payment that the ended row `id`, which spends `coins`, is built on and
-/// that ended no later: its row, and its txid. One with a reason on record
-/// ahead of one without.
+/// A payment that the ended row `id`, which spends `coins`, is built on, that
+/// is over (`over_failed::ended_among`) and that ended no later: its row, and
+/// its txid. One with a reason on record ahead of one without.
 async fn ended_maker_of(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -571,20 +609,23 @@ async fn ended_maker_of(
     coins: &[Outpoint],
 ) -> Result<Option<(i64, Option<String>)>> {
     let makers = super::spends::makers_of(conn, user_id, id, coins).await?;
-    Ok(sqlx::query_as(
+    let failed: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT m.transaction_id, lower(m.txid) FROM json_each(?1) j \
          CROSS JOIN transactions m ON m.transaction_id = j.value \
          LEFT JOIN action_records a ON a.transaction_id = m.transaction_id AND a.ended = 1 \
          WHERE m.status = 'failed' \
            AND julianday(COALESCE(a.ended_at, m.updated_at)) <= julianday( \
              (SELECT ended_at FROM action_records WHERE transaction_id = ?2)) \
-         ORDER BY COALESCE(a.end_cause, ?3) = ?3, m.transaction_id LIMIT 1",
+         ORDER BY COALESCE(a.end_cause, ?3) = ?3, m.transaction_id",
     )
     .bind(serde_json::to_string(&makers)?)
     .bind(id)
     .bind(EndCause::NotKnown.word())
-    .fetch_optional(conn)
-    .await?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let over = ended_among(conn, failed.iter().filter_map(|(_, txid)| txid.as_deref())).await?;
+    let is_over = |txid: &Option<String>| txid.as_ref().is_none_or(|txid| over.contains(txid));
+    Ok(failed.into_iter().find(|(_, txid)| is_over(txid)))
 }
 
 /// The indexes of the outputs of `transaction_id` that are open. One whose
