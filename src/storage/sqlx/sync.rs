@@ -772,6 +772,8 @@ async fn apply_chunk(
     // The transactions whose coins this chunk may have moved, for the last
     // step ahead of the requests.
     let mut moved = BTreeSet::new();
+    // Those of them that were here before it.
+    let mut here = BTreeSet::new();
     let mut coins = Vec::new();
     let mut after = Moved::default();
 
@@ -794,6 +796,9 @@ async fn apply_chunk(
             let tx = &tx;
             let upsert_result = upsert_transaction(&mut *conn, user_id, tx, &brought).await?;
             moved.insert(upsert_result.local_id);
+            if !upsert_result.is_new {
+                here.insert(upsert_result.local_id);
+            }
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -871,6 +876,12 @@ async fn apply_chunk(
             count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, output.updated_at);
         }
+    }
+
+    // Their outputs may be here since before the action was signed, and the
+    // chunk need not bring them. A new one's are all stored by the loop above.
+    if !here.is_empty() {
+        super::whole_index::name_outputs_on(&mut *conn, &here).await?;
     }
 
     // Process tx label maps (need transaction and label ID translation)
@@ -2362,6 +2373,10 @@ async fn find_transaction_id_for_sync(
     row.map(|r| get(&r, "transaction_id")).transpose()
 }
 
+/// Writes an output's row by its stamp: a newer one gives its columns, an
+/// older or an equal one none. Its `txid` goes by neither stamp: a row that
+/// names one keeps it, and one that names none takes its transaction's, or,
+/// while that one has none here, the chunk's row's, and keeps its own stamp.
 async fn upsert_output(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -2395,7 +2410,7 @@ async fn upsert_output(
     // `partial: { userId, transactionId, vout }`).
     let existing = sqlx::query(
         r#"
-        SELECT output_id, spent_by, updated_at FROM outputs
+        SELECT output_id, spent_by, updated_at, COALESCE(txid, '') <> '' AS named FROM outputs
         WHERE user_id = ? AND transaction_id = ? AND vout = ?
         "#,
     )
@@ -2415,9 +2430,8 @@ async fn upsert_output(
         // derivation_suffix and sequence_number as stored (#276, #298).
         //
         // A row that carries no script leaves the one held for the same txid
-        // and vout, which the sender may have lost since it sent it (#997). A
-        // row that came before its action was signed names no txid still:
-        // this merge does not write one.
+        // and vout, which the sender may have lost since it sent it (#997); a
+        // row that came before its action was signed names no txid yet.
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
@@ -2466,6 +2480,9 @@ async fn upsert_output(
             // the chunk's does.
             super::contested_change::record_displaced_on(conn, holder, local_id, Utc::now())
                 .await?;
+        }
+        if !get::<bool>(&row, "named")? {
+            name_output(conn, local_id, &output.txid).await?;
         }
 
         Ok(UpsertResult {
@@ -2516,11 +2533,32 @@ async fn upsert_output(
         .execute(&mut *conn)
         .await?;
 
+        let local_id = result.last_insert_rowid();
+        if output.txid.is_empty() {
+            name_output(conn, local_id, "").await?;
+        }
+
         Ok(UpsertResult {
-            local_id: result.last_insert_rowid(),
+            local_id,
             is_new: true,
         })
     }
+}
+
+/// Gives the output's row `local_id`, which names no txid, its transaction's,
+/// or, while that one has none here, `brought`, the chunk's row's.
+async fn name_output(conn: &mut SqliteConnection, local_id: i64, brought: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE outputs AS o SET txid = COALESCE( \
+           (SELECT NULLIF(t.txid, '') FROM transactions t \
+            WHERE t.transaction_id = o.transaction_id), ?) \
+         WHERE o.output_id = ?",
+    )
+    .bind(brought)
+    .bind(local_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn upsert_tx_label_map(
