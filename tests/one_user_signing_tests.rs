@@ -36,9 +36,9 @@
 //! - an abort of a transaction written as leaving for a broadcaster, with no
 //!   answer on record, is refused (#945): the two cells of `one_user/inputs.rs`
 //!   that abort after a plain send.
-//! - an action signed later is posted with the bytes of the transactions its
-//!   caller knows, and `signAction` answers what its own `returnTXIDOnly`
-//!   asks (#1025);
+//! - an action is posted with the bytes of the transactions its caller knows,
+//!   and each of them with no proof is on record as posted (#1025, #1033,
+//!   #991); `signAction` answers what its own `returnTXIDOnly` asks (#1025);
 //! - a payment the store holds, presented again with its checked proof, is
 //!   proven by that call whatever its status (without its proof stored, where the proof gate defers it: that
 //!   its root was checked is on record), and without its proof the status
@@ -1430,6 +1430,8 @@ const NAMED: &[(&str, &str)] = &[
     ("Internalize, ", POSTED),
     ("Refused, ", POSTED),
     ("Bare, ", POSTED),
+    ("Create, knownTxids", WHOLE),
+    ("CreateAgain, knownTxids", WHOLE),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
     ("Sign, returnTXIDOnly", OWN_OPTION),
@@ -1455,7 +1457,7 @@ const LISTED: &str = "an action whose request holds empty bytes is listed from i
 const POSTED: &str =
     "a post sends its transaction's own bytes, from whichever row holds them, and \
      writes them over the others; with none it sends nothing of it";
-const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
+const WHOLE: &str = "an action is posted whole and on record, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 
 /// `all` held to the kept file `name` and to the differences `named` keeps,

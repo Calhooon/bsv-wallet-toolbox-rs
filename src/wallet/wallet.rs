@@ -1875,11 +1875,13 @@ where
                 },
             }),
         };
-        // An action signed later is posted from what the wallet keeps of it,
-        // so every store is asked for its sources whole (#1025).
+        // The wallet posts from the store's answer and trims its caller's
+        // copy, so no store is told what the caller knows (#1033). An action
+        // signed later is posted from what the wallet keeps of it, so its
+        // sources are asked for under `returnTXIDOnly` too (#1025).
         let asked = match is_sign_action {
             true => crate::storage::draft_sources::asking_them_whole(args.clone()),
-            false => args.clone(),
+            false => crate::storage::draft_sources::without_known_txids(args.clone()),
         };
         let at_door = self.storage.create_action_at_door(&auth, asked, door);
         let at_door = in_flight.present(at_door).await;
