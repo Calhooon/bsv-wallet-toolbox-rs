@@ -1662,8 +1662,9 @@ pub(crate) enum AliveCheck {
 }
 
 impl AliveCheck {
-    /// The refusal of a retire on this answer: the question could not be
-    /// settled, or a node holds it as an orphan. Nothing was retired.
+    /// The refusal of a retire on this answer, `Error::RetireUnsettled`: the
+    /// question could not be settled, or a node holds it as an orphan.
+    /// Nothing was retired.
     pub(crate) fn refuse_unless_answered(self, txid: &str) -> Result<()> {
         let why = match self {
             Self::Alive | Self::NotAlive => return Ok(()),
@@ -1673,9 +1674,10 @@ impl AliveCheck {
                  did not answer, or the store lacks its bytes)"
             ),
         };
-        Err(crate::Error::ServiceError(format!(
-            "{why}: nothing retired, ask again"
-        )))
+        Err(crate::Error::RetireUnsettled {
+            txid: txid.to_string(),
+            why,
+        })
     }
 
     /// What `answer` says of `txid`: the one place that decides a

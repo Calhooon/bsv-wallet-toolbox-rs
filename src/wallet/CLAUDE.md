@@ -122,7 +122,7 @@ match carries a wildcard arm.
 | Family | Toolbox variants |
 |---|---|
 | `Transport` | `NetworkError`, `HttpError` |
-| `Service` | `ServiceError`, `BroadcastFailed`, `NoServicesAvailable`, `RateLimited`, `NoExplorerAnswered` |
+| `Service` | `ServiceError`, `RetireUnsettled`, `BroadcastFailed`, `NoServicesAvailable`, `RateLimited`, `NoExplorerAnswered` |
 | `Storage` | `StorageError`, `DatabaseError`, `SqlxError`, `MigrationError`, `SyncError`, `SyncConflict`, `LockTimeout` |
 | `Internal` | `TransactionError`, `SigningError`, `JsonError`, `IoError`, `Internal`, and the wallet's 28 direct sites below (`internal_fault`) |
 

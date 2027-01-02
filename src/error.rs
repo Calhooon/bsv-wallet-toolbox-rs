@@ -214,6 +214,22 @@ pub enum Error {
         others: Vec<String>,
     },
 
+    /// A store asked whether a payment is alive and the question could not be
+    /// settled: a status source or the header service did not answer, the
+    /// store lacks the payment's bytes, or a node holds it as an orphan.
+    /// Nothing is retired: ask again later. No fault of the store, whose own
+    /// keep their variants. Answered by `StorageSqlx::retire_undeliverable_txid`,
+    /// `retire_poisoned_chain`, `retire_poisoned_chain_from`,
+    /// `retire_judged_chain` and `raise_if_held`. The boundary carries it as a
+    /// fault of `WalletFaultFamily::Service`.
+    #[error("Service error: {why}: nothing retired, ask again")]
+    RetireUnsettled {
+        /// The txid asked about: the payment's, or the root's of a chain.
+        txid: String,
+        /// Why it could not be settled, for a log.
+        why: String,
+    },
+
     /// `createAction`: the store's draft is not what the wallet can derive
     /// again from the request, or is above one of its limits
     /// (`WalletOptions::max_fee_rate`, `max_fee_extra`, `max_change_outputs`,
@@ -560,6 +576,7 @@ impl From<Error> for bsv_rs::Error {
                 return wallet_fault(WalletFaultFamily::Transport, &err)
             }
             Error::ServiceError(_)
+            | Error::RetireUnsettled { .. }
             | Error::BroadcastFailed(_)
             | Error::NoServicesAvailable
             | Error::RateLimited { .. }

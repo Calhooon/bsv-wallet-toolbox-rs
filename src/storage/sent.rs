@@ -413,8 +413,13 @@ impl HeardWord {
         Self::new(txid, kind, written, at)
     }
 
-    /// Is it a refusal? An orphan the service keeps is none.
-    pub(crate) fn is_refusal(&self) -> bool {
+    /// Is it a refusal of the payment? True of [`HeardKind::DoubleSpend`],
+    /// [`HeardKind::Invalid`], [`HeardKind::FeeOrPolicy`] and
+    /// [`HeardKind::Refused`], and of [`HeardKind::MissingInputs`] unless the
+    /// service's word is that it keeps the payment as an orphan. A take, a
+    /// service that does not have it, an unclear word and no answer are none:
+    /// a fault, a timeout and silence are never a refusal.
+    pub fn is_refusal(&self) -> bool {
         match self.kind {
             HeardKind::DoubleSpend
             | HeardKind::Invalid
