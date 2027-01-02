@@ -3,10 +3,12 @@
 This audits every literal `rpc_call` in `src/storage/client/storage_client.rs`
 against `ts-stack@edf6e03dad39bd7bc4fc6e73e64de3a2b6f805c9`. There are 41 call
 sites and 40 distinct method names. `insertCertificateAuth` has two callers.
-The request witnesses are `tests/fixtures/data/storage-wire/<method>.json`,
+The 43 request witnesses are `tests/fixtures/data/storage-wire/<method>.json`,
 plus `insertCertificateAuth_with_fields.json`, and `createAction_defaults.json` and
 `listOutputs_defaults.json` (calls that leave the options out), read by `tests/storage_wire.rs`.
-`findCertificatesAuth_answer.json` there is the one witness of an answer: a certificate with its fields.
+`findCertificatesAuth_answer.json` there is the one witness of an answer: a certificate with its fields, this
+crate's own recorded certificate and not a capture from another server. The folder's last file,
+`internalizeAction.validationOrder.json`, is the order of a call's refusals, read by `tests/fixtures/internalize_order.rs`.
 They exercise the real client against loopback mockito without authentication,
 signing, payment, broadcasting, or explorer calls. A null mock response is only
 a terminator for request capture; it makes no claim about result compatibility.
@@ -51,7 +53,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 21; differs 2; moves with bsv-rs #105 6; owner's word 6;
+differs and fixed 21; differs 3; moves with bsv-rs #105 6; owner's word 6;
 reference-only 12; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -263,7 +265,7 @@ without changing those types or their local serialization.
 | E1 all entities | `createdAt:D,updatedAt:D` | `created_at:D,updated_at:D` T/* | same; old Rust already accepts those aliases | differs and fixed, outbound only |
 | E2 Certificate | `certType:B` | `type:B` T/Certificate:10 | same; incoming alias already present | differs and fixed, outbound only |
 | Certificate common | `certificateId:N,userId:N,serialNumber:B,certifier:H,subject:H,verifier:H?,revocationOutpoint:S,signature:H` | same T/Certificate:8-17 | same | same |
-| Certificate result fields | `fields:CertificateField[]?` on `TableCertificate`, answered where `includeFields` is true and left out otherwise | `fields:CertificateField[]?` on `TableCertificateX`, T/Certificate:21; C730-736 reads them for `includeFields` | same | differs and fixed (#1174); witness `findCertificatesAuth_answer.json` |
+| Certificate result fields | `fields:CertificateField[]?` on `TableCertificate`, answered where `includeFields` is true and left out otherwise; the client drops the key unread where it did not ask, and in a sync chunk's certificates both ways | `fields:CertificateField[]?` on `TableCertificateX`, T/Certificate:21; C730-736 reads them for `includeFields` | same | differs and fixed (#1174); witness `findCertificatesAuth_answer.json` |
 | E3 CertificateField | `userId:N,certificateId:N,fieldName:S,fieldValue:S,masterKey:B` | same T/CertificateField:8-12 | same | same |
 | E4 Transaction, ProvenTxReq | `inputBeef:A?` | `inputBEEF:A?` T/Transaction:35,T/ProvenTxReq:33 | same | differs and fixed, outbound rename and inbound alias |
 | E5 Transaction | status `"noSend","nonFinal"` | `"nosend","nonfinal"` WT sdk/types.ts:54-84 | same; incoming aliases already present | differs and fixed, outbound only |

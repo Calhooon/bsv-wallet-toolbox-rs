@@ -417,8 +417,9 @@ pub struct TableCertificate {
     pub updated_at: DateTime<Utc>,
     /// The certificate's fields, in an answer of `find_certificates` whose
     /// `include_fields` is true; `None`, and out of the JSON, in every other.
-    /// No insert and no sync writes them from here: a certificate is stored
-    /// with its fields by `insert_certificate_with_fields`.
+    /// No insert stores them from here: a certificate is stored with its fields
+    /// by `insert_certificate_with_fields`. No sync sends, reads or stores them
+    /// from here: a chunk carries fields in its own `certificate_fields`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<TableCertificateField>>,
 }

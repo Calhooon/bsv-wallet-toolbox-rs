@@ -10,7 +10,13 @@
   - `StorageSqlx` reads the fields of a whole page in one statement more. A
     certificate with a field that cannot be read is left out whole and named in
     the call's one warning, as `listCertificates` leaves it.
-  - `StorageClient` keeps the fields a server's answer carries.
+  - `StorageClient` reads the fields a server's answer carries where
+    `include_fields` is true. Where it is false or absent a certificate's
+    `fields` is `None` whatever the answer carries: the key is not read.
+  - A sync chunk carries fields in `certificateFields` alone: `StorageClient`
+    sends and reads a chunk's certificates with no `fields` of their own.
+  - `discover_by_identity_key` asks its store for no fields: its answer holds
+    none of a stored certificate's.
   - Hosts: code that builds a `TableCertificate` by a literal adds
     `fields: None`. A stored JSON of one reads as before. `insert_certificate`
     stores and sends the certificate's own columns alone, whatever `fields`

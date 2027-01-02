@@ -334,7 +334,7 @@ The `entities` submodule defines structs for the wallet schema (16 table types):
 
 | Entity | Purpose |
 |--------|---------|
-| `TableCertificate` | Identity certificates; `fields` is filled by `find_certificates` alone, and no insert or sync reads it |
+| `TableCertificate` | Identity certificates; `fields` is filled by `find_certificates` alone, where `include_fields` is true; no insert stores it, and a sync chunk carries fields in `certificate_fields` alone |
 | `TableCertificateField` | Encrypted certificate field values |
 
 ### Sync Tables
