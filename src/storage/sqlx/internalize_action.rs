@@ -13,7 +13,7 @@ use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STAT
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::stored_rows::{
-    counted, flag, get, read_row, read_rows, DESIRED_UTXOS, LEAST_UTXO,
+    counted, flag, get, output_txid, read_row, read_rows, DESIRED_UTXOS, LEAST_UTXO, OUTPUT_TXID,
 };
 use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
@@ -956,17 +956,17 @@ async fn load_existing_outputs(
     user_id: i64,
     txid: &str,
 ) -> Result<Vec<TableOutput>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
-        SELECT output_id, user_id, transaction_id, basket_id, txid, vout,
+        SELECT output_id, user_id, transaction_id, basket_id, {OUTPUT_TXID} AS txid, vout,
                satoshis, locking_script, script_length, script_offset,
                type, provided_by, purpose, output_description, spent_by, sequence_number,
                spending_description, spendable, change, derivation_prefix, derivation_suffix,
                sender_identity_key, custom_instructions, created_at, updated_at
-        FROM outputs
-        WHERE user_id = ? AND txid = ?
+        FROM outputs o
+        WHERE user_id = ? AND {OUTPUT_TXID} = ?
         "#,
-    )
+    )))
     .bind(user_id)
     .bind(txid)
     .fetch_all(&mut *conn)
@@ -1470,9 +1470,11 @@ async fn mark_user_inputs_spent(
 
     let now = Utc::now();
     for (source_txid, vout) in input_outpoints {
-        let rows = sqlx::query(
-            "SELECT output_id, user_id, spendable, spent_by FROM outputs WHERE txid = ? AND vout = ?",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT output_id, user_id, spendable, spent_by FROM outputs o WHERE ",
+            output_txid!(),
+            " = ? AND vout = ?"
+        ))
         .bind(source_txid)
         .bind(i64::from(*vout))
         .fetch_all(&mut *conn)

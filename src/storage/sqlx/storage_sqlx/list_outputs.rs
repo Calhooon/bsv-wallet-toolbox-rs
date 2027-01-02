@@ -389,6 +389,12 @@ impl StorageSqlx {
                 None
             };
 
+            // Asked of a row with none alone: no other pays for it.
+            let txid_str = match txid_str.filter(|txid| !txid.is_empty()) {
+                None => self.txid_of_output(output_id).await?,
+                own => own,
+            };
+
             // Parse txid to [u8; 32]
             let txid: [u8; 32] = if let Some(ref txid_hex) = txid_str {
                 let bytes = hex::decode(txid_hex).unwrap_or_else(|_| vec![0u8; 32]);

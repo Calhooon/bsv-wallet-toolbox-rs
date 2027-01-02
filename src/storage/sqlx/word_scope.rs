@@ -50,6 +50,7 @@
 //! (`proof_completion`).
 
 use super::amounts::IS_INDEX;
+use super::stored_rows::{output_txid, OUTPUT_TXID};
 use sqlx::SqliteConnection;
 
 use crate::Result;
@@ -70,9 +71,9 @@ pub(crate) async fn word_outpoints_on(
         return Ok(outpoints);
     }
     let spent: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT lower(o.txid), o.vout FROM outputs o \
+        "SELECT lower({OUTPUT_TXID}), o.vout FROM outputs o \
          JOIN transactions t ON t.transaction_id = o.spent_by \
-         WHERE t.txid = ? AND o.txid IS NOT NULL AND {IS_INDEX}",
+         WHERE t.txid = ? AND {OUTPUT_TXID} <> '' AND {IS_INDEX}",
     )))
     .bind(txid)
     .fetch_all(&mut *conn)
@@ -210,12 +211,14 @@ async fn mark_against_on(
     spent_by_row: Option<i64>,
 ) -> Result<Option<MarkAgainst>> {
     let (source, vout) = outpoint;
-    let proven: i64 = sqlx::query_scalar(
+    let proven: i64 = sqlx::query_scalar(concat!(
         "SELECT COUNT(*) FROM outputs o \
-         JOIN locked_input_checks c ON c.output_id = o.output_id \
-         WHERE lower(o.txid) = lower(?1) AND o.vout = ?2 AND c.last_verdict = ?3 \
-           AND (?4 IS NULL OR o.spent_by IS NULL OR o.spent_by = ?4)",
-    )
+             JOIN locked_input_checks c ON c.output_id = o.output_id \
+             WHERE lower(",
+        output_txid!(),
+        ") = lower(?1) AND o.vout = ?2 AND c.last_verdict = ?3 \
+               AND (?4 IS NULL OR o.spent_by IS NULL OR o.spent_by = ?4)"
+    ))
     .bind(source)
     .bind(i64::from(*vout))
     .bind(super::LOCKED_VERDICT_SPENT_PROVEN)

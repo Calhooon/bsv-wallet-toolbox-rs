@@ -255,6 +255,22 @@ pub(super) fn vout(row: &SqliteRow) -> Result<u32> {
     })
 }
 
+/// The txid of an output's row `o`, in SQL: its own, or its transaction's where
+/// it has none, as a row that a sync brought ahead of its action's signing may
+/// have (#1001); NULL or empty while neither is signed. Every read of an
+/// output's outpoint asks it. The transaction is read for a row with no txid
+/// alone.
+macro_rules! output_txid {
+    () => {
+        "IIF(o.txid <> '', o.txid, \
+             (SELECT made.txid FROM transactions made WHERE made.transaction_id = o.transaction_id))"
+    };
+}
+pub(super) use output_txid;
+
+/// [`output_txid!`], for a statement that is formatted.
+pub(super) const OUTPUT_TXID: &str = output_txid!();
+
 /// The SQL that counts one more attempt of a request. It ends at `i32::MAX`,
 /// the most its field holds, and a count that is below 0 or no number is none.
 macro_rules! one_more_attempt {
