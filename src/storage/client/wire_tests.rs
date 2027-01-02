@@ -300,6 +300,20 @@ async fn transactions_accept_reference_beef_and_keep_legacy_name() {
 }
 
 #[tokio::test]
+async fn a_transactions_empty_txid_stays_empty_and_a_null_or_absent_one_is_none() {
+    for (row, txid) in [
+        (json!({"txid": ""}), Some("")),
+        (json!({"txid": null}), None),
+        (json!({}), None),
+    ] {
+        let (_server, mock, client) = reply(json!([row])).await;
+        let found = client.find_transactions(FindTransactionsArgs::default());
+        assert_eq!(found.await.unwrap()[0].txid.as_deref(), txid, "{row}");
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
 async fn sync_accepts_reference_entity_names_and_keeps_legacy_names() {
     for (beef_field, output_field) in [("inputBEEF", "type"), ("inputBeef", "outputType")] {
         let (_server, mock, client) = reply(json!({
@@ -775,3 +789,97 @@ async fn a_list_answer_is_whole_when_each_output_has_what_was_asked() {
         }
     }
 }
+
+/// The arguments of a recorded find request.
+fn find_request(fixture: &str, at: usize) -> Value {
+    let request: Value = serde_json::from_str(fixture).unwrap();
+    request["params"][at].clone()
+}
+
+macro_rules! find_reader {
+    ($test:ident, $method:literal, $at:literal, $read:ident) => {
+        #[test]
+        fn $test() {
+            let sent = find_request(
+                include_str!(concat!(
+                    "../../../tests/fixtures/data/storage-wire/",
+                    $method,
+                    ".json"
+                )),
+                $at,
+            );
+            // What is read is what was sent: it goes out as the same request.
+            let read = super::$read(sent.clone()).unwrap();
+            let mut params = vec![Value::Null; $at];
+            params.push(serde_json::to_value(read).unwrap());
+            super::wire::request_params($method, &mut params);
+            assert_eq!(params[$at], sent);
+
+            let refusal = |change: &dyn Fn(&mut Value)| {
+                let mut args = sent.clone();
+                change(&mut args);
+                match super::$read(args) {
+                    Err(Error::ValidationError(text)) => text,
+                    other => panic!("not refused by name: {other:?}"),
+                }
+            };
+            for name in sent["partial"].as_object().unwrap().keys() {
+                let moved = refusal(&|args| args[name] = args["partial"][name].take());
+                let inside = format!("The {name} parameter must be inside partial");
+                assert!(moved.starts_with(&inside), "{moved}");
+            }
+            let unknown = refusal(&|args| args["partial"]["spendable"] = json!(true));
+            assert_eq!(
+                unknown,
+                "The partial.spendable parameter must be left out: this store does not find by it"
+            );
+            let unknown = refusal(&|args| args["height"] = json!(1));
+            assert_eq!(
+                unknown,
+                "The height parameter must be left out: this store does not find by it"
+            );
+            let text = refusal(&|args| args["partial"] = json!("userId"));
+            assert_eq!(text, "The partial parameter must be an object");
+            let text = refusal(&|args| *args = json!([]));
+            assert_eq!(text, "The args parameter must be an object");
+            assert!(refusal(&|args| args["paged"] = json!(3)).starts_with($method));
+
+            // A filter that is null or not there is none.
+            for args in [json!({}), json!({"partial": null}), json!({"partial": {}, "height": null})] {
+                let read = serde_json::to_value(super::$read(args).unwrap()).unwrap();
+                assert!(read.as_object().unwrap().values().all(Value::is_null), "{read}");
+            }
+        }
+    };
+}
+
+find_reader!(
+    a_find_of_certificates_is_read_as_it_was_sent,
+    "findCertificatesAuth",
+    1,
+    read_find_certificates_args
+);
+find_reader!(
+    a_find_of_baskets_is_read_as_it_was_sent,
+    "findOutputBaskets",
+    1,
+    read_find_output_baskets_args
+);
+find_reader!(
+    a_find_of_outputs_is_read_as_it_was_sent,
+    "findOutputsAuth",
+    1,
+    read_find_outputs_args
+);
+find_reader!(
+    a_find_of_proof_requests_is_read_as_it_was_sent,
+    "findProvenTxReqs",
+    0,
+    read_find_proven_tx_reqs_args
+);
+find_reader!(
+    a_find_of_transactions_is_read_as_it_was_sent,
+    "findTransactions",
+    0,
+    read_find_transactions_args
+);

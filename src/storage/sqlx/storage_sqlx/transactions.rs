@@ -1,16 +1,20 @@
-use super::list_outputs::bind_all;
+use super::list_outputs::{bind_all, push_page};
 use super::{
-    AbortActionArgs, AuthId, Duration, ListActionsArgs, ListActionsResult, Result, StorageSqlx, Utc,
+    AbortActionArgs, AuthId, Duration, FindTransactionsArgs, ListActionsArgs, ListActionsResult,
+    Result, StorageSqlx, TableTransaction, Utc,
 };
-use crate::storage::sqlx::amounts::NotAmounts;
+use crate::storage::entities::TransactionStatus;
+use crate::storage::sqlx::amounts::{self, NotAmounts, IS_PROOF};
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
-use crate::storage::sqlx::stored_rows::{counted, flag, get, whole, Unreadable};
-use crate::storage::sqlx::unread_bytes::bytes_of_on;
+use crate::storage::sqlx::stored_rows::{counted, flag, get, readable, whole, Unreadable};
+use crate::storage::sqlx::unread_bytes::{bytes_of_on, bytes_of_row_on};
+use crate::storage::traits::Paged;
 use crate::wallet::internalize_args::validate_label;
+use sqlx::sqlite::SqliteRow;
 
 #[cfg(test)]
 #[path = "list_action_inputs_tests.rs"]
@@ -59,7 +63,91 @@ impl StorageSqlx {
     }
 }
 
+/// An action's row, its bytes as they are stored. A figure that is none reads
+/// as one not set, as a sync's chunk sends it.
+fn action(row: &SqliteRow) -> Result<TableTransaction> {
+    let status = serde_json::from_value(get::<String>(row, "status")?.into());
+    let version = whole(row, "version")?.and_then(|held| i32::try_from(held).ok());
+    let lock_time = whole(row, "lock_time")?.filter(|held| u32::try_from(*held).is_ok());
+    let net = whole(row, "satoshis")?.and_then(amounts::net_held);
+    Ok(TableTransaction {
+        transaction_id: get(row, "transaction_id")?,
+        user_id: get(row, "user_id")?,
+        txid: get(row, "txid")?,
+        status: status.unwrap_or(TransactionStatus::Unprocessed),
+        reference: get(row, "reference")?,
+        description: get(row, "description")?,
+        satoshis: net.unwrap_or(0),
+        version: version.unwrap_or(1),
+        lock_time: lock_time.unwrap_or(0),
+        raw_tx: get(row, "raw_tx")?,
+        input_beef: get(row, "input_beef")?,
+        is_outgoing: flag(row, "is_outgoing")?,
+        proof_txid: get(row, "proof_txid")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
 impl StorageSqlx {
+    /// The actions of the store that `args` asks for, by when each was last
+    /// written. `no_raw_tx` leaves out the bytes and the input bundle; with
+    /// them, the bytes are the txid's own, from whichever row holds them.
+    pub(super) async fn find_transactions_internal(
+        &self,
+        args: &FindTransactionsArgs,
+    ) -> Result<Vec<TableTransaction>> {
+        let statuses = args.status.as_deref().unwrap_or_default();
+        let whole_rows = !args.no_raw_tx.unwrap_or(false);
+        let bytes = match whole_rows {
+            true => "t.raw_tx, t.input_beef",
+            false => "NULL AS raw_tx, NULL AS input_beef",
+        };
+        let mut sql = format!(
+            "SELECT t.transaction_id, t.user_id, t.txid, t.status, t.reference, t.description, \
+                    t.satoshis, t.version, t.lock_time, t.is_outgoing, p.txid AS proof_txid, \
+                    t.created_at, t.updated_at, {bytes} \
+             FROM transactions t \
+             LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id AND {IS_PROOF} \
+             WHERE 1 = 1"
+        );
+        if !statuses.is_empty() {
+            let placeholders = vec!["?"; statuses.len()].join(",");
+            sql.push_str(&format!(" AND t.status IN ({placeholders})"));
+        }
+        if args.base.since.is_some() {
+            sql.push_str(" AND t.updated_at > ?");
+        }
+        sql.push_str(match args.base.order_descending.unwrap_or(false) {
+            true => " ORDER BY t.updated_at DESC",
+            false => " ORDER BY t.updated_at ASC",
+        });
+        // SQLite reads an offset beside a limit alone.
+        let paged = args.base.paged.as_ref().map(|paged| Paged {
+            limit: paged.limit.or(paged.offset.map(|_| u32::MAX)),
+            offset: paged.offset,
+        });
+        let page = push_page(&mut sql, paged.as_ref());
+
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for status in statuses {
+            query = query.bind(status.as_str());
+        }
+        if let Some(since) = args.base.since {
+            query = query.bind(since);
+        }
+        let mut conn = self.pool().acquire().await?;
+        let rows = bind_all(query, page).fetch_all(&mut *conn).await?;
+        let mut found = readable(&rows, action)?;
+        if whole_rows {
+            for action in &mut found {
+                let held = action.raw_tx.take();
+                action.raw_tx = bytes_of_row_on(&mut conn, action.txid.as_deref(), held).await?;
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) async fn list_actions_impl(
         &self,
         auth: &AuthId,
