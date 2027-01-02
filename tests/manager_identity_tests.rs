@@ -130,6 +130,7 @@ fn certificate(user_id: i64, serial: &str) -> TableCertificate {
         signature: "sig".into(),
         created_at: at(0),
         updated_at: at(0),
+        fields: None,
     }
 }
 

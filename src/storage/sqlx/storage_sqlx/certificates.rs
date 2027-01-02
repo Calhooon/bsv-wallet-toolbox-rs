@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::list_outputs::{bind_all, push_page, short_page_total};
 #[cfg(test)]
 use super::StoreBusyReason;
@@ -11,14 +13,16 @@ use super::{
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
-use crate::storage::sqlx::stored_rows::{counted, get, readable, Unreadable};
+use crate::storage::sqlx::stored_rows::{counted, get, Unreadable};
 
 impl StorageSqlx {
     // =========================================================================
     // Certificate Repository
     // =========================================================================
 
-    /// Find certificates matching criteria.
+    /// Find certificates matching criteria, each with its fields where
+    /// `include_fields` is true. One whose fields cannot all be read is left
+    /// out whole.
     pub async fn find_certificates_internal(
         &self,
         user_id: i64,
@@ -80,7 +84,8 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        readable(&rows, |row| {
+        let mut left = Unreadable::default();
+        let mut found = left.each(&rows, |row| {
             Ok(TableCertificate {
                 certificate_id: get(row, "certificate_id")?,
                 user_id: get(row, "user_id")?,
@@ -93,8 +98,75 @@ impl StorageSqlx {
                 signature: get(row, "signature")?,
                 created_at: get(row, "created_at")?,
                 updated_at: get(row, "updated_at")?,
+                fields: None,
             })
-        })
+        })?;
+        if args.include_fields == Some(true) && !found.is_empty() {
+            self.read_fields_of(user_id, &mut found, &mut left).await?;
+        }
+        left.warn();
+        Ok(found)
+    }
+
+    /// Gives each of `certificates` its fields, by name, in one statement for
+    /// all of them: no index leads with the certificate, so a statement for
+    /// each would go over every field the store holds each time. A certificate
+    /// with a field that cannot be read is taken out, the field noted in `left`.
+    async fn read_fields_of(
+        &self,
+        user_id: i64,
+        certificates: &mut Vec<TableCertificate>,
+        left: &mut Unreadable,
+    ) -> Result<()> {
+        let ids: Vec<i64> = certificates.iter().map(|c| c.certificate_id).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT certificate_field_id, certificate_id, user_id, field_name, field_value,
+                   master_key, created_at, updated_at
+            FROM certificate_fields
+            WHERE user_id = ? AND certificate_id IN (SELECT value FROM json_each(?))
+            ORDER BY field_name
+            "#,
+        )
+        .bind(user_id)
+        .bind(serde_json::to_string(&ids)?)
+        .fetch_all(&self.reader)
+        .await?;
+
+        // `None` for a certificate with a field that cannot be read.
+        let mut fields: HashMap<i64, Option<Vec<TableCertificateField>>> =
+            ids.into_iter().map(|id| (id, Some(Vec::new()))).collect();
+        for row in &rows {
+            let certificate_id: i64 = get(row, "certificate_id")?;
+            let read = || -> Result<_> {
+                Ok(TableCertificateField {
+                    certificate_field_id: get(row, "certificate_field_id")?,
+                    certificate_id,
+                    user_id: get(row, "user_id")?,
+                    field_name: get(row, "field_name")?,
+                    field_value: get(row, "field_value")?,
+                    master_key: get(row, "master_key")?,
+                    created_at: get(row, "created_at")?,
+                    updated_at: get(row, "updated_at")?,
+                })
+            };
+            let Some(of) = fields.get_mut(&certificate_id) else {
+                continue;
+            };
+            match left.or_left(read())? {
+                Some(field) => {
+                    if let Some(of) = of {
+                        of.push(field);
+                    }
+                }
+                None => *of = None,
+            }
+        }
+        certificates.retain_mut(|certificate| {
+            certificate.fields = fields.remove(&certificate.certificate_id).flatten();
+            certificate.fields.is_some()
+        });
+        Ok(())
     }
 
     /// Find certificate fields for a given certificate.

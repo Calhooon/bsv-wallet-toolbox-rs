@@ -3208,6 +3208,7 @@ where
                     signature: certificate.signature.clone(),
                     created_at: now,
                     updated_at: now,
+                    fields: None,
                 };
 
                 // The certificate and its fields (with their master keys
@@ -5458,6 +5459,7 @@ mod tests {
                         signature: certificate.signature.clone(),
                         created_at: now,
                         updated_at: now,
+                        fields: None,
                     };
                     let fields = self
                         .fields
@@ -7349,6 +7351,7 @@ mod tests {
             signature: certificate.signature.clone(),
             created_at: now,
             updated_at: now,
+            fields: None,
         };
 
         assert_eq!(table_cert.cert_type, "dGVzdA==");

@@ -168,6 +168,7 @@ async fn a_caller_keeps_its_auth_across_a_switch() {
         signature: "sig".into(),
         created_at: now,
         updated_at: now,
+        fields: None,
     };
     let field = TableCertificateField {
         certificate_field_id: 0,

@@ -206,6 +206,7 @@ async fn the_identity_answer_passes_the_rows() {
                 signature: stored.signature.clone().unwrap(),
                 created_at: now,
                 updated_at: now,
+                fields: None,
             },
         )
         .await

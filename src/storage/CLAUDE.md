@@ -51,7 +51,7 @@ Read-only operations for querying wallet state:
 | `is_available()` | Check if storage is ready |
 | `get_settings()` | Get current `TableSettings` |
 | `get_services()` | Get `WalletServices` instance (for BEEF verification, broadcasting, etc.) |
-| `find_certificates()` | Query certificates with filters |
+| `find_certificates()` | Query certificates with filters, each with its `fields` where `include_fields` is true |
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
 | `find_proven_tx_reqs()` | Query proof requests |
@@ -334,7 +334,7 @@ The `entities` submodule defines structs for the wallet schema (16 table types):
 
 | Entity | Purpose |
 |--------|---------|
-| `TableCertificate` | Identity certificates |
+| `TableCertificate` | Identity certificates; `fields` is filled by `find_certificates` alone, where `include_fields` is true; no insert stores it, and a sync chunk carries fields in `certificate_fields` alone |
 | `TableCertificateField` | Encrypted certificate field values |
 
 ### Sync Tables

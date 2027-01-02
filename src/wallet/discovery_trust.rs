@@ -92,13 +92,10 @@ where
         let settings = self.discovery_settings().await?;
         let certifiers = trusted_keys(&settings.trust_settings);
         // Local discovery is this port's extension. Do not page before merging.
-        let find_args = FindCertificatesArgs {
-            include_fields: Some(true),
-            ..Default::default()
-        };
+        // The answer holds no field of a stored certificate, so none is asked for.
         let mut certificates: Vec<_> = self
             .storage
-            .find_certificates(&self.auth(), find_args)
+            .find_certificates(&self.auth(), FindCertificatesArgs::default())
             .await?
             .into_iter()
             .map(local_certificate)
