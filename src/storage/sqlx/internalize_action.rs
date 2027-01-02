@@ -179,8 +179,7 @@ pub async fn internalize_action_internal(
     let mut new_proven_tx_id = None;
 
     // Merging: a checked proof completes the transaction, whatever it reads
-    // (`proof_completion`). With none, or one the gate defers, its status is
-    // asked.
+    // (`proof_completion`).
     if let Some(ref etx) = existing_tx {
         if let Some(vb) = validated_bump
             .as_ref()
@@ -190,19 +189,20 @@ pub async fn internalize_action_internal(
                 .await?
                 .is_some();
         }
-        if !proof_stored {
-            validate_merge_status(&etx.status)?;
-        }
     }
 
     let is_refuted = competitor.as_ref().is_some_and(|c| c.standing.is_some());
 
     // A presentation a competitor's checked proof refutes (reading 11's
     // second case): reading 7's answer, the competitor and `failed`; no
-    // post and no row written. A merge (this user's repeat) is the repeat
-    // piece's.
+    // post and no row written. So is one of a received payment that has
+    // ended, whatever ended it, for as long as that proof stands. A merge
+    // into a live row (this user's repeat) is the repeat piece's.
+    let is_over = existing_tx
+        .as_ref()
+        .is_some_and(|own| !own.is_outgoing && own.status == TransactionStatus::Failed);
     if let Some(standing) = competitor.as_ref().and_then(|c| c.standing.clone()) {
-        if !is_merge {
+        if !is_merge || is_over {
             drop(tx);
             tracing::warn!(
                 txid = %txid,
@@ -214,13 +214,19 @@ pub async fn internalize_action_internal(
                 ReceivedAnswer::refuted(Some(standing.txid)).results(&txid);
             return Ok(StorageInternalizeActionResult {
                 base: InternalizeActionResult { accepted: true },
-                is_merge,
+                is_merge: false,
                 txid,
                 satoshis: 0,
                 send_with_results,
                 not_delayed_results,
             });
         }
+    }
+
+    // With no proof stored (none came, or the gate defers it) the status of
+    // what is merged into is asked.
+    if let (Some(etx), false) = (&existing_tx, proof_stored) {
+        validate_merge_status(&etx.status)?;
     }
 
     // Step 4: Extract output specifications and validate
