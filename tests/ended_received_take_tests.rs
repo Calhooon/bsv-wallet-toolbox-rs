@@ -257,6 +257,23 @@ async fn own_row_beside(w: &World, locked: bool) {
     }
 }
 
+/// The payment's rows, the wallet's own first, its request, and the host's read
+/// of the balance and of how many of its outputs are listed.
+async fn in_both(w: &World) -> String {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT CASE is_outgoing WHEN 1 THEN 'own ' ELSE 'received ' END || status \
+         FROM transactions WHERE txid = ? ORDER BY is_outgoing DESC",
+    )
+    .bind(&w.paid.txid)
+    .fetch_all(w.store().pool())
+    .await
+    .unwrap();
+    let request = w.words().await.1;
+    let (.., balance, listed) = w.seen().await;
+    let rows = rows.join(", ");
+    format!("{rows}, {request}; balance {balance}, listed {listed}")
+}
+
 /// A store that holds the payment in both directions, each row ended.
 #[tokio::test]
 async fn what_a_take_leaves_of_a_payment_held_in_both_directions() {
@@ -266,20 +283,8 @@ async fn what_a_take_leaves_of_a_payment_held_in_both_directions() {
             let w = ended(End::ByTheCount).await;
             own_row_beside(&w, locked).await;
             word.told(&w).await;
-            let rows: Vec<String> = sqlx::query_scalar(
-                "SELECT CASE is_outgoing WHEN 1 THEN 'own ' ELSE 'received ' END || status \
-                 FROM transactions WHERE txid = ? ORDER BY is_outgoing DESC",
-            )
-            .bind(&w.paid.txid)
-            .fetch_all(w.store().pool())
-            .await
-            .unwrap();
-            let request = w.words().await.1;
-            let (.., balance, listed) = w.seen().await;
-            told.push(format!(
-                "locked {locked}, {word:?}: {}, {request}; balance {balance}, listed {listed}",
-                rows.join(", ")
-            ));
+            let stands = in_both(&w).await;
+            told.push(format!("locked {locked}, {word:?}: {stands}"));
         }
     }
     assert_eq!(told, IN_BOTH, "{told:#?}");
@@ -418,6 +423,47 @@ async fn a_take_of_an_ended_payment_a_checked_proof_has_beaten_is_a_note() {
         }
     }
 }
+
+/// Beside a row of the wallet's own of it, ended too, the proof sets the
+/// received row aside and no more: the word is judged for the wallet's own row.
+/// No output of the store names who spends the coin, which is not the wallet's.
+#[tokio::test]
+async fn a_proof_against_the_received_row_leaves_the_wallets_own_to_the_word() {
+    let mut told = Vec::new();
+    for deep in [false, true] {
+        for locked in [false, true] {
+            for word in [SHORT[1], Word::Of(TakenBy::Node), Word::Pushed] {
+                let w = match deep {
+                    true => ended(End::Beaten).await,
+                    false => ended_then_beaten_above_the_depth().await,
+                };
+                own_row_beside(&w, locked).await;
+                word.told(&w).await;
+                let stands = in_both(&w).await;
+                told.push(format!("deep {deep}, locked {locked}, {word:?}: {stands}"));
+            }
+        }
+    }
+    assert_eq!(told, IN_BOTH_BEATEN, "{told:#?}");
+}
+
+/// As long as no coin is still spent by it, the wallet's own row comes back on
+/// any word; the received one stays ended. The balance is the rival's alone,
+/// whose proof stands.
+const IN_BOTH_BEATEN: [&str; 12] = [
+    "deep false, locked false, Of(Broadcaster): own unproven, received failed, unmined; balance 500, listed 1",
+    "deep false, locked false, Of(Node): own unproven, received failed, unmined; balance 500, listed 1",
+    "deep false, locked false, Pushed: own unproven, received failed, unmined; balance 500, listed 1",
+    "deep false, locked true, Of(Broadcaster): own failed, received failed, invalid; balance 500, listed 1",
+    "deep false, locked true, Of(Node): own failed, received failed, invalid; balance 500, listed 1",
+    "deep false, locked true, Pushed: own failed, received failed, invalid; balance 500, listed 1",
+    "deep true, locked false, Of(Broadcaster): own unproven, received failed, unmined; balance 500, listed 1",
+    "deep true, locked false, Of(Node): own unproven, received failed, unmined; balance 500, listed 1",
+    "deep true, locked false, Pushed: own unproven, received failed, unmined; balance 500, listed 1",
+    "deep true, locked true, Of(Broadcaster): own failed, received failed, doubleSpend; balance 500, listed 1",
+    "deep true, locked true, Of(Node): own failed, received failed, doubleSpend; balance 500, listed 1",
+    "deep true, locked true, Pushed: own failed, received failed, doubleSpend; balance 500, listed 1",
+];
 
 /// So is a status source's, asked by the unfail pass, where the proof is not as
 /// deep yet: the payment is in no balance, and the pass asks again in its turn.
