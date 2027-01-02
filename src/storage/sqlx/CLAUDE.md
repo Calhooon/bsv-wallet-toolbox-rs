@@ -513,7 +513,7 @@ pub async fn internalize_action_internal(
 - An entry the BEEF names by its txid alone is refused once the structure passed, whether or not the store holds the transaction (`The tx parameter must be valid AtomicBEEF: transaction <txid> is carried by txid alone`); one no BUMP proves is an invalid BEEF ahead of it (#913, `tests/internalize_txid_alone_tests.rs`)
 - BEEF verification against ChainTracker (if set)
 - Output extraction (satoshis, locking scripts); what is taken totals at most the supply (`total_of_outputs`), which the structure pass has held the whole transaction to
-- Merge support for existing transactions: with a proof this store checks, one of any status, which it completes; with none, or one the gate defers, `completed`, `unproven`, `sending` or `nosend`, any other refused by its status (#942)
+- Merge support for existing transactions: with a proof this store checks, one of any status, which it completes; with none, or one the gate defers, `completed`, `unproven`, `sending` or `nosend`, any other refused by its status (#942), but a received one that is `failed` while a competitor's checked proof stands: answered as a first presentation against that proof, by the same code, nothing written or posted (#1008, `tests/presented_again_beaten_tests.rs`)
 - Balance tracking with net satoshi change calculation
 - Label and tag support for transaction/output organization
 - Received wallet payments carry `outputs.purpose = "receive"`, including converted custom outputs; which action may spend one before its proof is `received_rule.rs`' to say (above).
