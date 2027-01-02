@@ -839,6 +839,34 @@ async fn a_sync_names_no_payment_that_another_row_of_it_keeps() {
     }
 }
 
+/// A payment the wallet made that ends in any way: two causes are of a received
+/// payment alone, and the read of one sent answers neither, whatever is on
+/// record of it.
+#[tokio::test]
+async fn a_sent_payment_is_answered_no_cause_of_a_received_one() {
+    let mut recorded = Vec::new();
+    for road in ROADS {
+        let mut line = line("sending", "unsent").await;
+        line.ready(road).await;
+        line.take(road).await.unwrap();
+        let sent = "UPDATE transactions SET is_outgoing = 1 WHERE txid = ?";
+        sql(&line.store, sent, &line.p).await;
+        for txid in [&line.p, &line.c] {
+            let end = end_of(&line.store, txid).await;
+            let cause = match end.cause() {
+                "nobodyTookIt" | "postFailed" | "nothing on record" => "notKnown",
+                cause => cause,
+            };
+            let shown = read_sent(&line, txid).await;
+            assert_eq!(shown["cause"], cause, "{road:?}: {end:?}");
+            recorded.push(end.cause().to_string());
+        }
+    }
+    for cause in ["nobodyTookIt", "postFailed"] {
+        assert!(recorded.iter().any(|word| word == cause), "{recorded:?}");
+    }
+}
+
 // ---- what brings a payment back
 
 /// A road by which a payment that ended stands again.
