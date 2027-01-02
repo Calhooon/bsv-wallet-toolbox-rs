@@ -46,14 +46,18 @@
 //! the wallet's own post (`process_action`). The rule: the request to
 //! `unmined` from every word but `completed`; every row of the txid that is
 //! neither `failed` nor `completed` to `unproven` (the unfail task alone
-//! lifts `failed`, its recovery); each take recorded; never while a
+//! lifts every `failed` one, its recovery); a payment that has ended brought
+//! back whole (`abort_recovery`), the wallet's own on any take, a received one
+//! on a node's word alone; each take recorded; never while a
 //! competitor's checked proof stands, or is on record as a verdict against
 //! a `failed` row of the txid (`abort_recovery::FailedState::Evidence`). A
 //! take heard while one stands raises nothing: no word moves, no row is
 //! lifted and no take is recorded, the note alone (`takeNotCounted`) goes
 //! on the request's history. A status source's word alone is refused so too
 //! where a checked proof at the proof gate has beaten the transaction or
-//! something it is built on (`held::beaten_at_depth_on`). Inside the write
+//! something it is built on (`held::beaten_at_depth_on`). A broadcaster's
+//! receipt of a received payment that has ended, or a success that names
+//! nobody, is that note alone too. Inside the write
 //! the lookup's indexed read is run again, so a competitor stored after the
 //! header read refuses the take too; a root a reorg has taken away stands
 //! no more, and a take heard after that counts.
@@ -496,7 +500,8 @@ impl StorageSqlx {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TakeRows {
     /// Every row neither `failed` nor `completed` (every writer but
-    /// unfail), and a `failed` outgoing row released on no evidence
+    /// unfail), a `failed` outgoing row released on no evidence, and, on a
+    /// node's word, the rows of a received payment that has ended
     /// (`abort_recovery`).
     Held,
     /// [`Self::Held`]'s rows, on a broadcaster's push rather than its answer
@@ -524,7 +529,8 @@ pub(crate) enum TakeApplied {
     /// (`held_receipts`).
     Short,
     /// A competitor's checked proof stands, or one is on record as a
-    /// verdict against a `failed` row of the txid: nothing raised.
+    /// verdict against a `failed` row of the txid, or the word is short of a
+    /// node's and the received payment has ended: nothing raised.
     /// `competitor` names it where its bytes are stored.
     Refused { competitor: Option<String> },
     /// A `failed` outgoing row of the txid is to be read by its inputs and
@@ -557,13 +563,13 @@ pub(crate) async fn apply_take_on(
     // the txid is read in this write. Released on no evidence, a row is
     // recovered here; its inputs still locked, it stays ended with its free
     // inputs marked spent by it again.
-    let failed = match judge_take_on(conn, check, takers).await? {
-        TakeJudged::Applies(failed) => failed,
+    let (failed, ended) = match judge_take_on(conn, check, takers).await? {
+        TakeJudged::Applies { failed, ended } => (failed, ended),
         TakeJudged::Not(against) => {
             return note_not_applied(conn, check, against, takers, now).await
         }
     };
-    super::abort_recovery::recover_released_on(
+    let recovered = super::abort_recovery::recover_released_on(
         conn,
         txid,
         &failed,
@@ -591,6 +597,13 @@ pub(crate) async fn apply_take_on(
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
     let received = super::held_receipts::was_taken(conn, txid).await?;
+    // A received payment all of whose rows have ended comes back by the same
+    // recovery, unless the wallet's own row of it just did. Unfail lifts its
+    // rows below.
+    if rows != TakeRows::LiftFailed && recovered == 0 {
+        let cause = super::abort_recovery::RecoveryCause::Take(takers);
+        super::abort_recovery::recover_released_on(conn, txid, &ended, cause, now).await?;
+    }
     lift_rows_on(conn, txid, rows, received, now).await?;
     let short = !received && super::held_receipts::only_held_receipts(conn, txid).await?;
     if short && !super::held_receipts::a_node_holds(conn, txid).await? {
@@ -607,7 +620,7 @@ pub(crate) async fn apply_take_on(
         raise_or_hold_on(conn, txid, takers, rows, now).await?;
     }
     record_last_take_on(conn, txid, takers, rows == TakeRows::Pushed).await?;
-    if !failed.is_empty() || rows == TakeRows::LiftFailed {
+    if !failed.is_empty() || !ended.is_empty() || rows == TakeRows::LiftFailed {
         super::contested_change::record_standing_on(conn, txid, now).await?;
     }
     Ok(if short {
@@ -619,8 +632,13 @@ pub(crate) async fn apply_take_on(
 
 /// What a take meets, read and not written.
 enum TakeJudged {
-    /// It applies; the `failed` outgoing rows of the txid, by their state.
-    Applies(Vec<super::abort_recovery::FailedRow>),
+    /// It applies; by their state, the `failed` outgoing rows of the txid, and
+    /// its received rows where every row of it has `ended` and the word brings
+    /// them back.
+    Applies {
+        failed: Vec<super::abort_recovery::FailedRow>,
+        ended: Vec<super::abort_recovery::FailedRow>,
+    },
     /// It does not.
     Not(Against),
 }
@@ -639,13 +657,19 @@ enum Against {
     /// A status source's word alone, where a checked proof at the depth this
     /// store asks has beaten the transaction, itself or through what it is
     /// built on (`held.rs`). A broadcaster's own take is recorded as ever:
-    /// what is held on it ends on the same evidence.
+    /// what is held on it ends on the same evidence. Or a node's word of a
+    /// received payment that has ended and that a checked proof has beaten at
+    /// any depth: none is taken on a node's word while that proof stands
+    /// (`beaten.rs`).
     Beaten,
+    /// A broadcaster's receipt of the bytes, or a success that names nobody,
+    /// of a received payment that has ended.
+    ShortOfANode,
     /// A competitor's checked proof is on record as a verdict against these
     /// `failed` outgoing rows of the txid.
     Evidence(Vec<i64>),
-    /// These `failed` outgoing rows are to be read by their inputs, and no
-    /// held copy hashes to the txid.
+    /// These `failed` rows are to be read by their inputs, and no held copy
+    /// hashes to the txid.
     NoBytes(Vec<i64>),
 }
 
@@ -657,7 +681,7 @@ pub(crate) async fn take_applies_on(
     takers: &[(&str, &str)],
 ) -> Result<bool> {
     let judged = judge_take_on(conn, check, takers).await?;
-    Ok(matches!(judged, TakeJudged::Applies(_)))
+    Ok(matches!(judged, TakeJudged::Applies { .. }))
 }
 
 /// THE ONE JUDGEMENT OF A TAKE. Reads alone: the write that applies one asks
@@ -668,7 +692,8 @@ async fn judge_take_on(
     check: &CompetitorCheck,
     takers: &[(&str, &str)],
 ) -> Result<TakeJudged> {
-    use super::abort_recovery::{failed_outgoing_rows, held_transaction_on, FailedState};
+    use super::abort_recovery::{ended_rows, held_transaction_on, FailedState};
+    use super::held_receipts::is_a_nodes_word;
     let txid = check.txid.as_str();
     if let Some(standing) = &check.standing {
         return Ok(TakeJudged::Not(Against::Standing(standing.clone())));
@@ -696,17 +721,33 @@ async fn judge_take_on(
     {
         return Ok(TakeJudged::Not(Against::Beaten));
     }
-    let failed = failed_outgoing_rows(conn, txid, &check.outpoints).await?;
+    let rows = ended_rows(conn, txid, &check.outpoints).await?;
+    let (failed, mut ended) = (rows.outgoing, rows.received);
+    let by_a_node = takers.iter().any(|(_, word)| is_a_nodes_word(word));
+    if !ended.is_empty() && !by_a_node {
+        if failed.is_empty() {
+            return Ok(TakeJudged::Not(Against::ShortOfANode));
+        }
+        // The word is judged for the wallet's own rows alone.
+        ended.clear();
+    }
+    if !ended.is_empty()
+        && (super::held::beaten_at_depth_on(conn, txid).await?
+            || super::beaten::is_beaten_at(conn, txid, &check.outpoints).await?)
+    {
+        return Ok(TakeJudged::Not(Against::Beaten));
+    }
     let evidence = failed.iter().filter(|r| r.state == FailedState::Evidence);
     let evidence: Vec<i64> = evidence.map(|r| r.transaction_id).collect();
     if !evidence.is_empty() {
         return Ok(TakeJudged::Not(Against::Evidence(evidence)));
     }
-    if !failed.is_empty() && held_transaction_on(conn, txid).await?.is_none() {
-        let rows = failed.iter().map(|r| r.transaction_id).collect();
+    let rows = failed.iter().chain(&ended).map(|r| r.transaction_id);
+    let rows: Vec<i64> = rows.collect();
+    if !rows.is_empty() && held_transaction_on(conn, txid).await?.is_none() {
         return Ok(TakeJudged::Not(Against::NoBytes(rows)));
     }
-    Ok(TakeJudged::Applies(failed))
+    Ok(TakeJudged::Applies { failed, ended })
 }
 
 /// A take that is not applied writes its note alone, on the request's history
@@ -759,7 +800,22 @@ async fn note_not_applied(
             tracing::warn!(
                 txid = %txid,
                 marker = "take_refused_beaten",
-                "a status source holds a transaction a checked proof has beaten: nothing raised"
+                "a take of a transaction a checked proof has beaten: nothing raised"
+            );
+            Ok(TakeApplied::Refused { competitor: None })
+        }
+        Against::ShortOfANode => {
+            let note = serde_json::json!({
+                "what": "takeNotCounted",
+                "why": "endedAndNoNodesWord",
+                "when": now.to_rfc3339(),
+                "takers": takers.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            });
+            super::abort_recovery::note_request_on(conn, txid, note).await?;
+            tracing::info!(
+                txid = %txid,
+                marker = "take_refused_short_of_a_node",
+                "a success with no node's word of a received payment that has ended: nothing raised"
             );
             Ok(TakeApplied::Refused { competitor: None })
         }

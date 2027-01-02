@@ -120,6 +120,17 @@ pub(super) async fn proven_at(
         .await?)
 }
 
+/// Whether another transaction than `txid` spends one of `coins`, those `txid`
+/// spends, by a proof that was checked, at whatever depth.
+pub(super) async fn is_beaten_at(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    coins: &[Outpoint],
+) -> Result<bool> {
+    let proven = proven_at(conn, coins).await?;
+    Ok(proven.iter().any(|(.., by)| !by.eq_ignore_ascii_case(txid)))
+}
+
 /// The payments of `spends` (each with the coins it spends, its txid in lower
 /// case) and who has beaten each, once. Each coin is looked up once, however
 /// many of the payments spend it, and none is held against another: the cost
