@@ -772,6 +772,8 @@ async fn apply_chunk(
     // The transactions whose coins this chunk may have moved, for the last
     // step ahead of the requests.
     let mut moved = BTreeSet::new();
+    // Those of them that were here before it.
+    let mut here = BTreeSet::new();
     let mut coins = Vec::new();
     let mut after = Moved::default();
 
@@ -794,6 +796,9 @@ async fn apply_chunk(
             let tx = &tx;
             let upsert_result = upsert_transaction(&mut *conn, user_id, tx, &brought).await?;
             moved.insert(upsert_result.local_id);
+            if !upsert_result.is_new {
+                here.insert(upsert_result.local_id);
+            }
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -871,6 +876,12 @@ async fn apply_chunk(
             count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, output.updated_at);
         }
+    }
+
+    // Their outputs may be here since before the action was signed, and the
+    // chunk need not bring them. A new one's are all stored by the loop above.
+    if !here.is_empty() {
+        super::whole_index::name_outputs_on(&mut *conn, &here).await?;
     }
 
     // Process tx label maps (need transaction and label ID translation)
@@ -2399,18 +2410,13 @@ async fn upsert_output(
     // `partial: { userId, transactionId, vout }`).
     let existing = sqlx::query(
         r#"
-        SELECT output_id, spent_by, updated_at,
-               IIF(txid <> '', NULL, COALESCE(
-                   (SELECT NULLIF(t.txid, '') FROM transactions t WHERE t.transaction_id = ?2),
-                   NULLIF(?4, ''))) AS takes_txid
-        FROM outputs
-        WHERE user_id = ?1 AND transaction_id = ?2 AND vout = ?3
+        SELECT output_id, spent_by, updated_at, COALESCE(txid, '') <> '' AS named FROM outputs
+        WHERE user_id = ? AND transaction_id = ? AND vout = ?
         "#,
     )
     .bind(user_id)
     .bind(tx_id)
     .bind(output.vout)
-    .bind(&output.txid)
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -2475,12 +2481,8 @@ async fn upsert_output(
             super::contested_change::record_displaced_on(conn, holder, local_id, Utc::now())
                 .await?;
         }
-        if let Some(txid) = get::<Option<String>>(&row, "takes_txid")? {
-            sqlx::query("UPDATE outputs SET txid = ? WHERE output_id = ?")
-                .bind(txid)
-                .bind(local_id)
-                .execute(&mut *conn)
-                .await?;
+        if !get::<bool>(&row, "named")? {
+            name_output(conn, local_id, &output.txid).await?;
         }
 
         Ok(UpsertResult {
@@ -2501,11 +2503,7 @@ async fn upsert_output(
                 script_length, script_offset, type, spendable, change, derivation_prefix, derivation_suffix,
                 sender_identity_key, custom_instructions, provided_by, purpose,
                 output_description, spent_by, sequence_number, spending_description, created_at, updated_at)
-            VALUES (?1, ?2, ?3,
-                IIF(?4 <> '', ?4, COALESCE(
-                    (SELECT t.txid FROM transactions t WHERE t.transaction_id = ?2), '')),
-                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(user_id)
@@ -2535,11 +2533,32 @@ async fn upsert_output(
         .execute(&mut *conn)
         .await?;
 
+        let local_id = result.last_insert_rowid();
+        if output.txid.is_empty() {
+            name_output(conn, local_id, "").await?;
+        }
+
         Ok(UpsertResult {
-            local_id: result.last_insert_rowid(),
+            local_id,
             is_new: true,
         })
     }
+}
+
+/// Gives the output's row `local_id`, which names no txid, its transaction's,
+/// or, while that one has none here, `brought`, the chunk's row's.
+async fn name_output(conn: &mut SqliteConnection, local_id: i64, brought: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE outputs AS o SET txid = COALESCE( \
+           (SELECT NULLIF(t.txid, '') FROM transactions t \
+            WHERE t.transaction_id = o.transaction_id), ?) \
+         WHERE o.output_id = ?",
+    )
+    .bind(brought)
+    .bind(local_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn upsert_tx_label_map(

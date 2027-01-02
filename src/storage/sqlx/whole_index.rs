@@ -34,6 +34,13 @@
 //! them, where that is from before the marks. The same bytes come as a new
 //! request or a new proof, and are read there, unless the other store holds
 //! neither any more. [`StorageSqlx::index_inputs_again`] reads all.
+//!
+//! AN OUTPUT'S ROW NAMES ITS TRANSACTION'S TXID, the other thing an opening
+//! makes whole (#1001). A row is made with none while its action is not
+//! signed, and the signing writes it; a sync that brings the action signed
+//! gives it to the rows that are here ([`name_outputs_on`]). A store may hold
+//! rows from before that, so one opening reads every output once, and a mark
+//! of its own says that it did. Every read of an outpoint asks the row alone.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
@@ -60,6 +67,33 @@ const HOLDERS: [(&str, &str); 3] = [
 /// whose `updated_at` is when the opening that set the marks began: what is
 /// stamped later was not read by it.
 const WHOLE: &str = "tx_inputs_whole";
+
+/// The `monitor_state` key that is there once every output was looked at for a
+/// txid its row does not name.
+const NAMED: &str = "outputs_named";
+
+/// Of a row `o` of `outputs`: it names no txid, and its transaction has one.
+macro_rules! unnamed {
+    () => {
+        "COALESCE(o.txid, '') = '' AND EXISTS (SELECT 1 FROM transactions t \
+           WHERE t.transaction_id = o.transaction_id AND t.txid <> '')"
+    };
+}
+
+/// The transactions with such an output. Reads every output.
+const WITH_UNNAMED: &str = concat!(
+    "SELECT DISTINCT o.transaction_id FROM outputs o WHERE ",
+    unnamed!()
+);
+
+/// Gives such outputs of the transactions `?1` their txid, and nothing else:
+/// the row's stamp stays, and a row that names a txid is not written.
+const NAME: &str = concat!(
+    "UPDATE outputs AS o SET txid = \
+       (SELECT t.txid FROM transactions t WHERE t.transaction_id = o.transaction_id) \
+     WHERE o.transaction_id IN (SELECT value FROM json_each(?1)) AND ",
+    unnamed!()
+);
 
 /// The rows a later opening finds indexed before it moves the marks past them:
 /// fewer are read again by the next, and the opening writes nothing.
@@ -169,18 +203,86 @@ async fn began_on(conn: &mut SqliteConnection, began: DateTime<Utc>) -> Result<(
     Ok(())
 }
 
+/// Gives every output of `transactions` whose row names no txid its
+/// transaction's, where that has one; how many rows it wrote.
+pub(super) async fn name_outputs_on(
+    conn: &mut SqliteConnection,
+    transactions: &BTreeSet<i64>,
+) -> Result<u64> {
+    let named = sqlx::query(NAME)
+        .bind(serde_json::to_string(transactions)?)
+        .execute(conn)
+        .await?;
+    Ok(named.rows_affected())
+}
+
 impl StorageSqlx {
     /// Reads into the index the bytes of every row the store holds that are
-    /// not in it (see the module). Its error is the opening's.
+    /// not in it, and once a store names the outputs whose rows name no txid
+    /// (see the module). Its error is the opening's.
     pub(crate) async fn make_index_whole(&self) -> Result<()> {
-        let (whole, noted): (bool, bool) = sqlx::query_as(
+        // A store with no output has none to look at, and is not marked.
+        let (whole, noted, named): (bool, bool, bool) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ? AND value = 1), \
-               EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?)",
+               EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?), \
+               EXISTS (SELECT 1 FROM monitor_state WHERE key = ?) \
+                 OR NOT EXISTS (SELECT 1 FROM outputs)",
         )
         .bind(WHOLE)
         .bind(WRITTEN)
+        .bind(NAMED)
         .fetch_one(self.pool())
         .await?;
+        self.index_what_is_missing(whole, noted).await?;
+        if named {
+            return Ok(());
+        }
+        self.name_outputs().await
+    }
+
+    /// The outputs of the whole store, once: a read, then, where a row is to
+    /// be named, the rows and the mark in one write. With none the mark alone
+    /// is written, and only where the writer is free at once: an opening that
+    /// needs nothing waits for nobody, and the next one looks again.
+    async fn name_outputs(&self) -> Result<()> {
+        let unnamed: Vec<i64> = sqlx::query_scalar(WITH_UNNAMED)
+            .fetch_all(self.pool())
+            .await?;
+        if unnamed.is_empty() {
+            if let Err(e) = self.mark_named_if_free().await {
+                tracing::debug!(error = %e, "that every output names its txid is not noted: the next opening looks again");
+            }
+            return Ok(());
+        }
+        if self.is_read_only().await? {
+            tracing::warn!(
+                transactions = unnamed.len(),
+                "the store is read-only and holds outputs whose rows name no txid"
+            );
+            return Ok(());
+        }
+        let mut write = self.write_tx().await?;
+        let outputs = name_outputs_on(&mut write, &unnamed.into_iter().collect()).await?;
+        set_on(&mut write, NAMED, 1).await?;
+        super::storage_sqlx::commit(write).await?;
+        tracing::info!(
+            outputs,
+            "outputs whose rows named no txid were given their transaction's"
+        );
+        Ok(())
+    }
+
+    async fn mark_named_if_free(&self) -> Result<()> {
+        let mut writer = self.impatient_writer().await?;
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *writer)
+            .await?;
+        let mut write = self.begin_at_opening(&mut writer).await?;
+        set_on(&mut write, NAMED, 1).await?;
+        super::storage_sqlx::commit(write).await
+    }
+
+    async fn index_what_is_missing(&self, whole: bool, noted: bool) -> Result<()> {
         if !whole {
             let was = self.set_cache(CACHE).await?;
             let read = self.read_all_in().await;
@@ -208,8 +310,8 @@ impl StorageSqlx {
 
     /// Reads the index in again from every row the store holds, as the first
     /// opening by this version does, closes each open coin that a payment
-    /// which stands spends, and records the standing payments that spend one
-    /// coin.
+    /// which stands spends, records the standing payments that spend one coin,
+    /// and names the outputs whose rows name no txid.
     ///
     /// For a store that an older version (0.13) wrote to after this one had
     /// opened it: every opening finds the rows such a version adds, but not
@@ -220,7 +322,7 @@ impl StorageSqlx {
     pub async fn index_inputs_again(&self) -> Result<()> {
         let mut write = self.write_tx().await?;
         let marks = HOLDERS.map(|(table, _)| mark(table));
-        for key in marks.iter().map(String::as_str).chain([WHOLE]) {
+        for key in marks.iter().map(String::as_str).chain([WHOLE, NAMED]) {
             sqlx::query("DELETE FROM monitor_state WHERE key = ?")
                 .bind(key)
                 .execute(&mut *write)
